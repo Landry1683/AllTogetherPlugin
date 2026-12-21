@@ -1200,14 +1200,14 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "host-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "host-core",
 ]
 
 [[package]]
 name = "host-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "clack-extensions",
  "clack-host",
@@ -2231,7 +2231,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "plugin-scan"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "host-core",
  "serde",
@@ -2791,7 +2791,7 @@ dependencies = [
 
 [[package]]
 name = "together-plugin"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "assert_no_alloc",
  "base64",
@@ -2809,7 +2809,7 @@ dependencies = [
 
 [[package]]
 name = "together-standalone"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "nih_plug",
  "together-plugin",
@@ -3556,7 +3556,7 @@ checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "nih_plug_xtask",
