@@ -1,0 +1,58 @@
+[package]
+name = "together-plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "AllTogetherPlugin - a VST3/CLAP host plugin with a node graph for VST3 and CLAP plugins"
+
+[lib]
+name = "together_plugin"
+# `rlib` lets the standalone executable reuse this host implementation as a library crate.
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Export `AllTogetherPlugin` (the standard VST3 plugin).
+default = ["main-plugin"]
+# Export `AllTogetherPlugin` (VST3). Mutually exclusive with `fx-plugin`.
+main-plugin = []
+# Export `AllTogetherPlugin FX` (VST3) in a dedicated build; used by `cargo xtask bundle`.
+fx-plugin = []
+
+[dependencies]
+# The `vst3` feature of nih-plug pulls in the GPLv3 `vst3-sys` bindings.
+nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683", features = ["assert_process_allocs"] }
+# egui editor support from the same pinned nih-plug revision (ISC).
+nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683" }
+# Same pinned revision as nih_plug_egui's transitive dependency. Enabling `windows_keyboard_workaround`
+# calls `Window::focus()` while an egui text field/IME is active, so Windows hosts such as Ableton
+# Live route keyboard events to the embedded baseview editor (MIT).
+egui-baseview = { git = "https://github.com/BillyDM/egui-baseview.git", rev = "ec70c3fe6b2f070dcacbc22924431edbe24bd1c0", features = ["windows_keyboard_workaround"] }
+# Format-agnostic hosting core (trait PluginInstance, backends); no nih-plug dependency.
+host-core = { path = "../crates/host-core", features = ["vst3", "clap"] }
+# Out-of-process plugin scanner coordination and JSON cache (no nih-plug dependency).
+plugin-scan = { path = "../crates/plugin-scan" }
+# Native file dialogs for the "Charger un plugin" button (MIT).
+rfd = "0.18.0"
+# Decoding cached plugin UI thumbnails in the node canvas (MIT OR Apache-2.0).
+image = { version = "0.24.9", default-features = false, features = ["png"] }
+# Graph state persistence (same versions already pulled in transitively by nih-plug).
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Base64 encoding of hosted plugin state blobs in the saved JSON format (MIT OR Apache-2.0).
+base64 = "0.23.1"
+# Low-level keyboard hook used while the editor is focused so Ctrl+Z/Ctrl+Y undo/redo the
+# plugin graph instead of being consumed by REAPER (MIT OR Apache-2.0, same version as host-core).
+windows = { version = "0.44.0", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_TextServices",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+# Same crate/version nih-plug already uses for its `assert_process_allocs` feature (BSD-1-Clause);
+# lets the unit tests wrap `process_block()` in `assert_no_alloc` in debug builds.
+assert_no_alloc = { git = "https://github.com/robbert-vdh/rust-assert-no-alloc.git", branch = "feature/nested-permit-forbid" }

@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/host-core",
+    "crates/host-cli",
+    "crates/plugin-scan",
+    "plugin",
+    "standalone",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "ISC"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+
+[profile.profiling]
+inherits = "release"
+debug = true
+strip = "none"

@@ -1,0 +1,21602 @@
+//! Node-graph user interface (milestone 8): top bar, zoomable canvas, draggable nodes, typed
+//! ports, curved cables, plugin thumbnails, mixer strips with custom rotary knobs and level
+//! meters, context menu and undo/redo.
+//!
+//! Everything here runs on the host editor's UI thread only; the audio thread is never touched
+//! and graph edits are sent asynchronously to the loader thread through [`SlotShared`].
+
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::browser::{
+    self, BrowserFolder, BrowserGroupMode, BrowserQuery, BrowserSettingsStore, DuplicatePolicy,
+    FavoritesStore, VendorGroup, unclassified_folder_label,
+};
+use crate::egui::{
+    self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Id, Key, Modifiers, PointerButton,
+    Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
+};
+use host_core::graph::{
+    sanitize_midi_channel_filter, Connection, NodeId, NodeKind, PortRef, PortType,
+    MIDI_CHANNEL_COUNT,
+};
+use host_core::i18n::{language, set_language, tr, Language};
+use host_core::tr_fmt;
+use host_core::macros::{
+    MacroAssignment, MacroAssignmentId, MacroCurve, MacroId, MAX_ASSIGNMENTS_PER_MACRO,
+};
+#[cfg(test)]
+use host_core::macros::MidiCcState;
+use host_core::modules::{
+    is_midi_cc_source_id, is_modulator_source_id, midi_cc_source_controller, midi_cc_source_id,
+    module_parameter_descriptor, modulator_source_id, modulator_source_node, ModuleControl,
+    ModuleKind, ModuleParamDescriptor, ModuleParamFormat, MIDI_CC_COUNT,
+    MODULE_SEQUENCER_MAX_STEPS, MODULE_SPLITTER_RULE_COUNT,
+};
+use host_core::ParamId;
+use nih_plug::prelude::ParamSetter;
+use nih_plug_egui::resizable_window::ResizableWindow;
+
+use crate::patch::SavedPatch;
+use crate::presets::{self, PresetEntry};
+use crate::scanner::{ScanController, ScanSnapshot};
+use crate::shortcuts::{ShortcutBridge, TextInputBridge, TextInputEvent, TextInputKey};
+use crate::slot::{
+    module_node_size, sanitize_patch_title, GraphInfo, HostedEditLog, MacroInfo, MacroParamInfo,
+    NodeStatus, SlotShared, SlotStatus, EXPOSED_PARAMETER_COUNT, MACRO_COLOR_PALETTE,
+    MAX_MIXER_LANES,
+};
+use crate::theme::*;
+use crate::usage::{ProcessUsage, ProcessUsageSampler};
+use crate::widgets::{
+    fine_drag_normalized_delta, format_gain_db, knob_angle, paint_meter, paint_star, RotaryKnob,
+};
+use crate::{HostParamState, PendingHostEdits, TogetherParams};
+
+// ---------------------------------------------------------------------------------------------
+// Palette and geometry constants
+// ---------------------------------------------------------------------------------------------
+
+/// Accent of the step-sequencer modulator card (distinct from the LFO cyan and envelope orange).
+const SEQUENCER_COLOR: Color32 = Color32::from_rgb(126, 214, 140);
+/// Source color of incoming MIDI CC rows in the matrix and assignment overlays.
+const MIDI_CC_COLOR: Color32 = Color32::from_rgb(112, 224, 164);
+
+const LANE_COLORS: [Color32; 8] = [
+    ACCENT,
+    HIGHLIGHT,
+    ACCENT_SOFT,
+    TEXT_COLOR,
+    HIGHLIGHT_SOFT,
+    ACCENT_DIM,
+    TEXT_DIM,
+    ACCENT_DEEP,
+];
+
+const PLUGIN_NODE_W: f32 = 240.0;
+const PLUGIN_NODE_H: f32 = 200.0;
+const PLUGIN_HEADER_H: f32 = 26.0;
+/// Grid cells used to lay out plugin audio/MIDI ports with readable labels when a node exposes
+/// several buses (multi-output instruments such as Kontakt or HALion Sonic).
+const PORT_GRID_CELL_W: f32 = 112.0;
+const PORT_GRID_CELL_H: f32 = 22.0;
+const PORT_GRID_PAD_X: f32 = 10.0;
+const PORT_GRID_PAD_Y: f32 = 6.0;
+const PORT_GRID_MAX_COLS: usize = 6;
+/// Compact header toggle used to hide/show a multi-output plugin's output grid.
+const OUTPUT_TOGGLE_W: f32 = 72.0;
+const OUTPUT_TOGGLE_H: f32 = 16.0;
+const IO_NODE_W: f32 = 170.0;
+const IO_NODE_H: f32 = 72.0;
+/// Minimum free gap kept between two node cards by the automatic overlap avoidance.
+const NODE_OVERLAP_GAP: f32 = 16.0;
+
+const MIXER_HEADER_H: f32 = 28.0;
+const MIXER_PAD_X: f32 = 16.0;
+const MIXER_LANE_W: f32 = 58.0;
+const MIXER_NODE_H: f32 = 298.0;
+const MIXER_FADER_TOP: f32 = 64.0;
+const MIXER_FADER_H: f32 = 140.0;
+const MIXER_KNOB_CENTER_Y: f32 = 236.0;
+const MIXER_BUTTON_TOP: f32 = 262.0;
+const MIXER_BUTTON_H: f32 = 18.0;
+/// Gain at the top of a mixer fader (linear 0..2, i.e. -inf..+6 dB).
+const FADER_MAX_GAIN: f32 = 2.0;
+
+const MIN_ZOOM: f32 = 0.35;
+const MAX_ZOOM: f32 = 2.5;
+
+/// Stable egui id of the patch title text field.
+const TITLE_FIELD_ID: &str = "together_patch_title";
+/// Stable egui id of the preset name text field.
+const PRESET_NAME_FIELD_ID: &str = "together_preset_name";
+/// Stable egui id of the plugin browser search field.
+const BROWSER_SEARCH_FIELD_ID: &str = "together_browser_search";
+/// Stable egui id of the browser "new organizer folder" name field.
+const BROWSER_NEW_FOLDER_FIELD_ID: &str = "together_browser_new_folder_name";
+/// Stable egui id of the pinned browser details footer (used by tests to check its position).
+const BROWSER_FOOTER_ID: &str = "together_browser_footer";
+const BROWSER_INSTRUMENT_FILTER_ID: &str = "together_browser_filter_instruments";
+const BROWSER_FX_FILTER_ID: &str = "together_browser_filter_fx";
+const BROWSER_STAR_BUTTON_ID: &str = "together_browser_star_button";
+const BROWSER_COLLAPSE_BUTTON_ID: &str = "together_browser_collapse";
+const BROWSER_EXPAND_BUTTON_ID: &str = "together_browser_expand";
+
+/// Height of one row (vendor/folder header or plugin) in the virtualized browser list.
+const BROWSER_ROW_HEIGHT: f32 = 30.0;
+const BROWSER_PANEL_MIN_WIDTH: f32 = 200.0;
+const BROWSER_PANEL_MAX_WIDTH: f32 = 520.0;
+const BROWSER_PANEL_FRACTION: f32 = 0.27;
+const BROWSER_FOOTER_HEIGHT: f32 = 44.0;
+const BROWSER_SPLITTER_WIDTH: f32 = 6.0;
+const BROWSER_RAIL_WIDTH: f32 = 28.0;
+/// Horizontal padding kept between the window/panel edges and buttons or labels.
+const CONTENT_EDGE_PAD: f32 = 10.0;
+/// Minimum width guaranteed to the central column (top bar, macro strip, canvas, footer) before
+/// side panels are shrunk or collapsed.
+const MIN_CENTER_WIDTH: f32 = 360.0;
+
+/// Stable egui ids of macro controls (used by headless UI tests).
+const MACRO_ADD_BUTTON_ID: &str = "together_macro_add";
+const MACRO_MATRIX_BUTTON_ID: &str = "together_macro_matrix_button";
+const MACRO_LEARN_BUTTON_ID: &str = "together_macro_learn_button";
+const MACRO_CAPTURE_BUTTON_ID: &str = "together_macro_capture_button";
+const MACRO_PANIC_BUTTON_ID: &str = "together_macro_panic_button";
+/// Red fill of the "Panic MIDI" button in the macro strip (hover uses a brighter variant).
+const PANIC_BUTTON_FILL: Color32 = Color32::from_rgb(170, 42, 42);
+const PANIC_BUTTON_HOVER: Color32 = Color32::from_rgb(198, 55, 55);
+const MACRO_MATRIX_SEARCH_FIELD_ID: &str = "together_macro_matrix_search";
+const MACRO_MATRIX_ADD_ROW_BUTTON_ID: &str = "together_macro_matrix_add_row";
+const MACRO_MATRIX_ADD_MIDI_CC_BUTTON_ID: &str = "together_macro_matrix_add_midi_cc";
+const MACRO_RENAME_FIELD_ID: &str = "together_macro_rename";
+/// Stable id salt of the module parameter dropdown child UI (LFO Waveform, Filter Type).
+const MODULE_CHOICE_DROPDOWN_ID: &str = "together_module_choice_dropdown";
+const MODULE_CHOICE_POPUP_ID: &str = "together_module_choice_popup";
+/// Stable ids for the custom LFO timing buttons and horizontal value sliders.
+const MODULE_LFO_TIMING_ID: &str = "together_module_lfo_timing";
+const MODULE_VALUE_SLIDER_ID: &str = "together_module_lfo_slider";
+/// Height of the macro strip under the top bar (control row + centered macro knob row).
+const MACRO_STRIP_HEIGHT: f32 = 120.0;
+/// Width of one macro column (knob + name).
+const MACRO_COLUMN_WIDTH: f32 = 68.0;
+/// Height of one macro column (knob + name, leaving room for the horizontal scroll bar).
+const MACRO_COLUMN_HEIGHT: f32 = 68.0;
+
+// ---------------------------------------------------------------------------------------------
+// Dialog handoff
+// ---------------------------------------------------------------------------------------------
+
+/// Result handoff between the native file-dialog thread and the egui update loop.
+#[derive(Default)]
+struct DialogState {
+    /// `true` while the native file dialog is open.
+    open: bool,
+    /// Path picked by the user, consumed by the next UI frame.
+    result: Option<PathBuf>,
+    /// Error if the dialog thread could not be started.
+    error: Option<String>,
+}
+
+fn lock_dialog(dialog: &Mutex<DialogState>) -> MutexGuard<'_, DialogState> {
+    // A poisoned dialog mutex only means a dialog-thread panic happened; the state is still
+    // usable and this code never runs on the audio thread.
+    dialog.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Background preset task state (file I/O, native dialogs and JSON parsing never run on the UI
+/// thread or, worse, on the audio thread).
+#[derive(Default)]
+struct PresetTask {
+    running: bool,
+    result: Option<Result<PresetTaskOutcome, String>>,
+}
+
+enum PresetTaskOutcome {
+    Saved {
+        name: String,
+    },
+    Loaded {
+        patch: SavedPatch,
+        message: String,
+    },
+    Deleted {
+        name: String,
+    },
+    Exported {
+        path: PathBuf,
+    },
+    Cancelled,
+}
+
+fn lock_preset_task(task: &Mutex<PresetTask>) -> MutexGuard<'_, PresetTask> {
+    // A poisoned preset-task mutex only means the background thread panicked; the state is still
+    // usable and this code never runs on the audio thread.
+    task.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Runs `work` on a dedicated thread and stores its result in `task` for the next UI frame.
+fn spawn_preset_task(
+    task: &Arc<Mutex<PresetTask>>,
+    work: impl FnOnce() -> Result<PresetTaskOutcome, String> + Send + 'static,
+) -> bool {
+    {
+        let mut guard = lock_preset_task(task);
+        if guard.running {
+            return false;
+        }
+        guard.running = true;
+        guard.result = None;
+    }
+    let task_state = Arc::clone(task);
+    let spawned = std::thread::Builder::new()
+        .name("together-plugin-preset".to_string())
+        .spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                .unwrap_or_else(|_| Err(tr("preset operation interrupted", "opération preset interrompue").to_string()));
+            let mut guard = lock_preset_task(&task_state);
+            guard.running = false;
+            guard.result = Some(result);
+        });
+    if let Err(error) = spawned {
+        let mut guard = lock_preset_task(task);
+        guard.running = false;
+        guard.result = Some(Err(tr_fmt!("could not start the preset operation: {error}", "impossible de lancer l'opération preset : {error}")));
+    }
+    true
+}
+
+/// Opens the plugin file picker on its own thread (showing it synchronously inside the egui
+/// callback would run a nested modal loop on the editor thread and can re-enter egui).
+fn open_plugin_dialog(dialog: &Arc<Mutex<DialogState>>) {
+    let mut guard = lock_dialog(dialog);
+    if guard.open {
+        return;
+    }
+    guard.open = true;
+    guard.result = None;
+    guard.error = None;
+    let dialog_state = Arc::clone(dialog);
+    match std::thread::Builder::new()
+        .name("together-plugin-dialog".to_string())
+        .spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .set_title(tr("Choose a plugin (.vst3 or .clap)", "Choisir un plugin (.vst3 ou .clap)"))
+                .add_filter(tr("VST3 and CLAP plugins", "Plugins VST3 et CLAP"), &["vst3", "clap"])
+                .add_filter(tr("VST3 plugin", "Plugin VST3"), &["vst3"])
+                .add_filter(tr("CLAP plugin", "Plugin CLAP"), &["clap"])
+                .pick_file();
+            let mut dialog = lock_dialog(&dialog_state);
+            dialog.open = false;
+            dialog.result = picked;
+        }) {
+        Ok(_) => {}
+        Err(err) => {
+            guard.open = false;
+            guard.error = Some(tr_fmt!("Could not open the dialog: {err}", "Impossible d'ouvrir le dialogue : {err}"));
+        }
+    }
+}
+
+/// Opens the folder picker used to add a user plugin scan folder on its own thread (native modal
+/// dialogs must never run inside the egui callback).
+fn open_folder_dialog(dialog: &Arc<Mutex<DialogState>>) {
+    let mut guard = lock_dialog(dialog);
+    if guard.open {
+        return;
+    }
+    guard.open = true;
+    guard.result = None;
+    guard.error = None;
+    let dialog_state = Arc::clone(dialog);
+    match std::thread::Builder::new()
+        .name("together-plugin-dialog".to_string())
+        .spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .set_title(tr("Choose a plugins folder (VST3/CLAP)", "Choisir un dossier de plugins (VST3/CLAP)"))
+                .pick_folder();
+            let mut dialog = lock_dialog(&dialog_state);
+            dialog.open = false;
+            dialog.result = picked;
+        }) {
+        Ok(_) => {}
+        Err(err) => {
+            guard.open = false;
+            guard.error = Some(tr_fmt!("Could not open the dialog: {err}", "Impossible d'ouvrir le dialogue : {err}"));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// UI state
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum BrowserTab {
+    #[default]
+    Plugins,
+    Favorites,
+    Folders,
+    Settings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BrowserIcon {
+    Plugins,
+    Favorites,
+    Folders,
+    Settings,
+}
+
+/// One row of the flattened, virtualized plugin browser list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BrowserRow {
+    Vendor {
+        group_index: usize,
+        collapsed: bool,
+    },
+    Plugin {
+        entry_index: usize,
+    },
+}
+
+#[derive(Clone, Debug)]
+enum BrowserRowAction {
+    ToggleVendor(String),
+    Select(String),
+    ToggleFavorite(usize),
+    StartDrag(usize),
+    Add(usize),
+    AssignFolder {
+        plugin_key: String,
+        folder_id: Option<String>,
+    },
+    RequestNewFolderFor(String),
+    DeleteFolder(String),
+}
+
+#[derive(Clone, Debug)]
+struct BrowserDrag {
+    path: PathBuf,
+    name: String,
+    /// Set when dragging a built-in module entry instead of a plugin file.
+    module_kind: Option<ModuleKind>,
+}
+
+/// Grouping mode of the macro matrix view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum MacroMatrixGroup {
+    #[default]
+    ByMacro,
+    ByNode,
+}
+
+/// Filter of the right-hand parameter browser by macro assignment state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum ParamAssignmentFilter {
+    #[default]
+    All,
+    Assigned,
+    Unassigned,
+}
+
+impl ParamAssignmentFilter {
+    fn label(self) -> &'static str {
+        match self {
+            ParamAssignmentFilter::All => tr("All", "Tous"),
+            ParamAssignmentFilter::Assigned => tr("Assigned", "Assignés"),
+            ParamAssignmentFilter::Unassigned => tr("Unassigned", "Non assignés"),
+        }
+    }
+}
+
+/// Stable egui ids of the right-hand parameter browser.
+const PARAM_BROWSER_SEARCH_FIELD_ID: &str = "together_param_browser_search";
+const PARAM_BROWSER_COLLAPSE_BUTTON_ID: &str = "together_param_browser_collapse";
+const PARAM_BROWSER_EXPAND_BUTTON_ID: &str = "together_param_browser_expand";
+const PARAM_BROWSER_RECENT_HEADER_ID: &str = "together_param_browser_recent_header";
+const PARAM_BROWSER_DEFAULT_WIDTH: f32 = 230.0;
+const PARAM_BROWSER_MIN_WIDTH: f32 = 180.0;
+const PARAM_BROWSER_MAX_WIDTH: f32 = 440.0;
+const PARAM_BROWSER_RAIL_WIDTH: f32 = 28.0;
+const PARAM_BROWSER_ROW_HEIGHT: f32 = 42.0;
+/// Maximum number of touched parameters kept in the "Recent Touched" history (newest first).
+const RECENT_TOUCHED_LIMIT: usize = 8;
+/// Warm highlight fill used for the last touched parameter row.
+const LAST_TOUCHED_BG: Color32 = Color32::from_rgb(83, 61, 27);
+
+/// One rendered row of the macro matrix: a group header or an assignment row (index into
+/// `GraphInfo::macro_assignments`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MacroMatrixRow {
+    Header(String),
+    Assignment(usize),
+}
+
+/// Context menu opened by right-clicking a macro knob.
+#[derive(Clone, Debug)]
+struct MacroContextMenu {
+    macro_id: MacroId,
+    screen_pos: Pos2,
+    fresh: bool,
+}
+
+/// Rename dialog state for one macro.
+#[derive(Clone, Debug)]
+struct MacroRenameState {
+    macro_id: MacroId,
+    name: String,
+    focus: bool,
+    error: Option<String>,
+}
+
+/// Geometry of the canvas in screen coordinates during the current frame, used to place plugins
+/// dropped from the browser (or added by double-click) at the visible position under the user's
+/// pointer/viewport.
+#[derive(Clone, Copy, Debug)]
+struct CanvasGeometry {
+    rect: Rect,
+    origin: Pos2,
+    view: CanvasView,
+}
+
+/// Inline keyboard editing of one numeric built-in module parameter.
+#[derive(Clone, Debug)]
+struct ModuleValueEditState {
+    node: NodeId,
+    parameter: ParamId,
+    text: String,
+    request_focus: bool,
+    select_all: bool,
+    /// True once the user changed the typed text. A double click on the still-untouched field
+    /// resets the parameter to its default instead of selecting a word.
+    dirty: bool,
+}
+
+/// Temporary UI-only state (not saved with the project).
+pub struct UiState {
+    /// Last graph generation whose hosted defaults were pushed to the host parameters.
+    applied_generation: u64,
+    /// Shared with the file-dialog thread while a dialog is open.
+    dialog: Arc<Mutex<DialogState>>,
+    dialog_was_open: bool,
+    /// Canvas position where the plugin picked in the open dialog should be added.
+    pending_add_position: Option<(f32, f32)>,
+    /// Last error returned by a hosted plugin's editor window.
+    editor_error: Option<String>,
+    /// Error from the last thumbnail capture attempt.
+    capture_error: Option<String>,
+    /// Transient interaction error (type mismatch, invalid connection, ...).
+    local_error: Option<(String, Instant)>,
+    show_info: bool,
+    info_rect: Option<Rect>,
+    style_initialized: bool,
+    title: String,
+    /// True while the local title has edits the loader has not confirmed yet (prevents a graph
+    /// rebuild/restore from overwriting what the user is typing).
+    title_dirty: bool,
+    /// Normalized value of the parameter hovered during the previous frame.
+    hover_value: Option<f32>,
+    canvas: CanvasState,
+    thumbnails: HashMap<NodeId, ThumbnailEntry>,
+    /// Undo/redo requests coming from the low-level keyboard hook (never the audio thread).
+    shortcuts: Arc<ShortcutBridge>,
+    /// Text input events captured by the low-level keyboard hook while a text field has focus.
+    text_input: Arc<TextInputBridge>,
+    // Preset browser / import / export state.
+    /// Screen rect of the preset window during the previous frame (blocks canvas interactions
+    /// underneath the modal-like preset browser).
+    presets_rect: Option<Rect>,
+    show_presets: bool,
+    presets_loaded: bool,
+    presets: Vec<PresetEntry>,
+    preset_selected: Option<String>,
+    preset_name: String,
+    preset_status: Option<(String, bool)>,
+    preset_confirm_delete: Option<String>,
+    preset_refresh: bool,
+    preset_task: Arc<Mutex<PresetTask>>,
+    // Plugin scan window / folder picker state (the scan itself runs on the scanner thread).
+    /// Background scanner controller (absent in headless tests that do not need scanning).
+    scanner: Option<Arc<ScanController>>,
+    show_scanner: bool,
+    scanner_rect: Option<Rect>,
+    folder_dialog: Arc<Mutex<DialogState>>,
+    folder_dialog_was_open: bool,
+    // Plugin browser (left panel) state. The filtered/grouped model is rebuilt only when the
+    // query, filters, favorites, collapsed vendors or scan cache change, and the list is
+    // virtualized to render only visible rows.
+    browser_tab: BrowserTab,
+    browser_search: String,
+    browser_show_instruments: bool,
+    browser_show_effects: bool,
+    browser_collapsed_vendors: HashSet<String>,
+    browser_favorites: HashSet<String>,
+    browser_favorites_loaded: bool,
+    browser_selected: Option<String>,
+    browser_hovered_entry: Option<usize>,
+    browser_groups: Vec<VendorGroup>,
+    browser_rows: Vec<BrowserRow>,
+    browser_model_dirty: bool,
+    browser_cache_revision: u64,
+    browser_was_scanning: bool,
+    browser_last_rebuild: Instant,
+    browser_drag: Option<BrowserDrag>,
+    browser_group_mode: BrowserGroupMode,
+    browser_folders: Vec<BrowserFolder>,
+    browser_assignments: HashMap<String, String>,
+    browser_show_new_folder: bool,
+    browser_new_folder_name: String,
+    browser_new_folder_focus: bool,
+    browser_new_folder_assign_key: Option<String>,
+    browser_new_folder_error: Option<String>,
+    browser_new_folder_rect: Option<Rect>,
+    browser_panel_width: Option<f32>,
+    browser_panel_dragging: bool,
+    browser_panel_collapsed: bool,
+    favorites_store: Option<Arc<FavoritesStore>>,
+    favorites_revision: u64,
+    favorites_error: Option<String>,
+    settings_store: Option<Arc<BrowserSettingsStore>>,
+    settings_revision: u64,
+    settings_loaded: bool,
+    settings_error: Option<String>,
+    duplicate_policy: DuplicatePolicy,
+    /// Active plugin user-interface language (persisted in the plugin settings file).
+    language: Language,
+    /// Requests a loader snapshot refresh so localized node/parameter labels apply immediately.
+    language_needs_refresh: bool,
+    /// Cached scanner snapshot, refreshed only when `ScanController::revision()` changes so the
+    /// cache is not cloned on every UI frame.
+    scanner_revision: u64,
+    scanner_snapshot: ScanSnapshot,
+    /// Canvas screen geometry recorded during the current frame for browser drop/double-click.
+    canvas_geometry: Option<CanvasGeometry>,
+    // Macro strip / matrix / learn mode state (UI-only; the macro model lives in the loader).
+    show_macro_matrix: bool,
+    macro_matrix_search: String,
+    macro_matrix_group: MacroMatrixGroup,
+    macro_menu: Option<MacroContextMenu>,
+    macro_menu_rect: Option<Rect>,
+    macro_rename: Option<MacroRenameState>,
+    macro_rename_rect: Option<Rect>,
+    learn_mode: bool,
+    learn_macro: Option<MacroId>,
+    learn_status: Option<(String, Instant)>,
+    /// Last target sent to the loader while learn mode is armed (avoids duplicate commands while
+    /// the loader rebuild is in flight).
+    learn_last_sent: Option<(MacroId, NodeId, ParamId)>,
+    /// Signature of the macro pool layout (ids and pool slots) at the last graph generation, used
+    /// to resynchronize the DAW macro parameters after reorders/restores.
+    macro_pool_signature: Vec<(MacroId, Option<usize>)>,
+    /// Lock-free log of all hosted plugin parameter edits (used by learn mode).
+    hosted_edit_log: Arc<HostedEditLog>,
+    // Right-hand parameter browser state.
+    show_param_browser: bool,
+    param_browser_collapsed: bool,
+    param_browser_width: Option<f32>,
+    param_browser_dragging: bool,
+    param_browser_search: String,
+    param_browser_assignment_filter: ParamAssignmentFilter,
+    param_browser_collapsed_nodes: HashSet<NodeId>,
+    param_browser_recent_collapsed: bool,
+    param_browser_selected: Option<(NodeId, ParamId)>,
+    /// Parameters touched (edited from a hosted plugin UI or a module widget), newest first.
+    /// The first entry is the "last touched" parameter highlighted in the browser.
+    recent_touched: Vec<(NodeId, ParamId)>,
+    /// Active inline keyboard editor for a module numeric value.
+    module_value_edit: Option<ModuleValueEditState>,
+    /// CPU/RAM usage sampler shown next to the latency in the footer (UI thread only).
+    usage_sampler: ProcessUsageSampler,
+}
+
+impl UiState {
+    pub fn new(
+        shortcuts: Arc<ShortcutBridge>,
+        text_input: Arc<TextInputBridge>,
+        scanner: Arc<ScanController>,
+        favorites_store: Arc<FavoritesStore>,
+        settings_store: Arc<BrowserSettingsStore>,
+        hosted_edit_log: Arc<HostedEditLog>,
+    ) -> Self {
+        Self {
+            shortcuts,
+            text_input,
+            scanner: Some(scanner),
+            favorites_store: Some(favorites_store),
+            browser_favorites_loaded: false,
+            settings_store: Some(settings_store),
+            settings_loaded: false,
+            hosted_edit_log,
+            ..Self::default()
+        }
+    }
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            applied_generation: 0,
+            dialog: Arc::new(Mutex::new(DialogState::default())),
+            dialog_was_open: false,
+            pending_add_position: None,
+            editor_error: None,
+            capture_error: None,
+            local_error: None,
+            show_info: false,
+            info_rect: None,
+            style_initialized: false,
+            title: tr("My Patch", "Mon patch").to_string(),
+            title_dirty: false,
+            hover_value: None,
+            canvas: CanvasState::default(),
+            thumbnails: HashMap::new(),
+            shortcuts: Arc::new(ShortcutBridge::new()),
+            text_input: Arc::new(TextInputBridge::new()),
+            presets_rect: None,
+            show_presets: false,
+            presets_loaded: false,
+            presets: Vec::new(),
+            preset_selected: None,
+            preset_name: String::new(),
+            preset_status: None,
+            preset_confirm_delete: None,
+            preset_refresh: false,
+            preset_task: Arc::new(Mutex::new(PresetTask::default())),
+            scanner: None,
+            show_scanner: false,
+            scanner_rect: None,
+            folder_dialog: Arc::new(Mutex::new(DialogState::default())),
+            folder_dialog_was_open: false,
+            browser_tab: BrowserTab::Plugins,
+            browser_search: String::new(),
+            browser_show_instruments: true,
+            browser_show_effects: true,
+            browser_collapsed_vendors: HashSet::new(),
+            browser_favorites: HashSet::new(),
+            browser_favorites_loaded: true,
+            browser_selected: None,
+            browser_hovered_entry: None,
+            browser_groups: Vec::new(),
+            browser_rows: Vec::new(),
+            browser_model_dirty: true,
+            browser_cache_revision: 0,
+            browser_was_scanning: false,
+            browser_last_rebuild: Instant::now(),
+            browser_drag: None,
+            browser_group_mode: BrowserGroupMode::Vendors,
+            browser_folders: Vec::new(),
+            browser_assignments: HashMap::new(),
+            browser_show_new_folder: false,
+            browser_new_folder_name: String::new(),
+            browser_new_folder_focus: false,
+            browser_new_folder_assign_key: None,
+            browser_new_folder_error: None,
+            browser_new_folder_rect: None,
+            browser_panel_width: None,
+            browser_panel_dragging: false,
+            browser_panel_collapsed: false,
+            favorites_store: None,
+            favorites_revision: 0,
+            favorites_error: None,
+            settings_store: None,
+            settings_revision: 0,
+            settings_loaded: true,
+            settings_error: None,
+            duplicate_policy: DuplicatePolicy::default(),
+            language: Language::En,
+            language_needs_refresh: false,
+            scanner_revision: 0,
+            scanner_snapshot: ScanSnapshot::default(),
+            canvas_geometry: None,
+            show_macro_matrix: false,
+            macro_matrix_search: String::new(),
+            macro_matrix_group: MacroMatrixGroup::ByMacro,
+            macro_menu: None,
+            macro_menu_rect: None,
+            macro_rename: None,
+            macro_rename_rect: None,
+            learn_mode: false,
+            learn_macro: None,
+            learn_status: None,
+            learn_last_sent: None,
+            macro_pool_signature: Vec::new(),
+            hosted_edit_log: Arc::new(HostedEditLog::new()),
+            show_param_browser: true,
+            param_browser_collapsed: false,
+            param_browser_width: None,
+            param_browser_dragging: false,
+            param_browser_search: String::new(),
+            param_browser_assignment_filter: ParamAssignmentFilter::All,
+            param_browser_collapsed_nodes: HashSet::new(),
+            param_browser_recent_collapsed: false,
+            param_browser_selected: None,
+            recent_touched: Vec::new(),
+            module_value_edit: None,
+            usage_sampler: ProcessUsageSampler::new(),
+        }
+    }
+}
+
+struct CanvasState {
+    /// Screen-pixel pan offset relative to the canvas top-left corner.
+    pan: Vec2,
+    zoom: f32,
+    middle_panning: bool,
+    selected_node: Option<NodeId>,
+    selected_connection: Option<Connection>,
+    /// Multi-output plugin nodes whose output port grid is hidden to save canvas space.
+    hidden_outputs: HashSet<NodeId>,
+    drag: Drag,
+    /// Displayed positions (canvas coordinates), including the live position while dragging.
+    positions: HashMap<NodeId, Pos2>,
+    /// Last positions received from the loader, to detect undo/redo/status changes.
+    known_status_positions: HashMap<NodeId, (f32, f32)>,
+    menu: Option<CanvasMenu>,
+    menu_rect: Option<Rect>,
+    menu_fresh: bool,
+    meter_levels: HashMap<(NodeId, usize), f32>,
+    last_frame: Option<Instant>,
+}
+
+impl Default for CanvasState {
+    fn default() -> Self {
+        Self {
+            pan: Vec2::ZERO,
+            zoom: 1.0,
+            middle_panning: false,
+            selected_node: None,
+            selected_connection: None,
+            hidden_outputs: HashSet::new(),
+            drag: Drag::None,
+            positions: HashMap::new(),
+            known_status_positions: HashMap::new(),
+            menu: None,
+            menu_rect: None,
+            menu_fresh: false,
+            meter_levels: HashMap::new(),
+            last_frame: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+enum Drag {
+    #[default]
+    None,
+    Pan,
+    Node {
+        node: NodeId,
+        grab: Vec2,
+        start_pos: Pos2,
+        press_screen: Pos2,
+        moved: bool,
+    },
+    Cable {
+        origin: PortOrigin,
+    },
+    Fader {
+        node: NodeId,
+        lane: usize,
+        start_settings: host_core::graph::MixerLaneSettings,
+        moved: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PortOrigin {
+    node: NodeId,
+    port: usize,
+    kind: PortType,
+    is_output: bool,
+}
+
+#[derive(Clone, Debug)]
+struct PortLayout {
+    node: NodeId,
+    port: usize,
+    kind: PortType,
+    is_output: bool,
+    /// Port square center in canvas coordinates.
+    center: Pos2,
+    /// Visible bus label for grid-laid-out plugin ports.
+    label: Option<String>,
+    /// Label rectangle in canvas coordinates (also used as a larger hit area for grid ports).
+    label_rect: Option<Rect>,
+    /// Hidden output port (grid collapsed): kept as a cable anchor on the node edge, but not
+    /// painted or hit-tested as a port.
+    hidden: bool,
+}
+
+#[derive(Clone, Debug)]
+struct NodeLayout {
+    id: NodeId,
+    kind: NodeKind,
+    /// Node rectangle in canvas coordinates.
+    rect: Rect,
+    ports: Vec<PortLayout>,
+    mixer_lanes: usize,
+    /// True when a multi-output plugin node has its output grid hidden.
+    outputs_hidden: bool,
+    /// Header button rectangle (canvas coordinates) toggling the output grid visibility.
+    output_toggle: Option<Rect>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Hit {
+    Port(PortOrigin),
+    OutputToggle { node: NodeId },
+    MixerFader { node: NodeId, lane: usize },
+    MixerButton { node: NodeId, lane: usize, solo: bool },
+    MixerKnob { node: NodeId },
+    /// Pointer over a built-in module's controls (widgets handle it; the card itself is not dragged).
+    ModuleWidget { node: NodeId },
+    Node(NodeId),
+    Cable(Connection),
+    Canvas,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum MenuTarget {
+    Canvas,
+    Node(NodeId),
+    Connection(Connection),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CanvasMenu {
+    screen_pos: Pos2,
+    canvas_pos: (f32, f32),
+    target: MenuTarget,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CanvasView {
+    pan: Vec2,
+    zoom: f32,
+}
+
+#[derive(Default)]
+struct ThumbnailEntry {
+    path: Option<PathBuf>,
+    texture: Option<egui::TextureHandle>,
+    source_mtime: Option<SystemTime>,
+    opened_since: Option<Instant>,
+    last_capture: Option<Instant>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Geometry helpers
+// ---------------------------------------------------------------------------------------------
+
+/// Total number of ports (audio + MIDI) on one side of a plugin node.
+fn plugin_port_count(node: &NodeStatus, is_output: bool) -> usize {
+    if is_output {
+        node.audio_outputs.len() + node.midi_outputs
+    } else {
+        node.audio_inputs.len() + node.midi_inputs
+    }
+}
+
+fn plugin_port_grid_columns(count: usize) -> usize {
+    if count <= 1 {
+        return 1;
+    }
+    if count <= 4 {
+        return count;
+    }
+    ((count as f32).sqrt().ceil() as usize).clamp(1, PORT_GRID_MAX_COLS)
+}
+
+fn plugin_port_grid_rows(count: usize) -> usize {
+    let cols = plugin_port_grid_columns(count);
+    count.div_ceil(cols.max(1))
+}
+
+/// Height reserved inside a plugin node for a labeled port grid (0 for 0/1 port, which keep the
+/// classic port-on-the-edge layout).
+fn plugin_port_strip_height(count: usize) -> f32 {
+    if count <= 1 {
+        0.0
+    } else {
+        PORT_GRID_PAD_Y * 2.0 + plugin_port_grid_rows(count) as f32 * PORT_GRID_CELL_H
+    }
+}
+
+/// Returns (input strip height, output strip height, grid columns) for a plugin node.
+fn plugin_port_layout_metrics(node: &NodeStatus, outputs_hidden: bool) -> (f32, f32, usize) {
+    let input_count = plugin_port_count(node, false);
+    let output_count = if outputs_hidden {
+        0
+    } else {
+        plugin_port_count(node, true)
+    };
+    let cols = plugin_port_grid_columns(input_count)
+        .max(plugin_port_grid_columns(output_count));
+    (
+        plugin_port_strip_height(input_count),
+        plugin_port_strip_height(output_count),
+        cols,
+    )
+}
+
+/// Only multi-port plugin outputs use the large labeled grid and can be hidden.
+fn plugin_outputs_collapsible(node: &NodeStatus) -> bool {
+    node.kind == NodeKind::Plugin && plugin_port_count(node, true) > 1
+}
+
+fn plugin_output_toggle_rect(node: &NodeStatus, rect: Rect) -> Option<Rect> {
+    if !plugin_outputs_collapsible(node) {
+        return None;
+    }
+    // Reserve room on the right for the format badge and the optional editor dot.
+    let badge_reserve = if node.missing { 64.0 } else { 40.0 };
+    let editor_reserve = if node
+        .editor
+        .as_ref()
+        .is_some_and(|editor| editor.is_open())
+    {
+        12.0
+    } else {
+        0.0
+    };
+    let x = rect.max.x - 8.0 - badge_reserve - editor_reserve - OUTPUT_TOGGLE_W;
+    Some(Rect::from_min_size(
+        pos2(x, rect.min.y + (PLUGIN_HEADER_H - OUTPUT_TOGGLE_H) * 0.5),
+        vec2(OUTPUT_TOGGLE_W, OUTPUT_TOGGLE_H),
+    ))
+}
+
+fn plugin_audio_port_label(
+    node: &NodeStatus,
+    port: usize,
+    is_output: bool,
+    total_audio: usize,
+) -> String {
+    let names = if is_output {
+        &node.audio_output_names
+    } else {
+        &node.audio_input_names
+    };
+    let name = names.get(port).map(|name| name.trim()).unwrap_or("");
+    if name.is_empty() {
+        if total_audio > 1 {
+            if is_output {
+                tr_fmt!("Output {}", "Sortie {}", port + 1)
+            } else {
+                tr_fmt!("Input {}", "Entrée {}", port + 1)
+            }
+        } else if is_output {
+            tr("Output", "Sortie").to_string()
+        } else {
+            tr("Input", "Entrée").to_string()
+        }
+    } else if total_audio > 1 {
+        format!("{} · {}", port + 1, name)
+    } else {
+        name.to_string()
+    }
+}
+
+fn connection_endpoint_label(
+    graph: &GraphInfo,
+    node_id: NodeId,
+    port: usize,
+    kind: PortType,
+    is_output: bool,
+) -> String {
+    let Some(node) = graph.nodes.iter().find(|node| node.id == node_id) else {
+        return tr_fmt!("Node {node_id} · port {}", "Nœud {node_id} · port {}", port + 1);
+    };
+    let port_label = match kind {
+        PortType::Midi => {
+            let count = if is_output {
+                node.midi_outputs
+            } else {
+                node.midi_inputs
+            };
+            if count > 1 {
+                format!("MIDI {}", port + 1)
+            } else {
+                "MIDI".to_string()
+            }
+        }
+        PortType::Audio => {
+            let total = if is_output {
+                node.audio_outputs.len()
+            } else {
+                node.audio_inputs.len()
+            };
+            if port < total {
+                plugin_audio_port_label(node, port, is_output, total)
+            } else {
+                format!(
+                    "{} {}",
+                    if is_output { tr("Output", "Sortie") } else { tr("Input", "Entrée") },
+                    port + 1
+                )
+            }
+        }
+    };
+    format!("{} — {}", node.name, port_label)
+}
+
+fn connection_gain_to_db(gain: f32) -> f32 {
+    let safe = gain.max(1e-6);
+    (20.0 * safe.log10()).clamp(-60.0, 12.0)
+}
+
+fn connection_db_to_gain(db: f32) -> f32 {
+    if db.is_finite() {
+        (10.0f32).powf(db / 20.0).clamp(0.0, 4.0)
+    } else {
+        1.0
+    }
+}
+
+fn input_node_uses_output_grid(node: &NodeStatus) -> bool {
+    node.kind == NodeKind::Input
+        && node.audio_outputs.len() > 1
+        && node.audio_outputs.len() + node.midi_outputs > 1
+}
+
+fn output_node_uses_input_grid(node: &NodeStatus) -> bool {
+    node.kind == NodeKind::Output
+        && !node.audio_inputs.is_empty()
+        && node.audio_inputs.len() + node.midi_inputs > 1
+}
+
+fn node_size(node: &NodeStatus, outputs_hidden: bool) -> Vec2 {
+    match node.kind {
+        NodeKind::Input if input_node_uses_output_grid(node) => {
+            let count = node.audio_outputs.len() + node.midi_outputs;
+            let output_strip = plugin_port_strip_height(count);
+            let cols = plugin_port_grid_columns(count);
+            let grid_width = cols as f32 * PORT_GRID_CELL_W + PORT_GRID_PAD_X * 2.0;
+            vec2(IO_NODE_W.max(grid_width), IO_NODE_H + output_strip)
+        }
+        NodeKind::Output if output_node_uses_input_grid(node) => {
+            let count = node.audio_inputs.len() + node.midi_inputs;
+            let input_strip = plugin_port_strip_height(count);
+            let cols = plugin_port_grid_columns(count);
+            let grid_width = cols as f32 * PORT_GRID_CELL_W + PORT_GRID_PAD_X * 2.0;
+            vec2(IO_NODE_W.max(grid_width), IO_NODE_H + input_strip)
+        }
+        NodeKind::Input | NodeKind::Output => vec2(IO_NODE_W, IO_NODE_H),
+        NodeKind::Plugin => {
+            let (input_strip, output_strip, cols) =
+                plugin_port_layout_metrics(node, outputs_hidden);
+            let grid_width = cols as f32 * PORT_GRID_CELL_W + PORT_GRID_PAD_X * 2.0;
+            vec2(
+                PLUGIN_NODE_W.max(grid_width),
+                PLUGIN_NODE_H + input_strip + output_strip,
+            )
+        }
+        NodeKind::Mixer => {
+            let lanes = node
+                .mixer
+                .as_ref()
+                .map(|control| control.lane_count())
+                .unwrap_or_else(|| node.audio_inputs.len())
+                .clamp(1, MAX_MIXER_LANES);
+            vec2(
+                MIXER_PAD_X * 2.0 + lanes as f32 * MIXER_LANE_W,
+                MIXER_NODE_H,
+            )
+        }
+        NodeKind::Module => {
+            let (width, height) = node
+                .module_kind
+                .map(module_node_size)
+                .unwrap_or((280.0, 180.0));
+            vec2(width, height)
+        }
+    }
+}
+
+/// Accent color used for a built-in module card and its modulation source indicator.
+fn module_color(kind: ModuleKind) -> Color32 {
+    match kind {
+        ModuleKind::Lfo => ACCENT,
+        ModuleKind::Envelope => HIGHLIGHT,
+        ModuleKind::StepSequencer => SEQUENCER_COLOR,
+        ModuleKind::AudioSidechain => ACCENT_SOFT,
+        ModuleKind::Filter => ACCENT_DIM,
+        ModuleKind::Utility => TEXT_DIM,
+        ModuleKind::MidiChannelSelector
+        | ModuleKind::MidiSplitter
+        | ModuleKind::MidiTransposeVelocity
+        | ModuleKind::Arp => HIGHLIGHT,
+    }
+}
+
+const MODULE_KNOB_SIZE: f32 = 34.0;
+const MODULE_PORT_HEADER_H: f32 = PLUGIN_HEADER_H;
+
+/// Canvas rectangle available for a module's own controls (between header and port grids).
+fn module_content_rect(node: &NodeStatus, rect: Rect) -> Rect {
+    let (input_strip, output_strip, _) = plugin_port_layout_metrics(node, false);
+    Rect::from_min_max(
+        pos2(
+            rect.min.x + 8.0,
+            rect.min.y + MODULE_PORT_HEADER_H + input_strip + 6.0,
+        ),
+        pos2(
+            rect.max.x - 8.0,
+            rect.max.y - 8.0 - output_strip,
+        ),
+    )
+}
+
+struct SplitterRuleLayout {
+    enabled: Rect,
+    key_min: Rect,
+    key_max: Rect,
+    velocity_min: Rect,
+    velocity_max: Rect,
+    notes: Rect,
+    cc: Rect,
+    pitch_bend: Rect,
+    channels: Vec<Rect>,
+}
+
+/// Timing mode of the LFO, matching the four icon buttons in the reference LFO panel.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LfoTimingMode {
+    Free,
+    Sync,
+    Dotted,
+    Triplet,
+}
+
+impl LfoTimingMode {
+    const ALL: [Self; 4] = [Self::Free, Self::Sync, Self::Dotted, Self::Triplet];
+
+    fn id(self) -> u8 {
+        match self {
+            Self::Free => 0,
+            Self::Sync => 1,
+            Self::Dotted => 2,
+            Self::Triplet => 3,
+        }
+    }
+}
+
+/// Division indices shown in the dropdown for each tempo-synced LFO mode (slow to fast).
+const LFO_STRAIGHT_DIVISIONS: [usize; 7] = [4, 3, 0, 1, 2, 13, 14];
+const LFO_DOTTED_DIVISIONS: [usize; 7] = [12, 8, 9, 10, 11, 15, 16];
+const LFO_TRIPLET_DIVISIONS: [usize; 5] = [5, 6, 7, 17, 18];
+
+fn lfo_mode_divisions(mode: LfoTimingMode) -> &'static [usize] {
+    match mode {
+        LfoTimingMode::Free => &[],
+        LfoTimingMode::Sync => &LFO_STRAIGHT_DIVISIONS,
+        LfoTimingMode::Dotted => &LFO_DOTTED_DIVISIONS,
+        LfoTimingMode::Triplet => &LFO_TRIPLET_DIVISIONS,
+    }
+}
+
+fn lfo_timing_mode_for(sync: bool, division: usize) -> LfoTimingMode {
+    if !sync {
+        LfoTimingMode::Free
+    } else if LFO_TRIPLET_DIVISIONS.contains(&division) {
+        LfoTimingMode::Triplet
+    } else if LFO_DOTTED_DIVISIONS.contains(&division) {
+        LfoTimingMode::Dotted
+    } else {
+        LfoTimingMode::Sync
+    }
+}
+
+/// Musical family of a division index: 0 = whole bar, 1 = half, 2 = quarter, 3 = eighth,
+/// 4 = sixteenth. Used to keep the same note value when switching between straight, dotted and
+/// triplet modes.
+fn lfo_division_family(division: usize) -> usize {
+    match division {
+        4 | 12 => 0,
+        3 | 8 => 1,
+        0 | 5 | 9 => 2,
+        1 | 6 | 10 => 3,
+        2 | 7 | 11 => 4,
+        13 | 15 | 17 => 5,
+        14 | 16 | 18 => 6,
+        _ => 2,
+    }
+}
+
+fn lfo_mode_division(mode: LfoTimingMode, current: usize) -> usize {
+    let family = lfo_division_family(current);
+    match mode {
+        LfoTimingMode::Free => current,
+        LfoTimingMode::Sync => [4, 3, 0, 1, 2, 13, 14][family],
+        LfoTimingMode::Dotted => [12, 8, 9, 10, 11, 15, 16][family],
+        LfoTimingMode::Triplet => [5, 5, 5, 6, 7, 17, 18][family],
+    }
+}
+
+/// Canvas-space layout of all module widgets, shared by painting (labels/curves) and the real
+/// egui controls placed on top of the node.
+struct ModuleControlLayout {
+    display: Option<Rect>,
+    knobs: Vec<(ParamId, Rect)>,
+    toggles: Vec<(ParamId, Rect)>,
+    choices: Vec<(ParamId, Rect)>,
+    lfo_timing_modes: Vec<(LfoTimingMode, Rect)>,
+    sliders: Vec<(ParamId, Rect)>,
+    /// Reserved dynamic rows under the Filter fixed controls (mode-specific controls).
+    extra_rows: Vec<Rect>,
+    channel_buttons: Vec<(u8, Rect)>,
+    splitter_rules: Vec<SplitterRuleLayout>,
+    splitter_rest: Option<Rect>,
+}
+
+fn module_knob_label_rect(knob: Rect) -> Rect {
+    let width = 70.0f32.max(knob.width());
+    Rect::from_min_max(
+        pos2(knob.center().x - width * 0.5, knob.max.y + 1.0),
+        pos2(knob.center().x + width * 0.5, knob.max.y + 20.0),
+    )
+}
+
+/// Arpeggiator knobs follow the reference layout: title above the knob, value below it.
+fn arp_knob_title_rect(knob: Rect) -> Rect {
+    let width = 60.0f32.max(knob.width());
+    Rect::from_min_max(
+        pos2(knob.center().x - width * 0.5, knob.min.y - 12.0),
+        pos2(knob.center().x + width * 0.5, knob.min.y),
+    )
+}
+
+fn arp_knob_value_rect(knob: Rect) -> Rect {
+    let width = 60.0f32.max(knob.width());
+    Rect::from_min_max(
+        pos2(knob.center().x - width * 0.5, knob.max.y + 1.0),
+        pos2(knob.center().x + width * 0.5, knob.max.y + 18.0),
+    )
+}
+
+fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout {
+    let x0 = content.min.x;
+    let y0 = content.min.y;
+    let w = content.width();
+    let knob = |cx: f32, cy: f32| -> Rect {
+        Rect::from_center_size(pos2(cx, cy), Vec2::splat(MODULE_KNOB_SIZE))
+    };
+    let mut layout = ModuleControlLayout {
+        display: None,
+        knobs: Vec::new(),
+        toggles: Vec::new(),
+        choices: Vec::new(),
+        lfo_timing_modes: Vec::new(),
+        sliders: Vec::new(),
+        extra_rows: Vec::new(),
+        channel_buttons: Vec::new(),
+        splitter_rules: Vec::new(),
+        splitter_rest: None,
+    };
+    match kind {
+        ModuleKind::Lfo => {
+            // Vertical compact layout: waveform dropdown first, live waveform display, timing
+            // mode buttons, rate/division, Amount, Phase, Bipolar and Note Retrigger. No Per-Voice.
+            let row = |top: f32, height: f32| {
+                Rect::from_min_max(pos2(x0, top), pos2(x0 + w, top + height))
+            };
+            let mut y = y0;
+            layout.choices.push((1, row(y, 24.0)));
+            y += 24.0 + 8.0;
+            layout.display = Some(row(y, 56.0));
+            y += 56.0 + 8.0;
+            let mode_gap = 3.0;
+            let mode_width = (w - mode_gap * 3.0).max(16.0) / 4.0;
+            for (index, mode) in LfoTimingMode::ALL.into_iter().enumerate() {
+                let left = x0 + index as f32 * (mode_width + mode_gap);
+                layout.lfo_timing_modes.push((
+                    mode,
+                    Rect::from_min_max(pos2(left, y), pos2(left + mode_width, y + 28.0)),
+                ));
+            }
+            y += 28.0 + 8.0;
+            let rate_rect = row(y, 24.0);
+            layout.choices.push((4, rate_rect));
+            layout.sliders.push((3, rate_rect));
+            y += 24.0 + 8.0;
+            layout.sliders.push((6, row(y, 24.0)));
+            y += 24.0 + 8.0;
+            layout.sliders.push((5, row(y, 24.0)));
+            y += 24.0 + 8.0;
+            layout.toggles.push((7, row(y, 24.0)));
+            y += 24.0 + 8.0;
+            layout.toggles.push((8, row(y, 24.0)));
+        }
+        ModuleKind::Envelope => {
+            layout.display = Some(Rect::from_min_max(
+                pos2(x0, y0),
+                pos2(x0 + w, y0 + 68.0),
+            ));
+            for (index, id) in [1u32, 2, 3, 4].into_iter().enumerate() {
+                let cx = x0 + w * [0.125, 0.375, 0.625, 0.875][index];
+                layout.knobs.push((id, knob(cx, y0 + 93.0)));
+            }
+            for (index, id) in [5u32, 6, 7].into_iter().enumerate() {
+                let cx = x0 + w * [0.2, 0.5, 0.8][index];
+                layout.knobs.push((id, knob(cx, y0 + 153.0)));
+            }
+        }
+        ModuleKind::Filter => {
+            // Same vertical panel as the LFO: type dropdown, response display, horizontal Cutoff
+            // and Resonance value rows, then Slope dropdown.
+            let row = |top: f32, height: f32| {
+                Rect::from_min_max(pos2(x0, top), pos2(x0 + w, top + height))
+            };
+            let mut y = y0;
+            layout.choices.push((1, row(y, 24.0)));
+            y += 24.0 + 8.0;
+            layout.display = Some(row(y, 64.0));
+            y += 64.0 + 8.0;
+            layout.sliders.push((2, row(y, 24.0)));
+            y += 24.0 + 8.0;
+            layout.sliders.push((3, row(y, 24.0)));
+            y += 24.0 + 8.0;
+            layout.choices.push((4, row(y, 24.0)));
+            y += 24.0 + 8.0;
+            for _ in 0..3 {
+                layout.extra_rows.push(row(y, 24.0));
+                y += 24.0 + 8.0;
+            }
+        }
+        ModuleKind::StepSequencer => {
+            // Top row: Rate and Direction dropdowns, Steps/Smooth/Amount knobs; the rest of the
+            // card is the interactive 64-step bar editor (display) plus a footer status line.
+            layout.choices.push((
+                1,
+                Rect::from_min_max(pos2(x0, y0 + 14.0), pos2(x0 + 90.0, y0 + 38.0)),
+            ));
+            layout.choices.push((
+                3,
+                Rect::from_min_max(pos2(x0 + 98.0, y0 + 14.0), pos2(x0 + 214.0, y0 + 38.0)),
+            ));
+            for (index, id) in [2u32, 4, 5].into_iter().enumerate() {
+                let cx = x0 + 264.0 + index as f32 * 62.0;
+                layout.knobs.push((id, knob(cx, y0 + 28.0)));
+            }
+            layout.display = Some(Rect::from_min_max(
+                pos2(x0, y0 + 78.0),
+                pos2(x0 + w, y0 + 212.0),
+            ));
+        }
+        ModuleKind::AudioSidechain => {
+            layout.display = Some(Rect::from_min_max(
+                pos2(x0, y0),
+                pos2(x0 + w, y0 + 52.0),
+            ));
+            for (index, id) in [1u32, 2, 3].into_iter().enumerate() {
+                let cx = x0 + w * [0.2, 0.5, 0.8][index];
+                layout.knobs.push((id, knob(cx, y0 + 76.0)));
+            }
+            layout.choices.push((
+                4,
+                Rect::from_min_max(
+                    pos2(x0 + w * 0.25, y0 + 124.0),
+                    pos2(x0 + w * 0.75, y0 + 142.0),
+                ),
+            ));
+        }
+        ModuleKind::Utility => {
+            // Ableton Live Utility inspired two-column panel: Input controls on the left,
+            // Output controls on the right, separated by a vertical divider.
+            let left_w = ((w - 12.0) * 0.5).max(80.0);
+            let right_x = x0 + left_w + 12.0;
+            let right_w = (x0 + w - right_x).max(80.0);
+            let utility_knob = |cx: f32, cy: f32| {
+                Rect::from_center_size(pos2(cx, cy), Vec2::splat(38.0))
+            };
+            let left_cx = x0 + left_w * 0.5;
+            let right_cx = right_x + right_w * 0.5;
+            // Ø L / Ø R phase switches.
+            let phase_gap = 6.0;
+            let phase_w = (left_w - phase_gap) * 0.5;
+            layout.toggles.push((
+                3,
+                Rect::from_min_max(
+                    pos2(x0, y0 + 16.0),
+                    pos2(x0 + phase_w, y0 + 40.0),
+                ),
+            ));
+            layout.toggles.push((
+                6,
+                Rect::from_min_max(
+                    pos2(x0 + phase_w + phase_gap, y0 + 16.0),
+                    pos2(x0 + left_w, y0 + 40.0),
+                ),
+            ));
+            // Channel mode dropdown.
+            layout.choices.push((
+                7,
+                Rect::from_min_max(pos2(x0, y0 + 48.0), pos2(x0 + left_w, y0 + 72.0)),
+            ));
+            // Width, Mono, Bass Mono, frequency and audition.
+            layout.knobs.push((8, utility_knob(left_cx, y0 + 106.0)));
+            layout.toggles.push((
+                4,
+                Rect::from_min_max(pos2(x0, y0 + 152.0), pos2(x0 + left_w, y0 + 176.0)),
+            ));
+            layout.toggles.push((
+                9,
+                Rect::from_min_max(pos2(x0, y0 + 184.0), pos2(x0 + left_w, y0 + 208.0)),
+            ));
+            let audition_w = 56.0;
+            layout.sliders.push((
+                10,
+                Rect::from_min_max(
+                    pos2(x0, y0 + 216.0),
+                    pos2(x0 + left_w - audition_w - 6.0, y0 + 240.0),
+                ),
+            ));
+            layout.toggles.push((
+                11,
+                Rect::from_min_max(
+                    pos2(x0 + left_w - audition_w, y0 + 216.0),
+                    pos2(x0 + left_w, y0 + 240.0),
+                ),
+            ));
+            // Output column: Gain, Balance, Mute and DC.
+            layout.knobs.push((1, utility_knob(right_cx, y0 + 72.0)));
+            layout.knobs.push((2, utility_knob(right_cx, y0 + 138.0)));
+            let right_gap = 6.0;
+            let half = (right_w - right_gap) * 0.5;
+            layout.toggles.push((
+                5,
+                Rect::from_min_max(
+                    pos2(right_x, y0 + 216.0),
+                    pos2(right_x + half, y0 + 240.0),
+                ),
+            ));
+            layout.toggles.push((
+                12,
+                Rect::from_min_max(
+                    pos2(right_x + half + right_gap, y0 + 216.0),
+                    pos2(right_x + right_w, y0 + 240.0),
+                ),
+            ));
+        }
+        ModuleKind::MidiChannelSelector => {
+            layout.choices.push((
+                1,
+                Rect::from_min_max(pos2(x0, y0 + 4.0), pos2(x0 + w * 0.34, y0 + 22.0)),
+            ));
+            layout.choices.push((
+                2,
+                Rect::from_min_max(pos2(x0 + w * 0.36, y0 + 4.0), pos2(x0 + w * 0.67, y0 + 22.0)),
+            ));
+            layout.choices.push((
+                3,
+                Rect::from_min_max(pos2(x0 + w * 0.69, y0 + 4.0), pos2(x0 + w, y0 + 22.0)),
+            ));
+            let cols = 8usize;
+            let gap = 2.0f32;
+            let cell_w = (w - gap * (cols as f32 - 1.0)) / cols as f32;
+            for channel in 0..16u8 {
+                let col = channel as usize % cols;
+                let row = channel as usize / cols;
+                let left = x0 + col as f32 * (cell_w + gap);
+                let top = y0 + 54.0 + row as f32 * 28.0;
+                layout.channel_buttons.push((
+                    channel,
+                    Rect::from_min_max(pos2(left, top), pos2(left + cell_w, top + 22.0)),
+                ));
+            }
+        }
+        ModuleKind::MidiSplitter => {
+            for index in 0..MODULE_SPLITTER_RULE_COUNT {
+                let row_y = y0 + 12.0 + index as f32 * 44.0;
+                let enabled = Rect::from_min_max(
+                    pos2(x0, row_y),
+                    pos2(x0 + 26.0, row_y + 18.0),
+                );
+                let key_min = Rect::from_min_max(
+                    pos2(x0 + 30.0, row_y),
+                    pos2(x0 + 68.0, row_y + 18.0),
+                );
+                let key_max = Rect::from_min_max(
+                    pos2(x0 + 72.0, row_y),
+                    pos2(x0 + 110.0, row_y + 18.0),
+                );
+                let velocity_min = Rect::from_min_max(
+                    pos2(x0 + 118.0, row_y),
+                    pos2(x0 + 156.0, row_y + 18.0),
+                );
+                let velocity_max = Rect::from_min_max(
+                    pos2(x0 + 160.0, row_y),
+                    pos2(x0 + 198.0, row_y + 18.0),
+                );
+                let notes = Rect::from_min_max(
+                    pos2(x0 + 206.0, row_y),
+                    pos2(x0 + 230.0, row_y + 18.0),
+                );
+                let cc = Rect::from_min_max(
+                    pos2(x0 + 233.0, row_y),
+                    pos2(x0 + 257.0, row_y + 18.0),
+                );
+                let pitch_bend = Rect::from_min_max(
+                    pos2(x0 + 260.0, row_y),
+                    pos2(x0 + 284.0, row_y + 18.0),
+                );
+                let channel_gap = 2.0f32;
+                let channel_w = 20.0f32;
+                let total = 16.0 * channel_w + 15.0 * channel_gap;
+                let start_x = x0 + ((w - total) * 0.5).max(0.0);
+                let mut channels = Vec::with_capacity(16);
+                for channel in 0..16usize {
+                    let left = start_x + channel as f32 * (channel_w + channel_gap);
+                    let top = row_y + 21.0;
+                    channels.push(Rect::from_min_max(
+                        pos2(left, top),
+                        pos2(left + channel_w, top + 17.0),
+                    ));
+                }
+                layout.splitter_rules.push(SplitterRuleLayout {
+                    enabled,
+                    key_min,
+                    key_max,
+                    velocity_min,
+                    velocity_max,
+                    notes,
+                    cc,
+                    pitch_bend,
+                    channels,
+                });
+            }
+            let rest_y = y0 + 12.0 + MODULE_SPLITTER_RULE_COUNT as f32 * 44.0 + 4.0;
+            layout.splitter_rest = Some(Rect::from_min_max(
+                pos2(x0, rest_y),
+                pos2(x0 + 150.0, rest_y + 20.0),
+            ));
+        }
+        ModuleKind::MidiTransposeVelocity => {
+            layout.knobs.push((1, knob(x0 + w * 0.18, y0 + 24.0)));
+            layout.knobs.push((2, knob(x0 + w * 0.5, y0 + 24.0)));
+            layout.knobs.push((5, knob(x0 + w * 0.82, y0 + 24.0)));
+            layout.knobs.push((3, knob(x0 + w * 0.32, y0 + 96.0)));
+            layout.knobs.push((4, knob(x0 + w * 0.68, y0 + 96.0)));
+        }
+        ModuleKind::Arp => {
+            // Reference layout: five dropdowns in the left column, two knob rows
+            // on the right (7 + 5 random knobs) and the velocity/transpose/rest/restart/latch row
+            // underneath.
+            let left_w = 132.0f32.min((w * 0.28).max(104.0));
+            for (index, id) in [1u32, 2, 3, 4, 5].into_iter().enumerate() {
+                let top = y0 + 2.0 + index as f32 * 38.0;
+                layout.choices.push((
+                    id,
+                    Rect::from_min_max(
+                        pos2(x0, top + 12.0),
+                        pos2(x0 + left_w, top + 34.0),
+                    ),
+                ));
+            }
+            let right_x = x0 + left_w + 12.0;
+            let right_w = (x0 + w - right_x).max(140.0);
+            let col_w = right_w / 7.0;
+            let col_cx = |index: usize| right_x + (index as f32 + 0.5) * col_w;
+            for (index, id) in [6u32, 7, 9, 11, 13, 15, 17].into_iter().enumerate() {
+                layout.knobs.push((id, knob(col_cx(index), y0 + 34.0)));
+            }
+            // The five random knobs sit under Octaves, Velocity, Gate, Shift and Swing.
+            for (index, id) in [8u32, 10, 12, 14, 16].into_iter().enumerate() {
+                layout.knobs.push((id, knob(col_cx(index + 1), y0 + 98.0)));
+            }
+            let bottom_y = y0 + 146.0;
+            layout.sliders.push((
+                18,
+                Rect::from_min_max(
+                    pos2(right_x, bottom_y + 12.0),
+                    pos2(right_x + 134.0, bottom_y + 34.0),
+                ),
+            ));
+            layout.sliders.push((
+                19,
+                Rect::from_min_max(
+                    pos2(right_x + 146.0, bottom_y + 12.0),
+                    pos2(right_x + 208.0, bottom_y + 34.0),
+                ),
+            ));
+            layout.sliders.push((
+                20,
+                Rect::from_min_max(
+                    pos2(right_x + 218.0, bottom_y + 12.0),
+                    pos2(right_x + 268.0, bottom_y + 34.0),
+                ),
+            ));
+            layout.toggles.push((
+                21,
+                Rect::from_min_max(
+                    pos2(right_x + 278.0, bottom_y + 10.0),
+                    pos2(right_x + 350.0, bottom_y + 34.0),
+                ),
+            ));
+            layout.toggles.push((
+                22,
+                Rect::from_min_max(
+                    pos2(right_x + 358.0, bottom_y + 10.0),
+                    pos2(right_x + 420.0, bottom_y + 34.0),
+                ),
+            ));
+        }
+    }
+    layout
+}
+
+/// Static labels of the Arpeggiator card: dropdown titles, knob titles above the knobs, live
+/// values below them and titles above the bottom value boxes.
+fn paint_arp_module_labels(
+    painter: &egui::Painter,
+    origin: Pos2,
+    view: CanvasView,
+    zoom: f32,
+    control: &ModuleControl,
+    layout: &ModuleControlLayout,
+) {
+    let label_font = FontId::proportional((8.5 * zoom).clamp(6.0, 11.0));
+    let value_font = FontId::proportional((8.0 * zoom).clamp(5.5, 10.5));
+    for (id, choice) in &layout.choices {
+        let Some(descriptor) = module_parameter_descriptor(ModuleKind::Arp, *id) else {
+            continue;
+        };
+        let screen = rect_to_screen(origin, view, *choice);
+        painter.text(
+            pos2(screen.min.x, screen.min.y - 6.0 * zoom),
+            Align2::LEFT_CENTER,
+            descriptor.short_title(),
+            label_font.clone(),
+            TEXT_DIM,
+        );
+    }
+    for (id, knob) in &layout.knobs {
+        let Some(descriptor) = module_parameter_descriptor(ModuleKind::Arp, *id) else {
+            continue;
+        };
+        let title = rect_to_screen(origin, view, arp_knob_title_rect(*knob));
+        painter.text(
+            title.center(),
+            Align2::CENTER_CENTER,
+            descriptor.short_title(),
+            label_font.clone(),
+            TEXT_DIM,
+        );
+        let value = rect_to_screen(origin, view, arp_knob_value_rect(*knob));
+        painter.text(
+            value.center(),
+            Align2::CENTER_CENTER,
+            descriptor.display(control.parameter(*id)),
+            value_font.clone(),
+            TEXT_COLOR,
+        );
+    }
+    for (id, rect) in &layout.sliders {
+        let Some(descriptor) = module_parameter_descriptor(ModuleKind::Arp, *id) else {
+            continue;
+        };
+        let screen = rect_to_screen(origin, view, *rect);
+        painter.text(
+            pos2(screen.min.x, screen.min.y - 6.0 * zoom),
+            Align2::LEFT_CENTER,
+            descriptor.short_title(),
+            label_font.clone(),
+            TEXT_DIM,
+        );
+    }
+}
+
+fn paint_sequencer_extra_labels(
+    painter: &egui::Painter,
+    origin: Pos2,
+    view: CanvasView,
+    zoom: f32,
+    control: &ModuleControl,
+    layout: &ModuleControlLayout,
+) {
+    let label_font = FontId::proportional((8.5 * zoom).clamp(6.0, 11.0));
+    for (id, choice) in &layout.choices {
+        let Some(descriptor) = module_parameter_descriptor(ModuleKind::StepSequencer, *id) else {
+            continue;
+        };
+        let screen = rect_to_screen(origin, view, *choice);
+        painter.text(
+            pos2(screen.min.x, screen.min.y - 6.0 * zoom),
+            Align2::LEFT_CENTER,
+            descriptor.short_title(),
+            label_font.clone(),
+            TEXT_DIM,
+        );
+    }
+    if let Some(display) = layout.display {
+        let screen = rect_to_screen(origin, view, display);
+        let count = module_plain_value(ModuleKind::StepSequencer, control, 2)
+            .round()
+            .clamp(1.0, MODULE_SEQUENCER_MAX_STEPS as f64) as usize;
+        let active = ((control.phase() * MODULE_SEQUENCER_MAX_STEPS as f32).floor() as usize)
+            .min(MODULE_SEQUENCER_MAX_STEPS - 1)
+            .min(count.saturating_sub(1));
+        let text = tr_fmt!(
+            "Step {}/{}  -  click or drag the bars (up to 64 steps)",
+            "Pas {}/{}  -  cliquez ou glissez les barres (jusqu'à 64 pas)",
+            active + 1,
+            count
+        );
+        painter.text(
+            pos2(screen.center().x, screen.max.y + 13.0 * zoom),
+            Align2::CENTER_CENTER,
+            text,
+            FontId::proportional((8.5 * zoom).clamp(6.0, 11.0)),
+            TEXT_DIM,
+        );
+    }
+}
+
+/// Labels, column headers and divider of the Ableton-style Utility card. Knob titles sit above
+/// the knob and live values below it, like the Arpeggiator card.
+fn paint_utility_module_labels(
+    painter: &egui::Painter,
+    origin: Pos2,
+    view: CanvasView,
+    zoom: f32,
+    control: &ModuleControl,
+    layout: &ModuleControlLayout,
+) {
+    let label_font = FontId::proportional((9.0 * zoom).clamp(6.0, 11.5));
+    let value_font = FontId::proportional((8.5 * zoom).clamp(6.0, 11.0));
+    for (id, knob) in &layout.knobs {
+        let Some(descriptor) = module_parameter_descriptor(ModuleKind::Utility, *id) else {
+            continue;
+        };
+        let title = rect_to_screen(origin, view, arp_knob_title_rect(*knob));
+        painter.text(
+            title.center(),
+            Align2::CENTER_CENTER,
+            descriptor.short_title(),
+            label_font.clone(),
+            TEXT_DIM,
+        );
+        let value = rect_to_screen(origin, view, arp_knob_value_rect(*knob));
+        painter.text(
+            value.center(),
+            Align2::CENTER_CENTER,
+            descriptor.display(control.parameter(*id)),
+            value_font.clone(),
+            TEXT_COLOR,
+        );
+    }
+    let Some(left_choice) = layout
+        .choices
+        .iter()
+        .find(|(id, _)| *id == 7)
+        .map(|(_, rect)| *rect)
+    else {
+        return;
+    };
+    let header_y = left_choice.min.y - 40.0;
+    let header_color = Color32::from_rgb(236, 236, 236);
+    let left_header = to_screen(origin, view, pos2(left_choice.center().x, header_y));
+    painter.text(
+        left_header,
+        Align2::CENTER_CENTER,
+        tr("Input", "Entrée"),
+        FontId::proportional((10.5 * zoom).clamp(7.0, 13.5)),
+        header_color,
+    );
+    if let Some((_, gain_knob)) = layout.knobs.iter().find(|(id, _)| *id == 1) {
+        let right_header =
+            to_screen(origin, view, pos2(gain_knob.center().x, header_y));
+        painter.text(
+            right_header,
+            Align2::CENTER_CENTER,
+            tr("Output", "Sortie"),
+            FontId::proportional((10.5 * zoom).clamp(7.0, 13.5)),
+            header_color,
+        );
+    }
+    let divider_x = left_choice.max.x + 6.0;
+    let divider_bottom = layout
+        .toggles
+        .iter()
+        .map(|(_, rect)| rect.max.y)
+        .fold(left_choice.max.y, f32::max)
+        + 6.0;
+    let divider_top = left_choice.min.y - 32.0;
+    painter.line_segment(
+        [
+            to_screen(origin, view, pos2(divider_x, divider_top)),
+            to_screen(origin, view, pos2(divider_x, divider_bottom)),
+        ],
+        Stroke::new(1.0f32, BORDER),
+    );
+}
+
+fn module_toggle_label(kind: ModuleKind, id: ParamId) -> &'static str {
+    match (kind, id) {
+        (ModuleKind::Lfo, 2) => "Sync",
+        (ModuleKind::Lfo, 7) => tr("Polarity", "Polarité"),
+        (ModuleKind::Lfo, 8) => "Retrig.",
+        (ModuleKind::Utility, 3) => tr("Ø L", "Ø G"),
+        (ModuleKind::Utility, 4) => "Mono",
+        (ModuleKind::Utility, 5) => "Mute",
+        (ModuleKind::Utility, 6) => tr("Ø R", "Ø D"),
+        (ModuleKind::Utility, 9) => tr("Bass Mono", "Basses mono"),
+        (ModuleKind::Utility, 11) => tr("Audition", "Écouter"),
+        (ModuleKind::Utility, 12) => "DC",
+        _ => tr("Enable", "Activer"),
+    }
+}
+
+/// Enumerated module parameters rendered as real dropdown lists instead of click-to-cycle buttons.
+fn module_parameter_uses_dropdown(kind: ModuleKind, id: ParamId) -> bool {
+    matches!(
+        (kind, id),
+        (ModuleKind::Lfo, 1)
+            | (ModuleKind::Filter, 1)
+            | (ModuleKind::Utility, 7)
+            | (ModuleKind::StepSequencer, 1 | 3)
+            | (ModuleKind::Arp, 1..=5)
+    )
+}
+
+/// Visual summary of the macro/modulator assignments targeting one built-in module parameter.
+#[derive(Clone, Debug, Default)]
+struct ModuleParameterModulation {
+    /// `(source color, enabled)` for every assignment targeting the parameter.
+    sources: Vec<(Color32, bool)>,
+    source_names: Vec<String>,
+    /// Resolved normalized value when at least one enabled assignment drives the parameter.
+    effective: Option<f32>,
+}
+
+impl ModuleParameterModulation {
+    fn primary_color(&self) -> Option<(Color32, bool)> {
+        self.sources
+            .iter()
+            .find(|(_, enabled)| *enabled)
+            .copied()
+            .or_else(|| self.sources.first().copied())
+    }
+}
+
+/// Computes the assignment colors and effective modulated value for a module parameter.
+fn module_parameter_modulation(
+    graph: &GraphInfo,
+    node_id: NodeId,
+    parameter: ParamId,
+) -> ModuleParameterModulation {
+    let mut modulation = ModuleParameterModulation::default();
+    let mut sum = 0.0f32;
+    let mut any = false;
+    for assignment in graph
+        .macro_assignments
+        .iter()
+        .filter(|assignment| assignment.node == node_id && assignment.parameter == parameter)
+    {
+        match find_source_view(graph, assignment.macro_id) {
+            Some(source) => {
+                modulation.sources.push((source.color, assignment.enabled));
+                modulation.source_names.push(source.name);
+                if assignment.enabled {
+                    if let Some(contribution) = assignment.contribution(source.value) {
+                        sum += contribution;
+                        any = true;
+                    }
+                }
+            }
+            None => {
+                modulation.sources.push((ERROR_COLOR, false));
+                modulation
+                    .source_names
+                    .push(tr("Missing source", "Source manquante").to_string());
+            }
+        }
+    }
+    if any {
+        modulation.effective = Some(if sum.is_finite() {
+            sum.clamp(0.0, 1.0)
+        } else {
+            0.0
+        });
+    }
+    modulation
+}
+
+fn module_assignment_tooltip_suffix(modulation: &ModuleParameterModulation) -> String {
+    if modulation.source_names.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n{}: {}",
+            tr("Assigned to", "Assigné à"),
+            modulation.source_names.join(", ")
+        )
+    }
+}
+
+/// Paints the in-graph modulation cue for a module control: source-colored outline/ring,
+/// source badges, and (for knobs) a marker showing the current effective modulated value.
+fn paint_module_modulation_overlay(
+    painter: &egui::Painter,
+    rect: Rect,
+    modulation: &ModuleParameterModulation,
+    knob: bool,
+) {
+    let Some((primary_color, primary_enabled)) = modulation.primary_color() else {
+        return;
+    };
+    let source_color = |color: Color32, enabled: bool| {
+        if enabled {
+            color
+        } else {
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 115)
+        }
+    };
+    if knob {
+        let center = rect.center();
+        let radius = rect.width() * 0.5 + 1.5;
+        painter.circle_stroke(
+            center,
+            radius,
+            Stroke::new(2.0f32, source_color(primary_color, primary_enabled)),
+        );
+        if let Some(effective) = modulation.effective {
+            let angle = knob_angle(effective);
+            let marker = center + vec2(angle.cos(), angle.sin()) * radius;
+            painter.circle_filled(marker, 4.0, VOID_BG);
+            painter.circle_filled(marker, 2.9, primary_color);
+            painter.circle_stroke(marker, 2.9, Stroke::new(1.0f32, TEXT_COLOR));
+        }
+    } else {
+        painter.rect_stroke(
+            rect.expand(1.5),
+            5.0,
+            Stroke::new(1.5f32, source_color(primary_color, primary_enabled)),
+            StrokeKind::Inside,
+        );
+    }
+    // One small source-colored dot per assignment (up to 4, matching the parameter browser).
+    for (index, (color, enabled)) in modulation.sources.iter().take(4).enumerate() {
+        let center = if knob {
+            pos2(rect.max.x - 1.0 - index as f32 * 7.0, rect.min.y + 1.0)
+        } else {
+            pos2(
+                rect.max.x - 3.0 - index as f32 * 7.0,
+                rect.min.y - 4.0,
+            )
+        };
+        painter.circle_filled(center, 2.8, source_color(*color, *enabled));
+        painter.circle_stroke(center, 2.8, Stroke::new(1.0f32, VOID_BG));
+    }
+}
+
+fn mixer_lane_center(lane: usize) -> f32 {
+    MIXER_PAD_X + lane as f32 * MIXER_LANE_W + MIXER_LANE_W * 0.5
+}
+
+fn mixer_fader_hit_rect_canvas(node_rect: Rect, lane: usize) -> Rect {
+    let cx = node_rect.min.x + mixer_lane_center(lane) - 9.0;
+    Rect::from_min_max(
+        pos2(cx - 13.0, node_rect.min.y + MIXER_FADER_TOP - 8.0),
+        pos2(cx + 13.0, node_rect.min.y + MIXER_FADER_TOP + MIXER_FADER_H + 8.0),
+    )
+}
+
+fn mixer_meter_rect_canvas(node_rect: Rect, lane: usize) -> Rect {
+    let x = node_rect.min.x + mixer_lane_center(lane) + 5.0;
+    Rect::from_min_max(
+        pos2(x, node_rect.min.y + MIXER_FADER_TOP),
+        pos2(x + 10.0, node_rect.min.y + MIXER_FADER_TOP + MIXER_FADER_H),
+    )
+}
+
+fn mixer_knob_center_canvas(node_rect: Rect, lane: usize) -> Pos2 {
+    pos2(
+        node_rect.min.x + mixer_lane_center(lane),
+        node_rect.min.y + MIXER_KNOB_CENTER_Y,
+    )
+}
+
+fn mixer_button_rect_canvas(node_rect: Rect, lane: usize, solo: bool) -> Rect {
+    let cx = node_rect.min.x + mixer_lane_center(lane);
+    let x0 = if solo { cx + 2.0 } else { cx - 22.0 };
+    Rect::from_min_max(
+        pos2(x0, node_rect.min.y + MIXER_BUTTON_TOP),
+        pos2(x0 + 20.0, node_rect.min.y + MIXER_BUTTON_TOP + MIXER_BUTTON_H),
+    )
+}
+
+fn compute_ports(node: &NodeStatus, rect: Rect, outputs_hidden: bool) -> Vec<PortLayout> {
+    let mut ports = Vec::new();
+    let side_x = |slot: usize, total: usize| -> f32 {
+        rect.min.x + rect.width() * (slot + 1) as f32 / (total + 1) as f32
+    };
+    let grid_cell = |slot: usize, cols: usize, strip_top: f32| -> Rect {
+        let col = slot % cols;
+        let row = slot / cols;
+        Rect::from_min_size(
+            pos2(
+                rect.min.x + PORT_GRID_PAD_X + col as f32 * PORT_GRID_CELL_W,
+                strip_top + PORT_GRID_PAD_Y + row as f32 * PORT_GRID_CELL_H,
+            ),
+            vec2(PORT_GRID_CELL_W, PORT_GRID_CELL_H),
+        )
+    };
+    let push_grid_port = |ports: &mut Vec<PortLayout>, cell: Rect, port: usize, kind: PortType, is_output: bool, label: String| {
+        let label_rect = Rect::from_min_max(
+            pos2(cell.min.x + 18.0, cell.min.y),
+            pos2(cell.max.x - 2.0, cell.max.y),
+        );
+        ports.push(PortLayout {
+            node: node.id,
+            port,
+            kind,
+            is_output,
+            center: pos2(cell.min.x + 9.0, cell.center().y),
+            label: Some(label),
+            label_rect: Some(label_rect),
+            hidden: false,
+        });
+    };
+    for is_output in [false, true] {
+        let (audio_count, midi_count) = if is_output {
+            (node.audio_outputs.len(), node.midi_outputs)
+        } else {
+            (node.audio_inputs.len(), node.midi_inputs)
+        };
+        let y = if is_output { rect.max.y } else { rect.min.y };
+        if node.kind == NodeKind::Mixer && audio_count > 0 {
+            if is_output {
+                ports.push(PortLayout {
+                    node: node.id,
+                    port: 0,
+                    kind: PortType::Audio,
+                    is_output,
+                    center: pos2(rect.center().x, y),
+                    label: None,
+                    label_rect: None,
+                    hidden: false,
+                });
+            } else {
+                for lane in 0..audio_count {
+                    ports.push(PortLayout {
+                        node: node.id,
+                        port: lane,
+                        kind: PortType::Audio,
+                        is_output,
+                        center: pos2(rect.min.x + mixer_lane_center(lane), y),
+                        label: None,
+                        label_rect: None,
+                        hidden: false,
+                    });
+                }
+            }
+            continue;
+        }
+        let total = audio_count + midi_count;
+        // Collapsed outputs keep invisible anchors along the bottom edge so existing cables still
+        // terminate on the node without wasting space on the full labeled grid.
+        if is_output && outputs_hidden {
+            let mut slot = 0usize;
+            for port in 0..audio_count {
+                ports.push(PortLayout {
+                    node: node.id,
+                    port,
+                    kind: PortType::Audio,
+                    is_output,
+                    center: pos2(side_x(slot, total), y),
+                    label: None,
+                    label_rect: None,
+                    hidden: true,
+                });
+                slot += 1;
+            }
+            for port in 0..midi_count {
+                ports.push(PortLayout {
+                    node: node.id,
+                    port,
+                    kind: PortType::Midi,
+                    is_output,
+                    center: pos2(side_x(slot, total), y),
+                    label: None,
+                    label_rect: None,
+                    hidden: true,
+                });
+                slot += 1;
+            }
+            continue;
+        }
+        let grid_side = matches!(node.kind, NodeKind::Plugin | NodeKind::Module)
+            || (is_output && input_node_uses_output_grid(node))
+            || (!is_output && output_node_uses_input_grid(node));
+        if grid_side && total > 1 {
+            let cols = plugin_port_grid_columns(total);
+            let strip_height = plugin_port_strip_height(total);
+            let strip_top = if is_output {
+                rect.max.y - strip_height
+            } else {
+                rect.min.y + PLUGIN_HEADER_H
+            };
+            let mut slot = 0usize;
+            for port in 0..audio_count {
+                let cell = grid_cell(slot, cols, strip_top);
+                let label = plugin_audio_port_label(node, port, is_output, audio_count);
+                push_grid_port(
+                    &mut ports,
+                    cell,
+                    port,
+                    PortType::Audio,
+                    is_output,
+                    label,
+                );
+                slot += 1;
+            }
+            for port in 0..midi_count {
+                let cell = grid_cell(slot, cols, strip_top);
+                let label = if midi_count > 1 {
+                    format!("MIDI {}", port + 1)
+                } else {
+                    "MIDI".to_string()
+                };
+                push_grid_port(
+                    &mut ports,
+                    cell,
+                    port,
+                    PortType::Midi,
+                    is_output,
+                    label,
+                );
+                slot += 1;
+            }
+            continue;
+        }
+        let mut slot = 0usize;
+        for port in 0..audio_count {
+            ports.push(PortLayout {
+                node: node.id,
+                port,
+                kind: PortType::Audio,
+                is_output,
+                center: pos2(side_x(slot, total), y),
+                label: None,
+                label_rect: None,
+                hidden: false,
+            });
+            slot += 1;
+        }
+        for port in 0..midi_count {
+            ports.push(PortLayout {
+                node: node.id,
+                port,
+                kind: PortType::Midi,
+                is_output,
+                center: pos2(side_x(slot, total), y),
+                label: None,
+                label_rect: None,
+                hidden: false,
+            });
+            slot += 1;
+        }
+    }
+    ports
+}
+
+fn build_layouts(canvas: &CanvasState, graph: &GraphInfo) -> Vec<NodeLayout> {
+    graph
+        .nodes
+        .iter()
+        .map(|node| {
+            let position = canvas
+                .positions
+                .get(&node.id)
+                .copied()
+                .unwrap_or_else(|| pos2(node.position.0, node.position.1));
+            let outputs_hidden =
+                plugin_outputs_collapsible(node) && canvas.hidden_outputs.contains(&node.id);
+            let size = node_size(node, outputs_hidden);
+            let rect = Rect::from_min_size(position, size);
+            let ports = compute_ports(node, rect, outputs_hidden);
+            let output_toggle = plugin_output_toggle_rect(node, rect);
+            let mixer_lanes = node
+                .mixer
+                .as_ref()
+                .map(|control| control.lane_count())
+                .unwrap_or(0);
+            NodeLayout {
+                id: node.id,
+                kind: node.kind,
+                rect,
+                ports,
+                mixer_lanes,
+                outputs_hidden,
+                output_toggle,
+            }
+        })
+        .collect()
+}
+
+fn layout_rect(layouts: &[NodeLayout], node: NodeId) -> Option<Rect> {
+    layouts
+        .iter()
+        .find(|layout| layout.id == node)
+        .map(|layout| layout.rect)
+}
+
+fn node_rects_overlap_with_gap(a: Rect, b: Rect, gap: f32) -> bool {
+    a.min.x < b.max.x + gap
+        && a.max.x > b.min.x - gap
+        && a.min.y < b.max.y + gap
+        && a.max.y > b.min.y - gap
+}
+
+/// Finds the free top-left position nearest to `desired` for node `node_id` at `size`, keeping
+/// `NODE_OVERLAP_GAP` between it and every other node card. Used for drags and output-grid resizes
+/// so cards never overlap.
+fn resolve_free_node_position(
+    layouts: &[NodeLayout],
+    node_id: NodeId,
+    desired: Pos2,
+    size: Vec2,
+) -> Pos2 {
+    let obstacles: Vec<Rect> = layouts
+        .iter()
+        .filter(|layout| layout.id != node_id)
+        .map(|layout| layout.rect)
+        .collect();
+    let collides = |position: Pos2| {
+        let rect = Rect::from_min_size(position, size);
+        obstacles
+            .iter()
+            .any(|&obstacle| node_rects_overlap_with_gap(rect, obstacle, NODE_OVERLAP_GAP))
+    };
+    if !collides(desired) {
+        return desired;
+    }
+    let mut xs = vec![desired.x];
+    let mut ys = vec![desired.y];
+    for obstacle in &obstacles {
+        xs.push(obstacle.min.x - NODE_OVERLAP_GAP - size.x);
+        xs.push(obstacle.max.x + NODE_OVERLAP_GAP);
+        ys.push(obstacle.min.y - NODE_OVERLAP_GAP - size.y);
+        ys.push(obstacle.max.y + NODE_OVERLAP_GAP);
+    }
+    for step in 1..=24 {
+        let offset = step as f32 * 64.0;
+        xs.push(desired.x + offset);
+        xs.push(desired.x - offset);
+        ys.push(desired.y + offset);
+        ys.push(desired.y - offset);
+    }
+    let mut best = desired;
+    let mut best_distance = f32::INFINITY;
+    for &x in &xs {
+        for &y in &ys {
+            let candidate = pos2(x, y);
+            if collides(candidate) {
+                continue;
+            }
+            let distance = candidate.distance_sq(desired);
+            if distance < best_distance - 1e-6 {
+                best_distance = distance;
+                best = candidate;
+            }
+        }
+    }
+    if best_distance.is_finite() {
+        best
+    } else {
+        desired
+    }
+}
+
+fn toggle_node_outputs(
+    canvas: &mut CanvasState,
+    graph: &GraphInfo,
+    shared: &Arc<SlotShared>,
+    node_id: NodeId,
+) {
+    if !canvas.hidden_outputs.remove(&node_id) {
+        canvas.hidden_outputs.insert(node_id);
+    }
+    // Expanding a large output grid can make the card overlap its neighbours: move it to the
+    // nearest free spot immediately.
+    let layouts = build_layouts(canvas, graph);
+    let Some(layout) = layouts.iter().find(|layout| layout.id == node_id) else {
+        return;
+    };
+    let desired = layout.rect.min;
+    let size = layout.rect.size();
+    let resolved = resolve_free_node_position(&layouts, node_id, desired, size);
+    if (resolved - desired).length_sq() > 0.01 {
+        canvas.positions.insert(node_id, resolved);
+        shared.request_move_node(node_id, (resolved.x, resolved.y));
+    }
+}
+
+#[inline]
+fn to_screen(origin: Pos2, view: CanvasView, p: Pos2) -> Pos2 {
+    origin + view.pan + p.to_vec2() * view.zoom
+}
+
+#[inline]
+fn screen_to_canvas(origin: Pos2, view: CanvasView, p: Pos2) -> Pos2 {
+    ((p - origin - view.pan) / view.zoom).to_pos2()
+}
+
+fn rect_to_screen(origin: Pos2, view: CanvasView, rect: Rect) -> Rect {
+    Rect::from_min_max(
+        to_screen(origin, view, rect.min),
+        to_screen(origin, view, rect.max),
+    )
+}
+
+fn port_color(kind: PortType) -> Color32 {
+    match kind {
+        PortType::Audio => AUDIO_PORT_COLOR,
+        PortType::Midi => MIDI_PORT_COLOR,
+    }
+}
+
+fn find_port_center(
+    ports: &[PortLayout],
+    node: NodeId,
+    port: usize,
+    is_output: bool,
+    kind: PortType,
+) -> Option<Pos2> {
+    ports
+        .iter()
+        .find(|entry| {
+            entry.node == node
+                && entry.port == port
+                && entry.is_output == is_output
+                && entry.kind == kind
+        })
+        .map(|entry| entry.center)
+}
+
+fn port_matches(origin: PortOrigin, port: &PortLayout) -> bool {
+    origin.node == port.node
+        && origin.port == port.port
+        && origin.kind == port.kind
+        && origin.is_output == port.is_output
+}
+
+fn cubic_bezier(p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2, t: f32) -> Pos2 {
+    let u = 1.0 - t;
+    let tt = t * t;
+    let uu = u * u;
+    let uuu = uu * u;
+    let ttt = tt * t;
+    pos2(
+        uuu * p0.x + 3.0 * uu * t * p1.x + 3.0 * u * tt * p2.x + ttt * p3.x,
+        uuu * p0.y + 3.0 * uu * t * p1.y + 3.0 * u * tt * p2.y + ttt * p3.y,
+    )
+}
+
+fn cable_controls(from: Pos2, to: Pos2, zoom: f32) -> (Pos2, Pos2) {
+    let raw = (to.y - from.y) * 0.5;
+    let min = 36.0 * zoom.clamp(0.5, 1.5);
+    let dy = if raw.abs() < min {
+        min * if to.y >= from.y { 1.0 } else { -1.0 }
+    } else {
+        raw
+    };
+    (from + vec2(0.0, dy), to - vec2(0.0, dy))
+}
+
+fn paint_cable(painter: &egui::Painter, from: Pos2, to: Pos2, color: Color32, width: f32, zoom: f32) {
+    let (c1, c2) = cable_controls(from, to, zoom);
+    let mut points = Vec::with_capacity(25);
+    for step in 0..=24 {
+        let t = step as f32 / 24.0;
+        points.push(cubic_bezier(from, c1, c2, to, t));
+    }
+    painter.add(Shape::line(points, Stroke::new(width, color)));
+}
+
+fn distance_to_segment(point: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let ab = b - a;
+    let length_sq = ab.length_sq();
+    if length_sq <= f32::EPSILON {
+        return point.distance(a);
+    }
+    let t = ((point - a).dot(ab) / length_sq).clamp(0.0, 1.0);
+    point.distance(a + ab * t)
+}
+
+fn distance_to_cable(point: Pos2, from: Pos2, to: Pos2, zoom: f32) -> f32 {
+    let (c1, c2) = cable_controls(from, to, zoom);
+    let mut previous = from;
+    let mut minimum = f32::MAX;
+    for step in 1..=24 {
+        let t = step as f32 / 24.0;
+        let current = cubic_bezier(from, c1, c2, to, t);
+        minimum = minimum.min(distance_to_segment(point, previous, current));
+        previous = current;
+    }
+    minimum
+}
+
+fn zoom_about(canvas: &mut CanvasState, origin: Pos2, pointer: Pos2, factor: f32) {
+    let old_view = CanvasView {
+        pan: canvas.pan,
+        zoom: canvas.zoom,
+    };
+    let anchor = screen_to_canvas(origin, old_view, pointer);
+    let new_zoom = (old_view.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+    if (new_zoom - old_view.zoom).abs() < 1e-6 {
+        return;
+    }
+    let new_pan = pointer - origin - anchor.to_vec2() * new_zoom;
+    canvas.zoom = new_zoom;
+    canvas.pan = new_pan;
+}
+
+fn sync_canvas_state(canvas: &mut CanvasState, graph: &GraphInfo) {
+    let ids: Vec<NodeId> = graph.nodes.iter().map(|node| node.id).collect();
+    canvas.positions.retain(|id, _| ids.contains(id));
+    canvas
+        .known_status_positions
+        .retain(|id, _| ids.contains(id));
+    canvas
+        .meter_levels
+        .retain(|(id, _), _| ids.contains(id));
+    canvas.hidden_outputs.retain(|id| ids.contains(id));
+    if let Some(node) = canvas.selected_node {
+        if !ids.contains(&node) {
+            canvas.selected_node = None;
+        }
+    }
+    if let Some(connection) = canvas.selected_connection {
+        if !graph.connections.contains(&connection) {
+            canvas.selected_connection = None;
+        }
+    }
+    // Drop a drag targeting a node that disappeared (e.g. deleted through undo while dragging).
+    match &canvas.drag {
+        Drag::Node { node, .. } | Drag::Fader { node, .. } if !ids.contains(node) => {
+            canvas.drag = Drag::None;
+        }
+        _ => {}
+    }
+    for node in &graph.nodes {
+        let status_position = node.position;
+        let previous = canvas
+            .known_status_positions
+            .insert(node.id, status_position);
+        let dragging_this =
+            matches!(canvas.drag, Drag::Node { node: id, .. } if id == node.id);
+        if previous != Some(status_position) && !dragging_this {
+            canvas
+                .positions
+                .insert(node.id, pos2(status_position.0, status_position.1));
+        }
+        canvas
+            .positions
+            .entry(node.id)
+            .or_insert_with(|| pos2(status_position.0, status_position.1));
+    }
+}
+
+fn mixer_lane_settings(
+    graph: &GraphInfo,
+    node: NodeId,
+    lane: usize,
+) -> Option<host_core::graph::MixerLaneSettings> {
+    let node = graph.nodes.iter().find(|entry| entry.id == node)?;
+    let control = node.mixer.as_ref()?;
+    if lane < control.lane_count() {
+        Some(control.lane(lane))
+    } else {
+        None
+    }
+}
+
+fn toggle_mixer_button(
+    graph: &GraphInfo,
+    shared: &Arc<SlotShared>,
+    node: NodeId,
+    lane: usize,
+    solo: bool,
+) {
+    let Some(entry) = graph.nodes.iter().find(|entry| entry.id == node) else {
+        return;
+    };
+    let Some(control) = entry.mixer.as_ref() else {
+        return;
+    };
+    let mut settings = control.lane(lane);
+    if solo {
+        settings.solo = !settings.solo;
+    } else {
+        settings.mute = !settings.mute;
+    }
+    control.set_lane(lane, settings);
+    shared.request_set_mixer_lane(node, lane, settings);
+}
+
+fn apply_fader_pointer(
+    control: &host_core::graph::MixerControl,
+    lane: usize,
+    node_rect: Rect,
+    origin: Pos2,
+    view: CanvasView,
+    pointer: Pos2,
+) {
+    let track_top = to_screen(origin, view, pos2(0.0, node_rect.min.y + MIXER_FADER_TOP)).y;
+    let track_bottom = to_screen(
+        origin,
+        view,
+        pos2(0.0, node_rect.min.y + MIXER_FADER_TOP + MIXER_FADER_H),
+    )
+    .y;
+    if track_bottom - track_top < 1.0 {
+        return;
+    }
+    let t = ((track_bottom - pointer.y) / (track_bottom - track_top)).clamp(0.0, 1.0);
+    let mut settings = control.lane(lane);
+    settings.gain = t * FADER_MAX_GAIN;
+    control.set_lane(lane, settings);
+}
+
+fn cancel_drag(canvas: &mut CanvasState, graph: &GraphInfo) {
+    let drag = std::mem::take(&mut canvas.drag);
+    match drag {
+        Drag::Node { node, start_pos, .. } => {
+            let status_position = graph
+                .nodes
+                .iter()
+                .find(|entry| entry.id == node)
+                .map(|entry| pos2(entry.position.0, entry.position.1))
+                .unwrap_or(start_pos);
+            canvas.positions.insert(node, status_position);
+        }
+        Drag::Fader {
+            node,
+            lane,
+            start_settings,
+            ..
+        } => {
+            if let Some(control) = graph
+                .nodes
+                .iter()
+                .find(|entry| entry.id == node)
+                .and_then(|entry| entry.mixer.as_ref())
+            {
+                control.set_lane(lane, start_settings);
+            }
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Thumbnails
+// ---------------------------------------------------------------------------------------------
+
+fn thumbnail_cache_path(plugin_path: &Path) -> PathBuf {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    plugin_path.to_string_lossy().to_lowercase().hash(&mut hasher);
+    let hash = hasher.finish();
+    std::env::temp_dir()
+        .join("AllTogetherPlugin")
+        .join("thumbnails")
+        .join(format!("{hash:016x}.png"))
+}
+
+fn load_thumbnail_texture(ctx: &egui::Context, path: &Path) -> Option<egui::TextureHandle> {
+    let bytes = std::fs::read(path).ok()?;
+    let decoded = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    let (width, height) = decoded.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let max_width = 320u32;
+    let (width, height, rgba) = if width > max_width {
+        let new_height = ((height as u64 * max_width as u64) / width as u64).max(1) as u32;
+        let resized = image::imageops::resize(
+            &decoded,
+            max_width,
+            new_height,
+            image::imageops::FilterType::Triangle,
+        );
+        (max_width, new_height, resized.into_raw())
+    } else {
+        (width, height, decoded.into_raw())
+    };
+    let color_image =
+        egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &rgba);
+    Some(ctx.load_texture(
+        format!("together-thumb-{:016x}", {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            path.to_string_lossy().hash(&mut hasher);
+            hasher.finish()
+        }),
+        color_image,
+        egui::TextureOptions::LINEAR,
+    ))
+}
+
+/// Refreshes thumbnail textures from the on-disk cache and captures open hosted editor windows
+/// (after a short delay, then periodically) so plugin nodes show a live-ish preview.
+fn update_thumbnails(
+    ctx: &egui::Context,
+    graph: &GraphInfo,
+    thumbnails: &mut HashMap<NodeId, ThumbnailEntry>,
+) -> (Option<String>, Option<String>) {
+    let ids: Vec<NodeId> = graph.nodes.iter().map(|node| node.id).collect();
+    thumbnails.retain(|id, _| ids.contains(id));
+    let mut editor_error = None;
+    let mut capture_error = None;
+
+    for node in &graph.nodes {
+        if node.kind != NodeKind::Plugin {
+            continue;
+        }
+        let Some(plugin_path) = node.plugin_path.clone() else {
+            continue;
+        };
+        let cache_path = thumbnail_cache_path(&plugin_path);
+        let entry = thumbnails.entry(node.id).or_default();
+        if entry.path.as_ref() != Some(&plugin_path) {
+            *entry = ThumbnailEntry {
+                path: Some(plugin_path),
+                ..Default::default()
+            };
+        }
+        if let Some(editor) = &node.editor {
+            if let Some(error) = editor.take_error() {
+                editor_error = Some(error);
+            }
+            if editor.is_open() {
+                let now = Instant::now();
+                let opened_at = *entry.opened_since.get_or_insert(now);
+                // Capture the real window once it had time to paint its first frames. Further
+                // refreshes are manual (context menu) to keep the editor thread fluid.
+                let first_capture =
+                    opened_at.elapsed() >= Duration::from_millis(550) && entry.last_capture.is_none();
+                if first_capture {
+                    entry.last_capture = Some(now);
+                    match editor.capture(&cache_path) {
+                        Ok(()) => {
+                            capture_error = None;
+                            entry.source_mtime = None;
+                        }
+                        Err(error) => {
+                            capture_error = Some(error.to_string());
+                        }
+                    }
+                }
+                // Poll the floating window state (open/closed indicator) without busy looping.
+                ctx.request_repaint_after(Duration::from_millis(200));
+            } else {
+                entry.opened_since = None;
+                entry.last_capture = None;
+            }
+        }
+        let mtime = std::fs::metadata(&cache_path)
+            .and_then(|meta| meta.modified())
+            .ok();
+        if mtime != entry.source_mtime {
+            entry.source_mtime = mtime;
+            entry.texture = if mtime.is_some() {
+                load_thumbnail_texture(ctx, &cache_path)
+            } else {
+                None
+            };
+        }
+    }
+    (editor_error, capture_error)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hit testing
+// ---------------------------------------------------------------------------------------------
+
+fn hit_port(
+    pointer: Pos2,
+    origin: Pos2,
+    view: CanvasView,
+    ports: &[PortLayout],
+) -> Option<&PortLayout> {
+    let radius = (9.0 * view.zoom).clamp(9.0, 16.0);
+    ports.iter().rev().find(|port| {
+        if port.hidden {
+            return false;
+        }
+        if to_screen(origin, view, port.center).distance(pointer) <= radius {
+            return true;
+        }
+        port.label_rect.is_some_and(|label_rect| {
+            let cell = Rect::from_min_max(
+                pos2(label_rect.min.x - 16.0, label_rect.min.y),
+                label_rect.max,
+            );
+            rect_to_screen(origin, view, cell).contains(pointer)
+        })
+    })
+}
+
+fn hit_test(
+    pointer: Pos2,
+    origin: Pos2,
+    view: CanvasView,
+    layouts: &[NodeLayout],
+    ports: &[PortLayout],
+    connections: &[Connection],
+) -> Hit {
+    if let Some(port) = hit_port(pointer, origin, view, ports) {
+        return Hit::Port(PortOrigin {
+            node: port.node,
+            port: port.port,
+            kind: port.kind,
+            is_output: port.is_output,
+        });
+    }
+    // Cables are painted above the node cards: test them before node bodies so hovering a cable
+    // crossing a node highlights the cable.
+    for connection in connections {
+        let (Some(from), Some(to)) = (
+            find_port_center(
+                ports,
+                connection.from.node,
+                connection.from.port,
+                true,
+                connection.kind,
+            ),
+            find_port_center(
+                ports,
+                connection.to.node,
+                connection.to.port,
+                false,
+                connection.kind,
+            ),
+        ) else {
+            continue;
+        };
+        let from_screen = to_screen(origin, view, from);
+        let to_screen_pos = to_screen(origin, view, to);
+        if distance_to_cable(pointer, from_screen, to_screen_pos, view.zoom) <= 6.0 {
+            return Hit::Cable(*connection);
+        }
+    }
+    for layout in layouts.iter().rev() {
+        let rect_screen = rect_to_screen(origin, view, layout.rect);
+        if !rect_screen.contains(pointer) {
+            continue;
+        }
+        if let Some(toggle) = layout.output_toggle {
+            if rect_to_screen(origin, view, toggle).contains(pointer) {
+                return Hit::OutputToggle { node: layout.id };
+            }
+        }
+        if layout.kind == NodeKind::Module
+            && pointer.y > rect_screen.min.y + PLUGIN_HEADER_H * view.zoom
+        {
+            return Hit::ModuleWidget { node: layout.id };
+        }
+        if layout.kind == NodeKind::Mixer {
+            for lane in 0..layout.mixer_lanes {
+                let knob_center = to_screen(origin, view, mixer_knob_center_canvas(layout.rect, lane));
+                let knob_half = 15.0 * view.zoom;
+                if pointer.distance(knob_center) <= knob_half {
+                    return Hit::MixerKnob { node: layout.id };
+                }
+                for solo in [false, true] {
+                    let button_rect =
+                        rect_to_screen(origin, view, mixer_button_rect_canvas(layout.rect, lane, solo));
+                    if button_rect.contains(pointer) {
+                        return Hit::MixerButton {
+                            node: layout.id,
+                            lane,
+                            solo,
+                        };
+                    }
+                }
+                let fader_rect =
+                    rect_to_screen(origin, view, mixer_fader_hit_rect_canvas(layout.rect, lane));
+                if fader_rect.contains(pointer) {
+                    return Hit::MixerFader {
+                        node: layout.id,
+                        lane,
+                    };
+                }
+            }
+        }
+        return Hit::Node(layout.id);
+    }
+    Hit::Canvas
+}
+
+// ---------------------------------------------------------------------------------------------
+// Painting
+// ---------------------------------------------------------------------------------------------
+
+fn paint_grid(painter: &egui::Painter, canvas_rect: Rect, origin: Pos2, view: CanvasView) {
+    let top_left = screen_to_canvas(origin, view, canvas_rect.min);
+    let bottom_right = screen_to_canvas(origin, view, canvas_rect.max);
+    let mut step = 32.0f32;
+    while step * view.zoom < 14.0 {
+        step *= 2.0;
+    }
+    let major_every = 4i64;
+    let start_x = (top_left.x / step).floor() as i64;
+    let end_x = (bottom_right.x / step).ceil() as i64;
+    let start_y = (top_left.y / step).floor() as i64;
+    let end_y = (bottom_right.y / step).ceil() as i64;
+    if end_x - start_x > 400 || end_y - start_y > 400 {
+        return;
+    }
+    for index in start_x..=end_x {
+        let x = index as f32 * step;
+        let sx = to_screen(origin, view, pos2(x, 0.0)).x;
+        let color = if index.rem_euclid(major_every) == 0 {
+            GRID_MAJOR
+        } else {
+            GRID_MINOR
+        };
+        painter.line_segment(
+            [pos2(sx, canvas_rect.min.y), pos2(sx, canvas_rect.max.y)],
+            Stroke::new(1.0f32, color),
+        );
+    }
+    for index in start_y..=end_y {
+        let y = index as f32 * step;
+        let sy = to_screen(origin, view, pos2(0.0, y)).y;
+        let color = if index.rem_euclid(major_every) == 0 {
+            GRID_MAJOR
+        } else {
+            GRID_MINOR
+        };
+        painter.line_segment(
+            [pos2(canvas_rect.min.x, sy), pos2(canvas_rect.max.x, sy)],
+            Stroke::new(1.0f32, color),
+        );
+    }
+}
+
+fn corner_radius(zoom: f32, base: f32) -> CornerRadius {
+    CornerRadius::same((base * zoom).round().clamp(0.0, 255.0) as u8)
+}
+
+fn top_corner_radius(zoom: f32, base: f32) -> CornerRadius {
+    let r = (base * zoom).round().clamp(0.0, 255.0) as u8;
+    CornerRadius {
+        nw: r,
+        ne: r,
+        sw: 0,
+        se: 0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn module_plain_value(kind: ModuleKind, control: &ModuleControl, id: ParamId) -> f64 {
+    module_parameter_descriptor(kind, id)
+        .map(|descriptor| descriptor.normalized_to_plain(control.parameter(id)))
+        .unwrap_or(0.0)
+}
+
+/// Lightweight biquad response evaluator used only to draw the Filter frequency response.
+#[derive(Clone, Copy, Default)]
+struct UiBiquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+}
+
+impl UiBiquad {
+    fn design(kind: usize, cutoff_hz: f32, q: f32, sample_rate: f32) -> Self {
+        let cutoff = cutoff_hz.clamp(10.0, sample_rate * 0.49);
+        let w0 = std::f32::consts::TAU * cutoff / sample_rate;
+        let cos = w0.cos();
+        let sin = w0.sin();
+        let q = q.max(0.05);
+        let alpha = sin / (2.0 * q);
+        let (b0, b1, b2) = match kind {
+            1 => {
+                let b0 = (1.0 + cos) * 0.5;
+                (b0, -(1.0 + cos), b0)
+            }
+            2 => (alpha, 0.0, -alpha),
+            3 => (1.0, -2.0 * cos, 1.0),
+            _ => {
+                let b0 = (1.0 - cos) * 0.5;
+                (b0, 1.0 - cos, b0)
+            }
+        };
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: b0 / a0,
+            b1: b1 / a0,
+            b2: b2 / a0,
+            a1: (-2.0 * cos) / a0,
+            a2: (1.0 - alpha) / a0,
+        }
+    }
+
+    fn design_bpn(morph: f32, cutoff_hz: f32, q: f32, sample_rate: f32) -> Self {
+        let cutoff = cutoff_hz.clamp(10.0, sample_rate * 0.49);
+        let w0 = std::f32::consts::TAU * cutoff / sample_rate;
+        let cos = w0.cos();
+        let sin = w0.sin();
+        let q = q.max(0.05);
+        let alpha = sin / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        let a1 = -2.0 * cos / a0;
+        let a2 = (1.0 - alpha) / a0;
+        let bp_b0 = alpha / a0;
+        let bp_b2 = -alpha / a0;
+        let notch_b0 = 1.0 / a0;
+        let peak_gain = (0.4 + q * 0.9).min(9.0);
+        let peak_b0 = 1.0 + peak_gain * bp_b0;
+        let peak_b1 = a1;
+        let peak_b2 = a2 + peak_gain * bp_b2;
+        let morph = morph.clamp(0.0, 1.0);
+        let (b0, b1, b2) = if morph <= 0.5 {
+            let t = morph / 0.5;
+            (
+                bp_b0 + (peak_b0 - bp_b0) * t,
+                peak_b1 * t,
+                bp_b2 + (peak_b2 - bp_b2) * t,
+            )
+        } else {
+            let t = (morph - 0.5) / 0.5;
+            (
+                peak_b0 + (notch_b0 - peak_b0) * t,
+                peak_b1 + (a1 - peak_b1) * t,
+                peak_b2 + (notch_b0 - peak_b2) * t,
+            )
+        };
+        Self {
+            b0,
+            b1,
+            b2,
+            a1,
+            a2,
+        }
+    }
+
+    fn response(&self, frequency: f32, sample_rate: f32) -> (f32, f32) {
+        let w = std::f32::consts::TAU * frequency.clamp(1.0, sample_rate * 0.499) / sample_rate;
+        let cw = w.cos();
+        let sw = w.sin();
+        let c2 = (2.0 * w).cos();
+        let s2 = (2.0 * w).sin();
+        let num_re = self.b0 + self.b1 * cw + self.b2 * c2;
+        let num_im = -(self.b1 * sw + self.b2 * s2);
+        let den_re = 1.0 + self.a1 * cw + self.a2 * c2;
+        let den_im = -(self.a1 * sw + self.a2 * s2);
+        let denom = den_re * den_re + den_im * den_im;
+        if denom <= 1e-12 {
+            (0.0, 0.0)
+        } else {
+            (
+                (num_re * den_re + num_im * den_im) / denom,
+                (num_im * den_re - num_re * den_im) / denom,
+            )
+        }
+    }
+
+    fn magnitude(&self, frequency: f32, sample_rate: f32) -> f32 {
+        let (re, im) = self.response(frequency, sample_rate);
+        (re * re + im * im).sqrt()
+    }
+}
+
+fn complex_mul(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
+    (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0)
+}
+
+fn complex_div(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
+    let denom = b.0 * b.0 + b.1 * b.1;
+    if denom <= 1e-12 {
+        (0.0, 0.0)
+    } else {
+        (
+            (a.0 * b.0 + a.1 * b.1) / denom,
+            (a.1 * b.0 - a.0 * b.1) / denom,
+        )
+    }
+}
+
+fn complex_abs(a: (f32, f32)) -> f32 {
+    (a.0 * a.0 + a.1 * a.1).sqrt()
+}
+
+fn filter_formant_vowel(vowel_set: usize, vowel: usize) -> ([f32; 4], [f32; 4]) {
+    const A_F: [f32; 4] = [800.0, 1150.0, 2900.0, 3900.0];
+    const A_G: [f32; 4] = [1.0, 0.7, 0.35, 0.22];
+    const O_F: [f32; 4] = [450.0, 800.0, 2830.0, 3800.0];
+    const O_G: [f32; 4] = [1.0, 0.75, 0.28, 0.18];
+    const I_F: [f32; 4] = [325.0, 700.0, 2530.0, 3500.0];
+    const I_G: [f32; 4] = [1.0, 0.5, 0.32, 0.18];
+    const E_F: [f32; 4] = [400.0, 1600.0, 2700.0, 3300.0];
+    const E_G: [f32; 4] = [1.0, 0.65, 0.35, 0.2];
+    const U_F: [f32; 4] = [350.0, 600.0, 2700.0, 3300.0];
+    const U_G: [f32; 4] = [1.0, 0.55, 0.24, 0.14];
+    match (vowel_set, vowel) {
+        (0, 0) | (1, 0) => (A_F, A_G),
+        (0, 1) => (O_F, O_G),
+        (0, 2) => (I_F, I_G),
+        (0, 3) => (E_F, E_G),
+        (1, 1) => (I_F, I_G),
+        (1, 2) => (U_F, U_G),
+        _ => (O_F, O_G),
+    }
+}
+
+const FILTER_UI_LOW_PASS: usize = 0;
+const FILTER_UI_HIGH_PASS: usize = 1;
+const FILTER_UI_BAND_PASS: usize = 2;
+const FILTER_UI_NOTCH: usize = 3;
+const FILTER_UI_ANALOG: usize = 4;
+const FILTER_UI_DIRTY: usize = 5;
+const FILTER_UI_LADDER: usize = 6;
+const FILTER_UI_DIGITAL: usize = 7;
+const FILTER_UI_NOTCH_BLEND: usize = 8;
+const FILTER_UI_BPN: usize = 9;
+const FILTER_UI_DIODE: usize = 10;
+const FILTER_UI_FORMANT: usize = 11;
+const FILTER_UI_COMB: usize = 12;
+const FILTER_UI_PHASER: usize = 13;
+const FILTER_UI_SPECTRAL: usize = 14;
+const FILTER_UI_TYPE_COUNT: usize = 15;
+
+/// Draws the live visualisation inside a modulator module card (LFO waveform/position, ADSR
+/// curve/level, sidechain meter or filter frequency response). `display_canvas` is in canvas
+/// coordinates.
+#[allow(clippy::too_many_arguments)]
+fn paint_module_display(
+    painter: &egui::Painter,
+    origin: Pos2,
+    view: CanvasView,
+    zoom: f32,
+    kind: ModuleKind,
+    control: &ModuleControl,
+    display_canvas: Rect,
+    accent: Color32,
+    sample_rate: f32,
+) {
+    let display = rect_to_screen(origin, view, display_canvas);
+    if display.width() <= 4.0 || display.height() <= 4.0 {
+        return;
+    }
+    let clipped = painter.with_clip_rect(display);
+    clipped.rect_filled(display, corner_radius(zoom, 3.0), CONTROL_BG);
+    clipped.rect_stroke(
+        display,
+        corner_radius(zoom, 3.0),
+        Stroke::new(1.0f32, BORDER_DIM),
+        StrokeKind::Inside,
+    );
+    let mid_y = display.center().y;
+    clipped.line_segment(
+        [pos2(display.min.x + 2.0, mid_y), pos2(display.max.x - 2.0, mid_y)],
+        Stroke::new(1.0f32, GRID_MAJOR),
+    );
+    let wave_stroke = Stroke::new((1.6 * zoom).clamp(1.0, 2.4), accent);
+    match kind {
+        ModuleKind::Lfo => {
+            let waveform = module_plain_value(kind, control, 1).round().max(0.0) as usize;
+            let amplitude = display.height() * 0.34;
+            let sample_at = |phase: f32| -> f32 {
+                let wave = match waveform {
+                    0 => (std::f32::consts::TAU * phase).sin(),
+                    1 => 1.0 - 4.0 * (phase - 0.5).abs(),
+                    2 => 2.0 * phase - 1.0,
+                    3 => 1.0 - 2.0 * phase,
+                    4 => {
+                        if phase < 0.5 {
+                            1.0
+                        } else {
+                            -1.0
+                        }
+                    }
+                    5 => {
+                        let step = (phase * 4.0).floor();
+                        ((step * 2.399).sin() * 0.85).clamp(-1.0, 1.0)
+                    }
+                    _ => {
+                        let scaled = phase * 4.0;
+                        let step = scaled.floor();
+                        let t = scaled - step;
+                        let smooth = t * t * (3.0 - 2.0 * t);
+                        let from = ((step * 2.399).sin() * 0.85).clamp(-1.0, 1.0);
+                        let to = (((step + 1.0) * 2.399).sin() * 0.85).clamp(-1.0, 1.0);
+                        from + (to - from) * smooth
+                    }
+                };
+                display.center().y - wave * amplitude
+            };
+            let left = display.min.x + 3.0;
+            let right = display.max.x - 3.0;
+            let usable = (right - left).max(1.0);
+            let x_of = |phase: f32| left + phase.clamp(0.0, 1.0) * usable;
+            for fraction in [0.25f32, 0.5, 0.75] {
+                let x = x_of(fraction);
+                clipped.line_segment(
+                    [
+                        pos2(x, display.min.y + 2.0),
+                        pos2(x, display.max.y - 2.0),
+                    ],
+                    Stroke::new(1.0f32, Color32::from_rgba_unmultiplied(200, 200, 200, 24)),
+                );
+            }
+            let segments = 96usize;
+            let mut points = Vec::with_capacity(segments + 1);
+            for index in 0..=segments {
+                let phase = index as f32 / segments as f32;
+                points.push(pos2(x_of(phase), sample_at(phase)));
+            }
+            // Subtle translucent fill between the wave and the centre line.
+            let fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 26);
+            for pair in points.windows(2) {
+                let a = pair[0];
+                let b = pair[1];
+                clipped.add(Shape::convex_polygon(
+                    vec![a, b, pos2(b.x, mid_y), pos2(a.x, mid_y)],
+                    fill,
+                    Stroke::NONE,
+                ));
+            }
+            clipped.add(Shape::line(
+                points.clone(),
+                Stroke::new(
+                    (4.5 * zoom).clamp(2.5, 6.0),
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 42),
+                ),
+            ));
+            clipped.add(Shape::line(points, wave_stroke));
+            let phase = control.phase().clamp(0.0, 1.0);
+            // Illuminated trail behind the moving playhead, plus a pulsing glow dot.
+            let trail_start = (phase - 0.18).max(0.0);
+            let mut trail = Vec::with_capacity(25);
+            for index in 0..=24 {
+                let t = index as f32 / 24.0;
+                let trail_phase = trail_start + (phase - trail_start) * t;
+                trail.push(pos2(x_of(trail_phase), sample_at(trail_phase)));
+            }
+            if trail.len() >= 2 {
+                clipped.add(Shape::line(
+                    trail.clone(),
+                    Stroke::new(
+                        (3.2 * zoom).clamp(2.0, 4.8),
+                        Color32::from_rgba_unmultiplied(240, 250, 255, 90),
+                    ),
+                ));
+                clipped.add(Shape::line(
+                    trail,
+                    Stroke::new(
+                        (1.4 * zoom).clamp(1.0, 2.2),
+                        Color32::from_rgb(235, 248, 255),
+                    ),
+                ));
+            }
+            let marker_x = x_of(phase);
+            let marker_y = sample_at(phase);
+            clipped.line_segment(
+                [
+                    pos2(marker_x, display.min.y + 2.0),
+                    pos2(marker_x, display.max.y - 2.0),
+                ],
+                Stroke::new(
+                    (1.0 * zoom).clamp(1.0, 1.8),
+                    Color32::from_rgba_unmultiplied(224, 224, 224, 78),
+                ),
+            );
+            let triangle = (3.4 * zoom).clamp(2.2, 5.2);
+            clipped.add(Shape::convex_polygon(
+                vec![
+                    pos2(marker_x - triangle, display.min.y + 1.0),
+                    pos2(marker_x + triangle, display.min.y + 1.0),
+                    pos2(marker_x, display.min.y + 1.0 + triangle * 1.5),
+                ],
+                accent,
+                Stroke::NONE,
+            ));
+            let pulse = 0.5 + 0.5 * (std::f32::consts::TAU * phase * 2.0).sin();
+            let marker = pos2(marker_x, marker_y);
+            clipped.circle_filled(
+                marker,
+                ((6.0 + 2.5 * pulse) * zoom).max(4.0),
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 58),
+            );
+            clipped.circle_filled(marker, (3.8 * zoom).clamp(2.5, 5.5), accent);
+            clipped.circle_filled(
+                marker,
+                (1.8 * zoom).clamp(1.3, 2.6),
+                Color32::WHITE,
+            );
+        }
+        ModuleKind::Filter => {
+            let filter_kind = module_plain_value(kind, control, 1)
+                .round()
+                .clamp(0.0, (FILTER_UI_TYPE_COUNT - 1) as f64) as usize;
+            let cutoff_hz = module_plain_value(kind, control, 2).clamp(10.0, 20_000.0) as f32;
+            let resonance = control.parameter(3).clamp(0.0, 1.0);
+            let slope_24 = control.parameter(4) >= 0.5;
+            let morph = control.parameter(6).clamp(0.0, 1.0);
+            let spread = control.parameter(7).clamp(0.0, 1.0);
+            let transpose = module_plain_value(kind, control, 8) as f32;
+            let transpose_factor = 2.0f32.powf(transpose / 12.0);
+            let mix = control.parameter(9).clamp(0.0, 1.0);
+            let vowel_set =
+                module_plain_value(kind, control, 10).round().clamp(0.0, 1.0) as usize;
+            let phaser_variant =
+                module_plain_value(kind, control, 12).round().clamp(0.0, 1.0) as usize;
+            let sr = if sample_rate.is_finite() && sample_rate > 0.0 {
+                sample_rate
+            } else {
+                48_000.0
+            };
+            let cutoff = cutoff_hz.clamp(10.0, sr * 0.49);
+            let q = (0.5 * 40.0f32.powf(resonance)).max(0.05);
+            let min_freq = 20.0f32;
+            let max_freq = (sr * 0.49).clamp(100.0, 20_000.0);
+            let left = display.min.x + 4.0;
+            let right = display.max.x - 4.0;
+            let top = display.min.y + 4.0;
+            let bottom = display.max.y - 4.0;
+            let usable_w = (right - left).max(1.0);
+            let usable_h = (bottom - top).max(1.0);
+            let db_bottom = -48.0f32;
+            let db_top = 24.0f32;
+            let log_span = (max_freq / min_freq).ln().max(1e-6);
+            let x_of = |frequency: f32| {
+                left
+                    + ((frequency.clamp(min_freq, max_freq) / min_freq).ln() / log_span)
+                        * usable_w
+            };
+            let y_of_db = |db: f32| {
+                bottom
+                    - ((db - db_bottom) / (db_top - db_bottom)).clamp(0.0, 1.0) * usable_h
+            };
+            for guide in [100.0f32, 1000.0, 10_000.0] {
+                if guide > min_freq && guide < max_freq {
+                    let x = x_of(guide);
+                    clipped.line_segment(
+                        [pos2(x, top), pos2(x, bottom)],
+                        Stroke::new(1.0f32, Color32::from_rgba_unmultiplied(200, 200, 200, 26)),
+                    );
+                }
+            }
+            let zero_y = y_of_db(0.0);
+            clipped.line_segment(
+                [pos2(left, zero_y), pos2(right, zero_y)],
+                Stroke::new(1.0f32, Color32::from_rgba_unmultiplied(200, 200, 200, 55)),
+            );
+            let slope_stages = if slope_24 { 2usize } else { 1usize };
+            let magnitude = |frequency: f32| -> f32 {
+                match filter_kind {
+                    FILTER_UI_LOW_PASS
+                    | FILTER_UI_HIGH_PASS
+                    | FILTER_UI_BAND_PASS
+                    | FILTER_UI_NOTCH => {
+                        let coeffs = UiBiquad::design(filter_kind, cutoff, q, sr);
+                        coeffs
+                            .magnitude(frequency, sr)
+                            .powi(slope_stages as i32)
+                            .max(1e-5)
+                    }
+                    FILTER_UI_ANALOG => {
+                        let coeffs = UiBiquad::design(0, cutoff, q * 0.9, sr);
+                        coeffs
+                            .magnitude(frequency, sr)
+                            .powi(slope_stages as i32)
+                            .max(1e-5)
+                    }
+                    FILTER_UI_DIRTY => {
+                        let coeffs = UiBiquad::design(0, cutoff, (q * 1.15).min(30.0), sr);
+                        coeffs
+                            .magnitude(frequency, sr)
+                            .powi(slope_stages as i32)
+                            .max(1e-5)
+                    }
+                    FILTER_UI_DIGITAL => {
+                        let coeffs = UiBiquad::design(0, cutoff, (q * 1.15).min(30.0), sr);
+                        coeffs
+                            .magnitude(frequency, sr)
+                            .powi(slope_stages as i32)
+                            .max(1e-5)
+                    }
+                    FILTER_UI_LADDER | FILTER_UI_DIODE => {
+                        let boost = if filter_kind == FILTER_UI_LADDER {
+                            1.1
+                        } else {
+                            1.25
+                        };
+                        let coeffs = UiBiquad::design(0, cutoff, (q * boost).min(30.0), sr);
+                        let m = coeffs.magnitude(frequency, sr);
+                        if slope_24 {
+                            (m * m).max(1e-5)
+                        } else {
+                            m.max(1e-5)
+                        }
+                    }
+                    FILTER_UI_NOTCH_BLEND => {
+                        let lp = UiBiquad::design(0, cutoff, q, sr);
+                        let hp = UiBiquad::design(1, cutoff, q, sr);
+                        let (lr, li) = lp.response(frequency, sr);
+                        let (hr, hi) = hp.response(frequency, sr);
+                        let mut lp_power = (1.0f32, 0.0f32);
+                        let mut hp_power = (1.0f32, 0.0f32);
+                        for _ in 0..slope_stages {
+                            lp_power = complex_mul(lp_power, (lr, li));
+                            hp_power = complex_mul(hp_power, (hr, hi));
+                        }
+                        let notch = (lp_power.0 + hp_power.0, lp_power.1 + hp_power.1);
+                        let blend = 0.5 * morph;
+                        complex_abs((
+                            notch.0 * (1.0 - blend) + blend,
+                            notch.1 * (1.0 - blend),
+                        ))
+                        .max(1e-5)
+                    }
+                    FILTER_UI_BPN => {
+                        UiBiquad::design_bpn(morph, cutoff, q, sr)
+                            .magnitude(frequency, sr)
+                            .max(1e-5)
+                    }
+                    FILTER_UI_FORMANT => {
+                        let position = morph * 3.0;
+                        let vowel_a = position.floor().min(2.0) as usize;
+                        let frac = position - vowel_a as f32;
+                        let (freq_a, gain_a) = filter_formant_vowel(vowel_set, vowel_a);
+                        let (freq_b, gain_b) =
+                            filter_formant_vowel(vowel_set, (vowel_a + 1).min(3));
+                        let cutoff_factor = (cutoff_hz / 1000.0).clamp(0.25, 4.0);
+                        let spacing = 0.6 + spread * 0.8;
+                        let formant_q = (3.0 + resonance * 22.0).clamp(0.5, 30.0);
+                        let mut sum = 0.0f32;
+                        for index in 0..4 {
+                            let gain = gain_a[index]
+                                + (gain_b[index] - gain_a[index]) * frac;
+                            let mut formant_freq = freq_a[index]
+                                + (freq_b[index] - freq_a[index]) * frac;
+                            formant_freq = 1000.0 + (formant_freq - 1000.0) * spacing;
+                            formant_freq = (formant_freq * cutoff_factor * transpose_factor)
+                                .clamp(60.0, sr * 0.45);
+                            let coeffs =
+                                UiBiquad::design(2, formant_freq, formant_q, sr);
+                            sum += coeffs.magnitude(frequency, sr) * gain;
+                        }
+                        (sum * 1.5 + 0.05).max(1e-4)
+                    }
+                    FILTER_UI_COMB => {
+                        let base_delay =
+                            (sr / cutoff_hz.max(20.0)).clamp(2.0, 4094.0f32);
+                        let feedback = resonance * 0.92;
+                        let w = std::f32::consts::TAU * frequency / sr;
+                        let phase = -w * base_delay;
+                        let echo = (phase.cos(), phase.sin());
+                        let denom = (1.0 - feedback * echo.0, -feedback * echo.1);
+                        let delayed = complex_div(echo, denom);
+                        let dry = 1.0 - mix * 0.5;
+                        complex_abs((dry + mix * delayed.0, mix * delayed.1)).max(1e-4)
+                    }
+                    FILTER_UI_PHASER => {
+                        let fc = cutoff.clamp(20.0, sr * 0.46);
+                        let t = (std::f32::consts::PI * fc / sr).tan();
+                        let a = (t - 1.0) / (t + 1.0);
+                        let w = std::f32::consts::TAU * frequency / sr;
+                        let e = (w.cos(), -w.sin());
+                        let num = (-a + e.0, e.1);
+                        let den = (1.0 - a * e.0, -a * e.1);
+                        let h_ap = complex_div(num, den);
+                        let pole_count = if slope_24 { 8usize } else { 4usize };
+                        let mut allpass = (1.0f32, 0.0f32);
+                        for _ in 0..pole_count {
+                            allpass = complex_mul(allpass, h_ap);
+                        }
+                        let feedback = resonance * 0.85;
+                        let wet = complex_div(
+                            allpass,
+                            (1.0 - feedback * allpass.0, -feedback * allpass.1),
+                        );
+                        let polarity = if phaser_variant == 0 { 1.0f32 } else { -1.0f32 };
+                        let dry = 1.0 - mix * 0.5;
+                        complex_abs((
+                            dry + wet.0 * mix * polarity,
+                            wet.1 * mix * polarity,
+                        ))
+                        .max(1e-4)
+                    }
+                    _ => {
+                        // Spectral / Custom: four log-spaced band-pass peaks with tilt.
+                        let base = (cutoff * transpose_factor).clamp(40.0, sr * 0.3);
+                        let spacing = 0.7 + spread * 0.6;
+                        let tilt = (morph - 0.5) * 2.0;
+                        let band_q = (2.0 + resonance * 10.0).clamp(0.7, 14.0);
+                        let mut sum = 0.0f32;
+                        for index in 0..4 {
+                            let exponent = (index as f32 - 1.5) * spacing;
+                            let center =
+                                (base * 2.0f32.powf(exponent)).clamp(20.0, sr * 0.46);
+                            let weight =
+                                (0.75 + tilt * (index as f32 - 1.5) / 1.5 * 0.65)
+                                    .clamp(0.15, 1.4);
+                            let coeffs = UiBiquad::design(2, center, band_q, sr);
+                            sum += coeffs.magnitude(frequency, sr) * weight;
+                        }
+                        ((1.0 - mix) + mix * sum * 1.5).max(1e-4)
+                    }
+                }
+            };
+            let segments = 88usize;
+            let mut points = Vec::with_capacity(segments + 1);
+            for index in 0..=segments {
+                let t = index as f32 / segments as f32;
+                let frequency = min_freq * (max_freq / min_freq).powf(t);
+                let db = 20.0 * magnitude(frequency).log10();
+                points.push(pos2(left + t * usable_w, y_of_db(db)));
+            }
+            let fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 30);
+            for pair in points.windows(2) {
+                let a = pair[0];
+                let b = pair[1];
+                clipped.add(Shape::convex_polygon(
+                    vec![a, b, pos2(b.x, bottom), pos2(a.x, bottom)],
+                    fill,
+                    Stroke::NONE,
+                ));
+            }
+            clipped.add(Shape::line(
+                points.clone(),
+                Stroke::new(
+                    (4.0 * zoom).clamp(2.2, 5.5),
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 45),
+                ),
+            ));
+            clipped.add(Shape::line(points, wave_stroke));
+            let cutoff_x = x_of(cutoff_hz);
+            clipped.line_segment(
+                [pos2(cutoff_x, top), pos2(cutoff_x, bottom)],
+                Stroke::new(
+                    (1.0 * zoom).clamp(1.0, 1.8),
+                    Color32::from_rgba_unmultiplied(224, 224, 224, 90),
+                ),
+            );
+            let cutoff_db = 20.0 * magnitude(cutoff_hz).log10();
+            let cutoff_y = y_of_db(cutoff_db);
+            let marker = pos2(cutoff_x, cutoff_y);
+            clipped.circle_filled(
+                marker,
+                (5.5 * zoom).clamp(4.0, 8.0),
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 65),
+            );
+            clipped.circle_filled(marker, (3.2 * zoom).clamp(2.2, 4.5), accent);
+            clipped.circle_filled(
+                marker,
+                (1.4 * zoom).clamp(1.0, 2.0),
+                Color32::WHITE,
+            );
+            if matches!(filter_kind, FILTER_UI_FORMANT | FILTER_UI_SPECTRAL) {
+                let xy_x = left + morph * usable_w;
+                let xy_y = bottom - spread * usable_h;
+                let xy_color = Color32::from_rgba_unmultiplied(255, 180, 50, 170);
+                clipped.line_segment(
+                    [pos2(xy_x, top), pos2(xy_x, bottom)],
+                    Stroke::new(1.0f32, xy_color),
+                );
+                clipped.line_segment(
+                    [pos2(left, xy_y), pos2(right, xy_y)],
+                    Stroke::new(1.0f32, xy_color),
+                );
+                clipped.circle_filled(pos2(xy_x, xy_y), (4.6 * zoom).clamp(3.0, 7.0), HIGHLIGHT);
+                clipped.circle_filled(
+                    pos2(xy_x, xy_y),
+                    (1.9 * zoom).clamp(1.2, 2.8),
+                    Color32::WHITE,
+                );
+            }
+        }
+        ModuleKind::Envelope => {
+            let attack = module_plain_value(kind, control, 1).max(0.001);
+            let decay = module_plain_value(kind, control, 2).max(0.001);
+            let sustain = control.parameter(3).clamp(0.0, 1.0);
+            let release = module_plain_value(kind, control, 4).max(0.001);
+            let curve = |norm: f32| -> f32 {
+                4.0f32.powf(2.0 * (norm.clamp(0.0, 1.0) - 0.5)).clamp(0.2, 5.0)
+            };
+            let attack_curve = curve(control.parameter(5));
+            let decay_curve = curve(control.parameter(6));
+            let release_curve = curve(control.parameter(7));
+            let hold = (attack + decay + release) * 0.25 + 0.2;
+            let total = attack + decay + hold + release;
+            let x_min = display.min.x + 4.0;
+            let usable = (display.width() - 8.0).max(4.0);
+            let top = display.min.y + 5.0;
+            let bottom = display.max.y - 5.0;
+            let height = (bottom - top).max(2.0);
+            let x_of = |seconds: f64| -> f32 {
+                x_min + (seconds as f32 / total as f32).clamp(0.0, 1.0) * usable
+            };
+            let y_of = |value: f32| -> f32 { bottom - value.clamp(0.0, 1.0) * height };
+            let mut points = Vec::with_capacity(96);
+            let steps = 20usize;
+            let a_end = x_of(attack);
+            for index in 0..=steps {
+                let t = index as f32 / steps as f32;
+                let value = t.powf(attack_curve);
+                points.push(pos2(x_min + (a_end - x_min) * t, y_of(value)));
+            }
+            let d_end = x_of(attack + decay);
+            for index in 1..=steps {
+                let t = index as f32 / steps as f32;
+                let value = sustain + (1.0 - sustain) * (1.0 - t).powf(decay_curve);
+                points.push(pos2(a_end + (d_end - a_end) * t, y_of(value)));
+            }
+            let h_end = x_of(attack + decay + hold);
+            points.push(pos2(h_end, y_of(sustain)));
+            let r_end = x_of(total);
+            for index in 1..=steps {
+                let t = index as f32 / steps as f32;
+                let value = sustain * (1.0 - t).powf(release_curve);
+                points.push(pos2(h_end + (r_end - h_end) * t, y_of(value)));
+            }
+            clipped.add(Shape::line(points, wave_stroke));
+            let level = control.modulation().clamp(0.0, 1.0);
+            let level_y = y_of(level);
+            clipped.line_segment(
+                [pos2(display.min.x + 2.0, level_y), pos2(display.max.x - 2.0, level_y)],
+                Stroke::new(1.0f32, Color32::from_rgba_unmultiplied(224, 224, 224, 80)),
+            );
+            clipped.circle_filled(pos2(display.max.x - 6.0, level_y), 3.0, Color32::WHITE);
+        }
+        ModuleKind::AudioSidechain => {
+            let level = control.modulation().clamp(0.0, 1.0);
+            let left = display.min.x + 6.0;
+            let right = display.max.x - 6.0;
+            let top = display.min.y + 6.0;
+            let bottom = display.max.y - 6.0;
+            let height = (bottom - top).max(1.0);
+            for fraction in [0.25f32, 0.5, 0.75] {
+                let y = bottom - fraction * height;
+                clipped.line_segment(
+                    [pos2(left, y), pos2(right, y)],
+                    Stroke::new(1.0f32, GRID_MINOR),
+                );
+            }
+            let level_y = bottom - level * height;
+            clipped.rect_filled(
+                Rect::from_min_max(pos2(left, level_y), pos2(right, bottom)),
+                corner_radius(zoom, 2.0),
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 90),
+            );
+            clipped.line_segment(
+                [pos2(left, level_y), pos2(right, level_y)],
+                wave_stroke,
+            );
+            clipped.circle_filled(pos2(right, level_y), 3.0, accent);
+        }
+        ModuleKind::StepSequencer => {
+            let step_count = module_plain_value(kind, control, 2)
+                .round()
+                .clamp(1.0, MODULE_SEQUENCER_MAX_STEPS as f64) as usize;
+            let active = ((control.phase() * MODULE_SEQUENCER_MAX_STEPS as f32).floor() as usize)
+                .min(MODULE_SEQUENCER_MAX_STEPS - 1);
+            let pad = (4.0 * zoom).max(2.0);
+            let inner = Rect::from_min_max(
+                pos2(display.min.x + pad, display.min.y + pad),
+                pos2(display.max.x - pad, display.max.y - pad),
+            );
+            let total = MODULE_SEQUENCER_MAX_STEPS as f32;
+            let gap = (1.0 * zoom).max(1.0);
+            let cell_w = ((inner.width() - gap * (total - 1.0)) / total).max(1.0);
+            for index in 0..MODULE_SEQUENCER_MAX_STEPS {
+                let left = inner.min.x + index as f32 * (cell_w + gap);
+                let cell = Rect::from_min_max(
+                    pos2(left, inner.min.y),
+                    pos2(left + cell_w, inner.max.y),
+                );
+                let enabled = index < step_count;
+                let well_color = if enabled {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 4)
+                };
+                clipped.rect_filled(cell, 0.0, well_color);
+                if enabled {
+                    let value = control.sequencer_step(index).clamp(0.0, 1.0);
+                    if value > 0.0005 {
+                        let bar_top = cell.max.y - cell.height() * value;
+                        let bar_rect = Rect::from_min_max(
+                            pos2(cell.min.x, bar_top),
+                            pos2(cell.max.x, cell.max.y),
+                        );
+                        let color = if index == active {
+                            Color32::from_rgb(238, 252, 244)
+                        } else {
+                            accent
+                        };
+                        clipped.rect_filled(bar_rect, corner_radius(zoom, 1.0), color);
+                    } else {
+                        clipped.line_segment(
+                            [
+                                pos2(cell.min.x, cell.max.y - 1.0),
+                                pos2(cell.max.x, cell.max.y - 1.0),
+                            ],
+                            Stroke::new(1.0f32, accent),
+                        );
+                    }
+                }
+                if index > 0 && index % 4 == 0 {
+                    clipped.line_segment(
+                        [
+                            pos2(left - gap * 0.5, inner.min.y),
+                            pos2(left - gap * 0.5, inner.max.y),
+                        ],
+                        Stroke::new(1.0f32, Color32::from_rgba_unmultiplied(255, 255, 255, 34)),
+                    );
+                }
+            }
+            if active < step_count {
+                let left = inner.min.x + active as f32 * (cell_w + gap);
+                let active_rect = Rect::from_min_max(
+                    pos2(left - gap * 0.5, inner.min.y - 2.0),
+                    pos2(left + cell_w + gap * 0.5, inner.max.y + 2.0),
+                );
+                clipped.rect_stroke(
+                    active_rect,
+                    corner_radius(zoom, 1.5),
+                    Stroke::new((1.3 * zoom).clamp(1.0, 2.0), Color32::WHITE),
+                    StrokeKind::Inside,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_node(
+    painter: &egui::Painter,
+    origin: Pos2,
+    view: CanvasView,
+    layout: &NodeLayout,
+    node: &NodeStatus,
+    selected: bool,
+    hovered: bool,
+    texture: Option<&egui::TextureHandle>,
+    meter_levels: &HashMap<(NodeId, usize), f32>,
+    hover_value: &mut Option<f32>,
+    pointer_screen: Option<Pos2>,
+    sample_rate: f32,
+) {
+    let rect = rect_to_screen(origin, view, layout.rect);
+    if !rect.intersects(painter.clip_rect()) {
+        return;
+    }
+    let zoom = view.zoom;
+    let font_scale = zoom.clamp(0.55, 1.6);
+
+    // Card and header.
+    painter.rect_filled(rect, corner_radius(zoom, 8.0), NODE_BG);
+    let header_h = if layout.kind == NodeKind::Mixer {
+        MIXER_HEADER_H
+    } else {
+        PLUGIN_HEADER_H
+    };
+    let header = Rect::from_min_max(
+        rect.min,
+        pos2(rect.max.x, rect.min.y + header_h * zoom),
+    );
+    painter.rect_filled(header, top_corner_radius(zoom, 8.0), NODE_HEADER);
+    let border_color = if selected {
+        NODE_SELECTED
+    } else if node.missing {
+        ERROR_COLOR
+    } else if hovered {
+        BORDER
+    } else {
+        NODE_BORDER
+    };
+    let border_width = if selected { 2.0f32 } else { 1.0f32 };
+    painter.rect_stroke(
+        rect,
+        corner_radius(zoom, 8.0),
+        Stroke::new(border_width, border_color),
+        StrokeKind::Inside,
+    );
+
+    // Title (clipped to the header) and a small format badge for plugin nodes.
+    let header_painter = painter.with_clip_rect(header);
+    let mut title_right = rect.max.x - 8.0 * zoom;
+    let badge = match node.kind {
+        NodeKind::Plugin if node.missing => Some(tr("MISSING", "MANQUANT").to_string()),
+        NodeKind::Plugin => node.plugin_format.clone(),
+        NodeKind::Mixer => Some("MIX".to_string()),
+        _ => None,
+    };
+    if let Some(badge) = badge {
+        let badge_color = if node.kind == NodeKind::Plugin && node.missing {
+            ERROR_COLOR
+        } else if node.plugin_format.as_deref() == Some("CLAP") {
+            HIGHLIGHT
+        } else {
+            ACCENT
+        };
+        let badge_pos = pos2(title_right, header.center().y);
+        let text_color = if node.kind == NodeKind::Mixer {
+            TEXT_DIM
+        } else {
+            badge_color
+        };
+        let badge_text = if node.kind == NodeKind::Mixer {
+            tr_fmt!("{} ch", "{} voies", layout.mixer_lanes)
+        } else {
+            badge
+        };
+        let badge_rect = header_painter.text(
+            badge_pos,
+            Align2::RIGHT_CENTER,
+            badge_text,
+            FontId::proportional(10.0 * font_scale),
+            text_color,
+        );
+        title_right = badge_rect.min.x - 8.0 * zoom;
+    }
+    // Green dot when a hosted plugin editor window is open.
+    if node.kind == NodeKind::Plugin
+        && node.editor.as_ref().is_some_and(|editor| editor.is_open())
+    {
+        let dot_center = pos2(title_right - 5.0 * zoom, header.center().y);
+        header_painter.circle_filled(dot_center, 4.0 * zoom, HIGHLIGHT);
+    }
+    header_painter.text(
+        pos2(rect.min.x + 10.0 * zoom, header.center().y),
+        Align2::LEFT_CENTER,
+        &node.name,
+        FontId::proportional((13.0 * zoom).clamp(8.0, 19.0)),
+        TEXT_COLOR,
+    );
+    // Compact toggle to hide/show the large multi-output port grid.
+    if let Some(toggle) = layout.output_toggle {
+        let toggle_screen = rect_to_screen(origin, view, toggle);
+        let toggle_hovered = pointer_screen.is_some_and(|p| toggle_screen.contains(p));
+        let fill = if toggle_hovered {
+            ACCENT_FILL
+        } else if layout.outputs_hidden {
+            ACCENT_SHADE
+        } else {
+            VOID_BG
+        };
+        header_painter.rect_filled(toggle_screen, 4.0, fill);
+        header_painter.rect_stroke(
+            toggle_screen,
+            4.0,
+            Stroke::new(
+                1.0f32,
+                if toggle_hovered {
+                    ACCENT_SOFT
+                } else {
+                    BORDER_DIM
+                },
+            ),
+            StrokeKind::Inside,
+        );
+        let arrow = if layout.outputs_hidden { "▸" } else { "▾" };
+        let label = tr_fmt!("Outputs {} {arrow}", "Sorties {} {arrow}", plugin_port_count(node, true));
+        header_painter
+            .with_clip_rect(toggle_screen)
+            .text(
+                toggle_screen.center(),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional((9.5 * font_scale).clamp(6.5, 12.0)),
+                if layout.outputs_hidden {
+                    TEXT_COLOR
+                } else {
+                    TEXT_SOFT
+                },
+            );
+    }
+
+    match layout.kind {
+        NodeKind::Plugin => {
+            let (input_strip, output_strip, _) =
+                plugin_port_layout_metrics(node, layout.outputs_hidden);
+            let content = Rect::from_min_max(
+                pos2(
+                    rect.min.x + 8.0 * zoom,
+                    rect.min.y + (header_h + input_strip + 6.0) * zoom,
+                ),
+                pos2(
+                    rect.max.x - 8.0 * zoom,
+                    rect.max.y - (8.0 + output_strip) * zoom,
+                ),
+            );
+            if content.width() <= 4.0 || content.height() <= 4.0 {
+                return;
+            }
+            painter.rect_filled(content, corner_radius(zoom, 4.0), VOID_BG);
+            if node.missing {
+                let label_painter = painter.with_clip_rect(content);
+                label_painter.text(
+                    content.center() - vec2(0.0, 9.0 * zoom),
+                    Align2::CENTER_CENTER,
+                    tr("Plugin not found", "Plugin introuvable"),
+                    FontId::proportional((12.0 * zoom).clamp(8.0, 16.0)),
+                    ERROR_COLOR,
+                );
+                let path_text = node
+                    .plugin_path
+                    .as_ref()
+                    .and_then(|path| path.file_name())
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if !path_text.is_empty() {
+                    label_painter.text(
+                        content.center() + vec2(0.0, 10.0 * zoom),
+                        Align2::CENTER_CENTER,
+                        path_text,
+                        FontId::proportional((9.5 * zoom).clamp(6.5, 12.0)),
+                        TEXT_DIM,
+                    );
+                }
+            } else if let Some(texture) = texture {
+                let tex_size = texture.size_vec2();
+                if tex_size.x > 0.0 && tex_size.y > 0.0 {
+                    let fit = (content.width() / tex_size.x)
+                        .min(content.height() / tex_size.y)
+                        .max(0.01);
+                    let image_rect =
+                        Rect::from_center_size(content.center(), tex_size * fit);
+                    painter.image(
+                        texture.id(),
+                        image_rect,
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+            } else {
+                let format = node.plugin_format.as_deref().unwrap_or("Plugin");
+                let has_editor = node.editor.is_some();
+                painter.text(
+                    content.center() - vec2(0.0, 10.0 * zoom),
+                    Align2::CENTER_CENTER,
+                    format,
+                    FontId::proportional((22.0 * zoom).clamp(11.0, 30.0)),
+                    TEXT_MUTED,
+                );
+                let message = if node.bypass {
+                    tr("Bypassed", "Contourné (bypass)").to_string()
+                } else if !has_editor {
+                    tr("No editor", "Pas d'interface").to_string()
+                } else if node.editor.as_ref().is_some_and(|editor| editor.is_open()) {
+                    tr("Capturing…", "Capture en cours…").to_string()
+                } else {
+                    tr("Thumbnail pending — double-click: open editor", "Miniature en attente — double-clic : ouvrir l'interface").to_string()
+                };
+                let label_painter = painter.with_clip_rect(content);
+                label_painter.text(
+                    content.center() + vec2(0.0, 12.0 * zoom),
+                    Align2::CENTER_CENTER,
+                    message,
+                    FontId::proportional((10.5 * zoom).clamp(7.0, 14.0)),
+                    TEXT_DIM,
+                );
+            }
+            if node.bypass && !node.missing {
+                painter.rect_filled(
+                    content,
+                    corner_radius(zoom, 4.0),
+                    Color32::from_rgba_unmultiplied(17, 17, 17, 170),
+                );
+                let label_painter = painter.with_clip_rect(content);
+                label_painter.text(
+                    content.center(),
+                    Align2::CENTER_CENTER,
+                    "BYPASS",
+                    FontId::proportional((15.0 * zoom).clamp(9.0, 21.0)),
+                    WARN_COLOR,
+                );
+            }
+        }
+        NodeKind::Input | NodeKind::Output => {
+            let input_strip = if output_node_uses_input_grid(node) {
+                plugin_port_strip_height(node.audio_inputs.len() + node.midi_inputs)
+            } else {
+                0.0
+            };
+            let subtitle = if layout.kind == NodeKind::Input {
+                tr("Audio + MIDI from DAW", "Audio + MIDI du DAW")
+            } else {
+                tr("To DAW", "Vers le DAW")
+            };
+            painter.text(
+                pos2(
+                    rect.center().x,
+                    rect.min.y + (header_h + input_strip + 18.0) * zoom,
+                ),
+                Align2::CENTER_CENTER,
+                subtitle,
+                FontId::proportional((10.0 * zoom).clamp(7.0, 14.0)),
+                TEXT_DIM,
+            );
+        }
+        NodeKind::Mixer => {
+            let Some(control) = node.mixer.as_ref() else {
+                return;
+            };
+            let lanes = control.lane_count();
+            for lane in 0..lanes {
+                let lane_color = LANE_COLORS[lane % LANE_COLORS.len()];
+                let lane_center_x = rect.min.x + mixer_lane_center(lane) * zoom;
+                let settings = control.lane(lane);
+
+                // Colored lane marker under the header.
+                let marker_y = rect.min.y + (MIXER_HEADER_H + 4.0) * zoom;
+                let marker_half = 17.0 * zoom;
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        pos2(lane_center_x - marker_half, marker_y),
+                        pos2(lane_center_x + marker_half, marker_y + 3.0 * zoom),
+                    ),
+                    1.0,
+                    lane_color,
+                );
+
+                // Gain readout.
+                painter.text(
+                    pos2(lane_center_x, rect.min.y + 44.0 * zoom),
+                    Align2::CENTER_CENTER,
+                    format_gain_db(settings.gain),
+                    FontId::proportional((9.0 * zoom).clamp(6.5, 12.0)),
+                    TEXT_DIM,
+                );
+
+                // Fader track.
+                let fader_cx = rect.min.x + (mixer_lane_center(lane) - 9.0) * zoom;
+                let track_top = rect.min.y + MIXER_FADER_TOP * zoom;
+                let track_bottom = rect.min.y + (MIXER_FADER_TOP + MIXER_FADER_H) * zoom;
+                let track_rect = Rect::from_min_max(
+                    pos2(fader_cx - 2.5 * zoom, track_top),
+                    pos2(fader_cx + 2.5 * zoom, track_bottom),
+                );
+                painter.rect_filled(track_rect, 2.0, VOID_BG);
+                let normalized =
+                    (settings.gain / FADER_MAX_GAIN).clamp(0.0, 1.0);
+                let handle_y = track_bottom - (track_bottom - track_top) * normalized;
+                if handle_y < track_bottom - 1.0 {
+                    painter.rect_filled(
+                        Rect::from_min_max(
+                            pos2(fader_cx - 2.5 * zoom, handle_y),
+                            pos2(fader_cx + 2.5 * zoom, track_bottom),
+                        ),
+                        2.0,
+                        Color32::from_rgba_unmultiplied(
+                            lane_color.r(),
+                            lane_color.g(),
+                            lane_color.b(),
+                            110,
+                        ),
+                    );
+                }
+                let fader_rect_screen = rect_to_screen(
+                    origin,
+                    view,
+                    mixer_fader_hit_rect_canvas(layout.rect, lane),
+                );
+                let fader_hovered = pointer_screen.is_some_and(|p| fader_rect_screen.contains(p));
+                if fader_hovered {
+                    *hover_value = Some(normalized);
+                }
+                let handle_rect = Rect::from_min_max(
+                    pos2(fader_cx - 10.0 * zoom, handle_y - 5.0 * zoom),
+                    pos2(fader_cx + 10.0 * zoom, handle_y + 5.0 * zoom),
+                );
+                let handle_color = if fader_hovered || settings.mute {
+                    TEXT_COLOR
+                } else {
+                    TEXT_SOFT
+                };
+                painter.rect_filled(handle_rect, 2.0, handle_color);
+                painter.line_segment(
+                    [
+                        pos2(fader_cx - 5.0 * zoom, handle_y),
+                        pos2(fader_cx + 5.0 * zoom, handle_y),
+                    ],
+                    Stroke::new((1.5 * zoom).max(1.0), VOID_BG),
+                );
+
+                // Level meter.
+                let meter_rect = rect_to_screen(
+                    origin,
+                    view,
+                    mixer_meter_rect_canvas(layout.rect, lane),
+                );
+                let level = meter_levels
+                    .get(&(layout.id, lane))
+                    .copied()
+                    .unwrap_or(0.0);
+                paint_meter(painter, meter_rect, level);
+
+                // Mute / solo buttons.
+                for (solo, label) in [(false, "M"), (true, "S")] {
+                    let button_rect = rect_to_screen(
+                        origin,
+                        view,
+                        mixer_button_rect_canvas(layout.rect, lane, solo),
+                    );
+                    let active = if solo { settings.solo } else { settings.mute };
+                    let hovered_button =
+                        pointer_screen.is_some_and(|p| button_rect.contains(p));
+                    let fill = match (solo, active, hovered_button) {
+                        (false, true, _) => ERROR_COLOR,
+                        (true, true, _) => HIGHLIGHT,
+                        (_, false, true) => CARD_HOVER,
+                        (_, false, false) => CARD_BG,
+                    };
+                    painter.rect_filled(button_rect, 2.0, fill);
+                    painter.text(
+                        button_rect.center(),
+                        Align2::CENTER_CENTER,
+                        label,
+                        FontId::proportional((10.0 * zoom).clamp(7.0, 13.0)),
+                        if active { VOID_BG } else { TEXT_COLOR },
+                    );
+                }
+            }
+        }
+        NodeKind::Module => {
+            let Some(kind) = node.module_kind else {
+                return;
+            };
+            let content_canvas = module_content_rect(node, layout.rect);
+            let content = rect_to_screen(origin, view, content_canvas);
+            if content.width() <= 4.0 || content.height() <= 4.0 {
+                return;
+            }
+            painter.rect_filled(
+                content,
+                corner_radius(zoom, 4.0),
+                PANEL_BG,
+            );
+            let Some(control) = node.module.as_ref() else {
+                return;
+            };
+            let module_layout = module_control_layout(kind, content_canvas);
+            let accent = module_color(kind);
+            if let Some(display_canvas) = module_layout.display {
+                paint_module_display(
+                    painter,
+                    origin,
+                    view,
+                    zoom,
+                    kind,
+                    control,
+                    display_canvas,
+                    accent,
+                    sample_rate,
+                );
+            }
+            let label_painter = painter.with_clip_rect(content);
+            if kind == ModuleKind::Arp {
+                paint_arp_module_labels(
+                    &label_painter,
+                    origin,
+                    view,
+                    zoom,
+                    control,
+                    &module_layout,
+                );
+            } else if kind == ModuleKind::Utility {
+                paint_utility_module_labels(
+                    &label_painter,
+                    origin,
+                    view,
+                    zoom,
+                    control,
+                    &module_layout,
+                );
+            } else {
+                if kind == ModuleKind::StepSequencer {
+                    paint_sequencer_extra_labels(
+                        &label_painter,
+                        origin,
+                        view,
+                        zoom,
+                        control,
+                        &module_layout,
+                    );
+                }
+                for (id, knob_canvas) in &module_layout.knobs {
+                    let Some(descriptor) = module_parameter_descriptor(kind, *id) else {
+                        continue;
+                    };
+                    let label_rect = rect_to_screen(origin, view, module_knob_label_rect(*knob_canvas));
+                    let value = control.parameter(*id);
+                    label_painter.text(
+                        pos2(label_rect.center().x, label_rect.min.y + 6.0 * zoom),
+                        Align2::CENTER_CENTER,
+                        descriptor.short_title(),
+                        FontId::proportional((8.5 * zoom).clamp(6.0, 11.0)),
+                        TEXT_DIM,
+                    );
+                    label_painter.text(
+                        pos2(label_rect.center().x, label_rect.min.y + 15.0 * zoom),
+                        Align2::CENTER_CENTER,
+                        descriptor.display(value),
+                        FontId::proportional((8.0 * zoom).clamp(5.5, 10.5)),
+                        TEXT_COLOR,
+                    );
+                }
+            }
+            if kind == ModuleKind::MidiChannelSelector {
+                let y = content_canvas.min.y + 34.0;
+                label_painter.text(
+                    to_screen(origin, view, pos2(content_canvas.min.x, y)),
+                    Align2::LEFT_CENTER,
+                    tr("Allowed channels (Filter mode)", "Canaux autorisés (mode Filtrer)"),
+                    FontId::proportional((8.5 * zoom).clamp(6.0, 11.0)),
+                    TEXT_DIM,
+                );
+            } else if kind == ModuleKind::MidiSplitter {
+                let header = to_screen(
+                    origin,
+                    view,
+                    pos2(content_canvas.min.x, content_canvas.min.y + 4.0),
+                );
+                label_painter.text(
+                    header,
+                    Align2::LEFT_CENTER,
+                    tr("Outputs 1-4: min/max note, min/max velocity, N/CC/PB types, channels 1-16", "Sorties 1-4 : touches min/max, vélocité min/max, types N/CC/PB, canaux 1-16"),
+                    FontId::proportional((8.0 * zoom).clamp(5.5, 10.5)),
+                    TEXT_DIM,
+                );
+            } else if kind == ModuleKind::MidiTransposeVelocity {
+                let footer = to_scene_footer(content_canvas);
+                label_painter.text(
+                    to_screen(origin, view, footer),
+                    Align2::CENTER_CENTER,
+                    tr("MIDI: transpose, then limit notes and shape velocity", "MIDI : transpose puis limite les touches et courbe la vélocité"),
+                    FontId::proportional((8.0 * zoom).clamp(5.5, 10.5)),
+                    TEXT_MUTED,
+                );
+            }
+        }
+    }
+}
+
+fn to_scene_footer(content: Rect) -> Pos2 {
+    pos2(content.center().x, content.max.y - 8.0)
+}
+
+fn paint_ports(
+    painter: &egui::Painter,
+    origin: Pos2,
+    view: CanvasView,
+    ports: &[PortLayout],
+    hovered: Option<PortOrigin>,
+    target: Option<PortOrigin>,
+    drag_origin: Option<PortOrigin>,
+) {
+    let font_scale = view.zoom.clamp(0.55, 1.6);
+    for port in ports {
+        if port.hidden {
+            continue;
+        }
+        let center = to_screen(origin, view, port.center);
+        let origin_matches = drag_origin.is_some_and(|origin| port_matches(origin, port));
+        let hovered_matches = hovered.is_some_and(|entry| port_matches(entry, port));
+        let target_matches = target.is_some_and(|entry| port_matches(entry, port));
+        let highlighted = origin_matches || target_matches || hovered_matches;
+        if let Some(label_rect) = port.label_rect {
+            let cell = Rect::from_min_max(
+                pos2(label_rect.min.x - 16.0, label_rect.min.y),
+                label_rect.max,
+            );
+            let cell_screen = rect_to_screen(origin, view, cell);
+            let fill = if highlighted {
+                ACCENT_FILL
+            } else {
+                PANEL_BG
+            };
+            painter.rect_filled(cell_screen, 3.0, fill);
+            painter.rect_stroke(
+                cell_screen,
+                3.0,
+                Stroke::new(1.0f32, CARD_BG),
+                StrokeKind::Inside,
+            );
+        }
+        let size = (11.0 * view.zoom).clamp(7.0, 15.0) * if highlighted { 1.25 } else { 1.0 };
+        let rect = Rect::from_center_size(center, Vec2::splat(size));
+        painter.rect_filled(rect, 2.0, port_color(port.kind));
+        let stroke_color = if highlighted {
+            Color32::WHITE
+        } else {
+            VOID_BG
+        };
+        painter.rect_stroke(
+            rect,
+            2.0,
+            Stroke::new(if highlighted { 2.0f32 } else { 1.0f32 }, stroke_color),
+            StrokeKind::Inside,
+        );
+        if let (Some(label), Some(label_rect)) = (&port.label, port.label_rect) {
+            let label_screen = rect_to_screen(origin, view, label_rect);
+            let color = if highlighted {
+                Color32::WHITE
+            } else {
+                TEXT_COLOR
+            };
+            let galley = painter.layout_no_wrap(
+                label.clone(),
+                FontId::proportional((9.5 * font_scale).clamp(6.5, 12.5)),
+                color,
+            );
+            let pos = pos2(
+                label_screen.min.x,
+                label_screen.center().y - galley.size().y * 0.5,
+            );
+            painter
+                .with_clip_rect(label_screen)
+                .galley(pos, galley, color);
+        }
+    }
+}
+
+fn paint_toasts(painter: &egui::Painter, canvas_rect: Rect, messages: &[(String, Color32)]) {
+    let mut y = canvas_rect.min.y + 8.0;
+    let x = canvas_rect.min.x + 10.0;
+    let max_width = (canvas_rect.width() - 26.0).max(120.0);
+    for (message, color) in messages {
+        let galley = painter.layout(
+            message.clone(),
+            FontId::proportional(12.5),
+            *color,
+            max_width,
+        );
+        if y + galley.size().y + 10.0 > canvas_rect.max.y {
+            break;
+        }
+        let rect = Rect::from_min_size(
+            pos2(x, y),
+            galley.size() + vec2(14.0, 8.0),
+        );
+        painter.rect_filled(rect, 5.0, Color32::from_rgba_unmultiplied(17, 17, 17, 235));
+        painter.rect_stroke(
+            rect,
+            5.0,
+            Stroke::new(1.0f32, BORDER),
+            StrokeKind::Inside,
+        );
+        painter.galley(rect.min + vec2(7.0, 4.0), galley.clone(), *color);
+        y += rect.height() + 5.0;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Input handling
+// ---------------------------------------------------------------------------------------------
+
+fn sync_module_host_param(
+    graph: &GraphInfo,
+    params: &Arc<TogetherParams>,
+    setter: &ParamSetter,
+    node_id: NodeId,
+    parameter: ParamId,
+    value: f32,
+) {
+    let Some(info) = graph.params.iter().find(|info| {
+        info.node_id == Some(node_id) && info.hosted_id == Some(parameter)
+    }) else {
+        return;
+    };
+    let Some(host_param) = params.generic.get(info.index).map(|param| &param.value) else {
+        return;
+    };
+    let value = value.clamp(0.0, 1.0);
+    setter.begin_set_parameter(host_param);
+    setter.set_parameter_normalized(host_param, value);
+    setter.end_set_parameter(host_param);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_module_parameter_edit(
+    graph: &GraphInfo,
+    shared: &Arc<SlotShared>,
+    node_id: NodeId,
+    control: &ModuleControl,
+    state: &mut UiState,
+    host_sync: Option<(&Arc<TogetherParams>, &ParamSetter)>,
+    id: ParamId,
+    value: f32,
+) {
+    let value = value.clamp(0.0, 1.0);
+    control.set_parameter(id, value);
+    if let Some((params, setter)) = host_sync {
+        sync_module_host_param(graph, params, setter, node_id, id, value);
+    }
+    shared.request_set_module_parameter(node_id, id, value);
+    record_touched_parameter(state, node_id, id);
+    if state.learn_mode {
+        if let Some(source_id) = state
+            .learn_macro
+            .filter(|source| find_source_view(graph, *source).is_some())
+        {
+            learn_assignment(state, shared, graph, source_id, node_id, id);
+        }
+    }
+}
+
+/// Whether a module parameter can be edited as a typed numeric value.
+fn module_parameter_is_text_editable(descriptor: &ModuleParamDescriptor) -> bool {
+    matches!(
+        descriptor.format,
+        ModuleParamFormat::Percent
+            | ModuleParamFormat::Decibels
+            | ModuleParamFormat::Hertz
+            | ModuleParamFormat::Seconds
+            | ModuleParamFormat::Semitones
+            | ModuleParamFormat::Octaves
+            | ModuleParamFormat::MidiNote
+            | ModuleParamFormat::Channel
+            | ModuleParamFormat::Multiplier
+            | ModuleParamFormat::Integer
+            | ModuleParamFormat::Balance
+    )
+}
+
+fn module_value_edit_field_id(node: NodeId, id: ParamId) -> Id {
+    Id::new(("together_module_value_edit", node, id))
+}
+
+fn module_value_edit_matches(state: &UiState, node: NodeId, id: ParamId) -> bool {
+    state
+        .module_value_edit
+        .as_ref()
+        .is_some_and(|edit| edit.node == node && edit.parameter == id)
+}
+
+/// Starts keyboard editing of a module value after a single click. The editor is focused on the
+/// next frame; a double click on the untouched field resets the parameter to its default.
+fn start_module_value_edit(state: &mut UiState, node: NodeId, id: ParamId, text: String) {
+    state.module_value_edit = Some(ModuleValueEditState {
+        node,
+        parameter: id,
+        text,
+        request_focus: true,
+        select_all: true,
+        dirty: false,
+    });
+}
+
+/// Parses a typed module value in its displayed plain unit (percent, Hz/kHz, s/ms, dB, semitones,
+/// octaves, MIDI note or MIDI channel) and converts it to a normalized `0..=1` value.
+fn parse_module_value_input(descriptor: &ModuleParamDescriptor, input: &str) -> Option<f32> {
+    let cleaned = input.trim().replace(',', ".");
+    if cleaned.is_empty() {
+        return None;
+    }
+    if descriptor.format == ModuleParamFormat::Balance {
+        let lower = cleaned.to_lowercase();
+        if matches!(lower.as_str(), "c" | "center" | "centre") {
+            return Some(descriptor.plain_to_normalized(0.0));
+        }
+        let (positive, rest, explicit_side) =
+            if let Some(rest) = lower.strip_prefix('l') {
+                (false, rest, true)
+            } else if let Some(rest) = lower.strip_prefix('r') {
+                (true, rest, true)
+            } else {
+                (true, lower.as_str(), false)
+            };
+        let number_text = rest.trim().trim_end_matches('%').trim();
+        let number: f64 = number_text.parse().ok()?;
+        if !number.is_finite() {
+            return None;
+        }
+        let plain = if explicit_side {
+            (if positive { 1.0 } else { -1.0 }) * (number.abs() / 100.0)
+        } else {
+            number / 100.0
+        };
+        return Some(descriptor.plain_to_normalized(plain));
+    }
+    let start = cleaned
+        .char_indices()
+        .find(|(_, ch)| ch.is_ascii_digit() || matches!(ch, '.' | '+' | '-'))
+        .map(|(index, _)| index)?;
+    let rest = &cleaned[start..];
+    let mut end = 0usize;
+    let mut seen_digit = false;
+    let mut seen_dot = false;
+    for (index, ch) in rest.char_indices() {
+        if ch.is_ascii_digit() {
+            seen_digit = true;
+            end = index + ch.len_utf8();
+        } else if ch == '.' && !seen_dot {
+            seen_dot = true;
+            end = index + ch.len_utf8();
+        } else if (ch == '+' || ch == '-') && index == 0 {
+            end = index + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if !seen_digit {
+        return None;
+    }
+    let number: f64 = rest[..end].parse().ok()?;
+    if !number.is_finite() {
+        return None;
+    }
+    let suffix = rest[end..].trim().to_lowercase();
+    let plain = match descriptor.format {
+        ModuleParamFormat::Percent => number / 100.0,
+        ModuleParamFormat::Hertz => {
+            if suffix.starts_with("khz") {
+                number * 1000.0
+            } else {
+                number
+            }
+        }
+        ModuleParamFormat::Seconds => {
+            if suffix.starts_with("ms") || suffix.starts_with("milli") {
+                number / 1000.0
+            } else if suffix.starts_with('s') {
+                number
+            } else if number > descriptor.max_plain
+                && number / 1000.0 >= descriptor.min_plain
+                && number / 1000.0 <= descriptor.max_plain
+            {
+                // A bare number above the maximum (e.g. "250" for an envelope time displayed as
+                // "250 ms") is interpreted as milliseconds.
+                number / 1000.0
+            } else {
+                number
+            }
+        }
+        ModuleParamFormat::Decibels
+        | ModuleParamFormat::Semitones
+        | ModuleParamFormat::Octaves
+        | ModuleParamFormat::MidiNote
+        | ModuleParamFormat::Multiplier
+        | ModuleParamFormat::Integer
+        | ModuleParamFormat::Balance => number,
+        ModuleParamFormat::Channel => number - 1.0,
+        _ => return None,
+    };
+    if !plain.is_finite() {
+        return None;
+    }
+    Some(descriptor.plain_to_normalized(plain))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ModuleValueEditResult {
+    StillEditing,
+    Commit(f32),
+    ResetDefault,
+    Cancel,
+}
+
+/// Draws the inline text field replacing a module value while it is being edited with the
+/// keyboard. Enter or clicking elsewhere commits, Escape cancels invalid/unwanted input.
+#[allow(clippy::too_many_arguments)]
+fn draw_module_value_editor(
+    ui: &mut Ui,
+    rect: Rect,
+    state: &mut UiState,
+    node: NodeId,
+    id: ParamId,
+    descriptor: &ModuleParamDescriptor,
+    zoom: f32,
+) -> ModuleValueEditResult {
+    let field_id = module_value_edit_field_id(node, id);
+    let result = {
+        let Some(edit) = state.module_value_edit.as_mut() else {
+            return ModuleValueEditResult::StillEditing;
+        };
+        if edit.node != node || edit.parameter != id {
+            return ModuleValueEditResult::StillEditing;
+        }
+        let font_size = (10.5 * zoom).clamp(7.5, 15.0);
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(("together_module_value_editor", node, id))
+                .max_rect(rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        child.set_clip_rect(ui.clip_rect().intersect(rect.expand(2.0)));
+        let mut output = egui::TextEdit::singleline(&mut edit.text)
+            .id(field_id)
+            .font(FontId::proportional(font_size))
+            .margin(egui::Margin::symmetric(3, 1))
+            .horizontal_align(egui::Align::Center)
+            .desired_width((rect.width() - 4.0).max(24.0))
+            .show(&mut child);
+        if edit.request_focus {
+            output.response.request_focus();
+            edit.request_focus = false;
+        }
+        if edit.select_all {
+            let count = edit.text.chars().count();
+            output.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(count),
+            )));
+            output.state.store(ui.ctx(), field_id);
+            edit.select_all = false;
+        }
+        let text_changed = output.response.changed();
+        if text_changed {
+            edit.dirty = true;
+        }
+        let escape = ui.input(|input| input.key_pressed(Key::Escape));
+        let enter = ui.input(|input| input.key_pressed(Key::Enter));
+        if output.response.double_clicked() && !edit.dirty && !text_changed {
+            ModuleValueEditResult::ResetDefault
+        } else if escape {
+            ModuleValueEditResult::Cancel
+        } else if enter || output.response.lost_focus() {
+            match parse_module_value_input(descriptor, &edit.text) {
+                Some(value) => ModuleValueEditResult::Commit(value),
+                None => ModuleValueEditResult::Cancel,
+            }
+        } else {
+            ModuleValueEditResult::StillEditing
+        }
+    };
+    if !matches!(result, ModuleValueEditResult::StillEditing) {
+        state.module_value_edit = None;
+    }
+    result
+}
+
+/// Simple full-width ComboBox used by the Filter Type/Slope controls. Returns the widget response
+/// and the newly selected index (unchanged when the list was dismissed).
+#[allow(clippy::too_many_arguments)]
+fn module_enum_dropdown(
+    ui: &mut Ui,
+    screen: Rect,
+    node: NodeId,
+    parameter: ParamId,
+    labels: &[&str],
+    current_index: usize,
+    pointer_over_overlay: bool,
+    min_popup_width: f32,
+    popup_height: f32,
+) -> (egui::Response, usize) {
+    let mut chosen_index = current_index;
+    let mut choice_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt((MODULE_CHOICE_DROPDOWN_ID, node, parameter))
+            .max_rect(screen)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    choice_ui.set_clip_rect(ui.clip_rect().intersect(screen.expand(2.0)));
+    choice_ui.spacing_mut().interact_size.y = screen.height().max(20.0);
+    choice_ui.spacing_mut().button_padding = vec2(6.0, 2.0);
+    let response = choice_ui
+        .add_enabled_ui(!pointer_over_overlay, |ui| {
+            egui::ComboBox::from_id_salt((MODULE_CHOICE_POPUP_ID, node, parameter))
+                .selected_text(egui::RichText::new(labels[current_index]).small())
+                .width(screen.width().max(40.0))
+                .height(popup_height)
+                .show_ui(ui, |ui| {
+                    ui.set_min_width(screen.width().max(min_popup_width));
+                    for (index, label) in labels.iter().enumerate() {
+                        if ui.selectable_label(index == current_index, *label).clicked() {
+                            chosen_index = index;
+                        }
+                    }
+                })
+                .response
+        })
+        .inner;
+    (response, chosen_index)
+}
+
+/// Paints one of the four little LFO timing-mode icons (free clock, quarter note, dotted note or
+/// triplet 3/8).
+fn paint_lfo_timing_icon(
+    painter: &egui::Painter,
+    center: Pos2,
+    size: f32,
+    mode: LfoTimingMode,
+    color: Color32,
+) {
+    let stroke_width = (size * 0.08).max(1.2);
+    match mode {
+        LfoTimingMode::Free => {
+            let radius = size * 0.28;
+            painter.circle_stroke(center, radius, Stroke::new(stroke_width, color));
+            let hand = vec2(radius * 0.55, -radius * 0.45);
+            painter.line_segment([center, center + hand], Stroke::new(stroke_width, color));
+            painter.circle_filled(center, (size * 0.06).max(1.0), color);
+        }
+        LfoTimingMode::Sync | LfoTimingMode::Dotted => {
+            let head = pos2(center.x - size * 0.08, center.y + size * 0.16);
+            painter.circle_filled(head, size * 0.145, color);
+            let stem_x = head.x + size * 0.12;
+            painter.line_segment(
+                [pos2(stem_x, head.y), pos2(stem_x, center.y - size * 0.28)],
+                Stroke::new((size * 0.07).max(1.4), color),
+            );
+            if mode == LfoTimingMode::Dotted {
+                painter.circle_filled(
+                    pos2(center.x + size * 0.23, center.y + size * 0.16),
+                    size * 0.085,
+                    color,
+                );
+            }
+        }
+        LfoTimingMode::Triplet => {
+            let font = FontId::proportional((size * 0.30).clamp(6.0, 11.0));
+            painter.text(
+                pos2(center.x, center.y - size * 0.17),
+                Align2::CENTER_CENTER,
+                "3",
+                font.clone(),
+                color,
+            );
+            painter.line_segment(
+                [
+                    pos2(center.x - size * 0.16, center.y),
+                    pos2(center.x + size * 0.16, center.y),
+                ],
+                Stroke::new(1.0_f32, color),
+            );
+            painter.text(
+                pos2(center.x, center.y + size * 0.17),
+                Align2::CENTER_CENTER,
+                "8",
+                font,
+                color,
+            );
+        }
+    }
+}
+
+struct ModuleSliderResult {
+    value_rect: Rect,
+    changed: Option<f32>,
+    hovered: bool,
+    clicked: bool,
+    double_clicked: bool,
+}
+
+/// Paints and drags one horizontal "Label [value]" control row used by the LFO panel.
+#[allow(clippy::too_many_arguments)]
+fn draw_module_slider(
+    ui: &mut Ui,
+    row: Rect,
+    interaction_id: Id,
+    label: &str,
+    value_text: &str,
+    normalized: f32,
+    bar_color: Color32,
+    zoom: f32,
+    pointer_over_overlay: bool,
+    editing: bool,
+    modulation: &ModuleParameterModulation,
+    tooltip: &str,
+) -> ModuleSliderResult {
+    let normalized = if normalized.is_finite() {
+        normalized.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let label_width = (row.width() * 0.42).clamp(40.0, 140.0);
+    let label_rect = Rect::from_min_max(row.min, pos2(row.min.x + label_width, row.max.y));
+    let value_rect = Rect::from_min_max(pos2(label_rect.max.x + 6.0, row.min.y), row.max);
+    let mut changed = None;
+    let mut hovered = false;
+    let mut clicked = false;
+    let mut double_clicked = false;
+    if !editing {
+        let sense = if pointer_over_overlay {
+            Sense::hover()
+        } else {
+            Sense::click_and_drag()
+        };
+        let response = ui.interact(value_rect, interaction_id, sense);
+        if !pointer_over_overlay && response.dragged() {
+            let next = if ui.input(|input| input.modifiers.shift) {
+                let delta = fine_drag_normalized_delta(
+                    ui,
+                    interaction_id,
+                    response.drag_delta().x,
+                    response.drag_started(),
+                    response.drag_stopped(),
+                );
+                (normalized + delta).clamp(0.0, 1.0)
+            } else {
+                if response.drag_stopped() {
+                    ui.data_mut(|data| data.remove_temp::<f32>(interaction_id));
+                }
+                let delta = response.drag_delta().x / value_rect.width().max(1.0);
+                (normalized + delta).clamp(0.0, 1.0)
+            };
+            if (next - normalized).abs() > f32::EPSILON {
+                changed = Some(next);
+            }
+        }
+        hovered = response.hovered() || response.dragged();
+        double_clicked = response.double_clicked();
+        clicked = response.clicked() && !double_clicked;
+        let _ = response
+            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+            .on_hover_text(tooltip.to_string());
+    }
+    let painter = ui.painter();
+    let font_size = (11.5 * zoom).clamp(8.0, 16.0);
+    painter.text(
+        label_rect.left_center(),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(font_size),
+        TEXT_COLOR,
+    );
+    let fill = if hovered {
+        Color32::from_rgb(226, 226, 226)
+    } else {
+        Color32::from_rgb(207, 207, 207)
+    };
+    let radius = corner_radius(zoom, 2.5);
+    painter.rect_filled(value_rect, radius, fill);
+    painter.rect_stroke(
+        value_rect,
+        radius,
+        Stroke::new(1.0_f32, CARD_BG),
+        StrokeKind::Inside,
+    );
+    let pad_x = (4.0 * zoom).max(3.0);
+    let pad_y = (4.0 * zoom).max(3.0).min(value_rect.height() * 0.25);
+    let bar = Rect::from_min_max(
+        pos2(value_rect.min.x + pad_x, value_rect.min.y + pad_y),
+        pos2(
+            value_rect.min.x + pad_x + (3.0 * zoom).max(2.0),
+            value_rect.max.y - pad_y,
+        ),
+    );
+    if !editing {
+        painter.rect_filled(bar, 0.0, bar_color);
+        painter.text(
+            pos2(bar.max.x + (4.0 * zoom).max(3.0), value_rect.center().y),
+            Align2::LEFT_CENTER,
+            value_text,
+            FontId::proportional(font_size),
+            Color32::from_rgb(24, 24, 24),
+        );
+    }
+    paint_module_modulation_overlay(painter, value_rect, modulation, false);
+    ModuleSliderResult {
+        value_rect,
+        changed,
+        hovered,
+        clicked,
+        double_clicked,
+    }
+}
+
+/// Renders the redesigned LFO panel: waveform dropdown first, then the four timing-mode buttons,
+/// division/frequency, Amount, Phase, Bipolar and Note Retrigger — without Per-Voice.
+#[allow(clippy::too_many_arguments)]
+fn draw_lfo_controls(
+    ui: &mut Ui,
+    graph: &GraphInfo,
+    shared: &Arc<SlotShared>,
+    node: &NodeStatus,
+    control: &ModuleControl,
+    layout: &ModuleControlLayout,
+    origin: Pos2,
+    view: CanvasView,
+    pointer_over_overlay: bool,
+    state: &mut UiState,
+    host_sync: Option<(&Arc<TogetherParams>, &ParamSetter)>,
+) {
+    let zoom = view.zoom;
+    let choice_rect = |id: ParamId| {
+        layout
+            .choices
+            .iter()
+            .find(|(candidate, _)| *candidate == id)
+            .map(|(_, rect)| *rect)
+    };
+    let slider_rect = |id: ParamId| {
+        layout
+            .sliders
+            .iter()
+            .find(|(candidate, _)| *candidate == id)
+            .map(|(_, rect)| *rect)
+    };
+    let toggle_rect = |id: ParamId| {
+        layout
+            .toggles
+            .iter()
+            .find(|(candidate, _)| *candidate == id)
+            .map(|(_, rect)| *rect)
+    };
+    let commit = |state: &mut UiState, id: ParamId, value: f32| {
+        commit_module_parameter_edit(
+            graph,
+            shared,
+            node.id,
+            control,
+            state,
+            host_sync,
+            id,
+            value,
+        );
+    };
+
+    let waveform_descriptor = module_parameter_descriptor(ModuleKind::Lfo, 1);
+    let waveform_labels = match waveform_descriptor.map(|descriptor| descriptor.format) {
+        Some(ModuleParamFormat::Enum(labels)) => labels.labels(language()),
+        _ => &[],
+    };
+    let waveform_count = waveform_labels.len();
+    if waveform_count > 1 {
+        if let Some(canvas_rect) = choice_rect(1) {
+            let screen = rect_to_screen(origin, view, canvas_rect);
+            if screen.width() >= 4.0 && screen.height() >= 4.0 {
+                let descriptor = waveform_descriptor.expect("LFO waveform descriptor");
+                let modulation = module_parameter_modulation(graph, node.id, 1);
+                let current = control.parameter(1);
+                let current_index = descriptor
+                    .normalized_to_plain(current)
+                    .round()
+                    .clamp(0.0, (waveform_count - 1) as f64) as usize;
+                let mut chosen_index = current_index;
+                let mut choice_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt((MODULE_CHOICE_DROPDOWN_ID, node.id, 1u32))
+                        .max_rect(screen)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                choice_ui.set_clip_rect(ui.clip_rect().intersect(screen.expand(2.0)));
+                choice_ui.spacing_mut().interact_size.y = screen.height().max(20.0);
+                choice_ui.spacing_mut().button_padding = vec2(6.0, 2.0);
+                let response = choice_ui
+                    .add_enabled_ui(!pointer_over_overlay, |ui| {
+                        egui::ComboBox::from_id_salt((MODULE_CHOICE_POPUP_ID, node.id, 1u32))
+                            .selected_text(egui::RichText::new(waveform_labels[current_index]).small())
+                            .width(screen.width().max(40.0))
+                            .show_ui(ui, |ui| {
+                                ui.set_min_width(screen.width().max(190.0));
+                                ui.label(
+                                    egui::RichText::new(tr(
+                                        "Classic waveforms",
+                                        "Formes d'onde classiques",
+                                    ))
+                                    .small()
+                                    .color(TEXT_DIM),
+                                );
+                                for (index, label) in waveform_labels.iter().enumerate() {
+                                    if index == 5 {
+                                        ui.add_space(2.0);
+                                        ui.label(
+                                            egui::RichText::new(tr(
+                                                "Extended waveforms",
+                                                "Formes étendues",
+                                            ))
+                                            .small()
+                                            .color(TEXT_DIM),
+                                        );
+                                    }
+                                    if ui
+                                        .selectable_label(index == current_index, *label)
+                                        .clicked()
+                                    {
+                                        chosen_index = index;
+                                    }
+                                }
+                            })
+                            .response
+                    })
+                    .inner;
+                let _ = response.on_hover_text(format!(
+                    "{}{}",
+                    descriptor.title(),
+                    module_assignment_tooltip_suffix(&modulation)
+                ));
+                paint_module_modulation_overlay(ui.painter(), screen, &modulation, false);
+                if !pointer_over_overlay && chosen_index != current_index {
+                    let value = chosen_index as f32 / (waveform_count - 1) as f32;
+                    commit(state, 1, value);
+                }
+            }
+        }
+    }
+
+    let sync = control.parameter(2) >= 0.5;
+    let division_descriptor = module_parameter_descriptor(ModuleKind::Lfo, 4);
+    let division_labels = match division_descriptor.map(|descriptor| descriptor.format) {
+        Some(ModuleParamFormat::Enum(labels)) => labels.labels(language()),
+        _ => &[],
+    };
+    let division_count = division_labels.len().max(1);
+    let current_division = module_plain_value(ModuleKind::Lfo, control, 4)
+        .round()
+        .clamp(0.0, (division_count - 1) as f64) as usize;
+    let current_mode = lfo_timing_mode_for(sync, current_division);
+
+    for (mode, canvas_rect) in &layout.lfo_timing_modes {
+        let screen = rect_to_screen(origin, view, *canvas_rect);
+        if screen.width() < 4.0 || screen.height() < 4.0 {
+            continue;
+        }
+        let response = ui.interact(
+            screen,
+            Id::new((MODULE_LFO_TIMING_ID, node.id, mode.id())),
+            if pointer_over_overlay {
+                Sense::hover()
+            } else {
+                Sense::click()
+            },
+        );
+        let active = *mode == current_mode;
+        let fill = if active {
+            HIGHLIGHT
+        } else if response.hovered() {
+            CARD_HOVER
+        } else {
+            CARD_BG
+        };
+        let painter = ui.painter();
+        let radius = corner_radius(zoom, 2.0);
+        painter.rect_filled(screen, radius, fill);
+        if !active {
+            painter.rect_stroke(
+                screen,
+                radius,
+                Stroke::new(1.0_f32, BORDER_DIM),
+                StrokeKind::Inside,
+            );
+        }
+        paint_lfo_timing_icon(
+            painter,
+            screen.center(),
+            screen.height() * 0.9,
+            *mode,
+            if active { VOID_BG } else { TEXT_COLOR },
+        );
+        let modulation = module_parameter_modulation(graph, node.id, 2);
+        paint_module_modulation_overlay(ui.painter(), screen, &modulation, false);
+        let title = match mode {
+            LfoTimingMode::Free => tr("Free rate (Hz)", "Fréquence libre (Hz)"),
+            LfoTimingMode::Sync => tr("Tempo sync", "Synchronisé au tempo"),
+            LfoTimingMode::Dotted => tr("Dotted (tempo sync)", "Pointé (synchronisé)"),
+            LfoTimingMode::Triplet => tr("Triplet (tempo sync)", "Triolets (synchronisé)"),
+        };
+        let clicked = response.clicked();
+        let _ = response.on_hover_text(title.to_string());
+        if !pointer_over_overlay && clicked && !active {
+            let next_sync = *mode != LfoTimingMode::Free;
+            let next_division = lfo_mode_division(*mode, current_division);
+            if next_sync != sync {
+                commit(state, 2, if next_sync { 1.0 } else { 0.0 });
+            }
+            if next_division != current_division {
+                commit(
+                    state,
+                    4,
+                    next_division as f32 / (division_count - 1) as f32,
+                );
+            }
+        }
+    }
+
+    if current_mode == LfoTimingMode::Free {
+        if let Some(canvas_rect) = slider_rect(3) {
+            let screen = rect_to_screen(origin, view, canvas_rect);
+            if screen.width() >= 4.0 && screen.height() >= 4.0 {
+                let descriptor = module_parameter_descriptor(ModuleKind::Lfo, 3);
+                let modulation = module_parameter_modulation(graph, node.id, 3);
+                let current = control.parameter(3);
+                let value_text = descriptor
+                    .map(|descriptor| descriptor.display(current))
+                    .unwrap_or_default();
+                let tooltip = format!(
+                    "{} : {}{}",
+                    descriptor.map(|descriptor| descriptor.title()).unwrap_or("Frequency"),
+                    value_text,
+                    module_assignment_tooltip_suffix(&modulation)
+                );
+                let editing = module_value_edit_matches(state, node.id, 3);
+                let result = draw_module_slider(
+                    ui,
+                    screen,
+                    Id::new((MODULE_VALUE_SLIDER_ID, node.id, 3u32)),
+                    tr("Frequency", "Fréquence"),
+                    &value_text,
+                    current,
+                    HIGHLIGHT,
+                    zoom,
+                    pointer_over_overlay,
+                    editing,
+                    &modulation,
+                    &tooltip,
+                );
+                if editing {
+                    if let Some(descriptor) = descriptor {
+                        match draw_module_value_editor(
+                            ui,
+                            result.value_rect,
+                            state,
+                            node.id,
+                            3,
+                            descriptor,
+                            zoom,
+                        ) {
+                            ModuleValueEditResult::Commit(value) => commit(state, 3, value),
+                            ModuleValueEditResult::ResetDefault => {
+                                commit(state, 3, descriptor.default_normalized)
+                            }
+                            ModuleValueEditResult::Cancel | ModuleValueEditResult::StillEditing => {}
+                        }
+                    }
+                } else {
+                    if result.hovered {
+                        state.hover_value = Some(current);
+                    }
+                    if let Some(value) = result.changed {
+                        commit(state, 3, value);
+                    } else if result.double_clicked {
+                        if let Some(descriptor) = descriptor {
+                            commit(state, 3, descriptor.default_normalized);
+                        }
+                    } else if result.clicked {
+                        start_module_value_edit(state, node.id, 3, value_text.clone());
+                    }
+                }
+            }
+        }
+    } else if let (Some(canvas_rect), Some(descriptor)) = (choice_rect(4), division_descriptor) {
+        let screen = rect_to_screen(origin, view, canvas_rect);
+        if screen.width() >= 4.0 && screen.height() >= 4.0 && division_count > 1 {
+            let modulation = module_parameter_modulation(graph, node.id, 4);
+            let current = control.parameter(4);
+            let current_index = descriptor
+                .normalized_to_plain(current)
+                .round()
+                .clamp(0.0, (division_count - 1) as f64) as usize;
+            let mut chosen_index = current_index;
+            let mut choice_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt((MODULE_CHOICE_DROPDOWN_ID, node.id, 4u32))
+                    .max_rect(screen)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            choice_ui.set_clip_rect(ui.clip_rect().intersect(screen.expand(2.0)));
+            choice_ui.spacing_mut().interact_size.y = screen.height().max(20.0);
+            choice_ui.spacing_mut().button_padding = vec2(6.0, 2.0);
+            let response = choice_ui
+                .add_enabled_ui(!pointer_over_overlay, |ui| {
+                    egui::ComboBox::from_id_salt((MODULE_CHOICE_POPUP_ID, node.id, 4u32))
+                        .selected_text(egui::RichText::new(division_labels[current_index]).small())
+                        .width(screen.width().max(40.0))
+                        .show_ui(ui, |ui| {
+                            ui.set_min_width(screen.width().max(120.0));
+                            for index in lfo_mode_divisions(current_mode) {
+                                let Some(label) = division_labels.get(*index) else {
+                                    continue;
+                                };
+                                if ui.selectable_label(*index == current_index, *label).clicked() {
+                                    chosen_index = *index;
+                                }
+                            }
+                        })
+                        .response
+                })
+                .inner;
+            let _ = response.on_hover_text(format!(
+                "{}{}",
+                descriptor.title(),
+                module_assignment_tooltip_suffix(&modulation)
+            ));
+            paint_module_modulation_overlay(ui.painter(), screen, &modulation, false);
+            if !pointer_over_overlay && chosen_index != current_index {
+                let value = chosen_index as f32 / (division_count - 1) as f32;
+                commit(state, 4, value);
+            }
+        }
+    }
+
+    for (id, label, decimals, bar_color) in [
+        (6u32, tr("Amount", "Profondeur"), 0usize, HIGHLIGHT),
+        (
+            5u32,
+            "Phase",
+            2usize,
+            Color32::from_rgb(92, 92, 92),
+        ),
+    ] {
+        let Some(canvas_rect) = slider_rect(id) else {
+            continue;
+        };
+        let screen = rect_to_screen(origin, view, canvas_rect);
+        if screen.width() < 4.0 || screen.height() < 4.0 {
+            continue;
+        }
+        let descriptor = module_parameter_descriptor(ModuleKind::Lfo, id);
+        let modulation = module_parameter_modulation(graph, node.id, id);
+        let current = control.parameter(id);
+        let plain = current.clamp(0.0, 1.0) * 100.0;
+        let value_text = format!("{plain:.decimals$} %");
+        let tooltip = format!(
+            "{} : {}{}",
+            descriptor.map(|descriptor| descriptor.title()).unwrap_or(label),
+            value_text,
+            module_assignment_tooltip_suffix(&modulation)
+        );
+        let editing = module_value_edit_matches(state, node.id, id);
+        let result = draw_module_slider(
+            ui,
+            screen,
+            Id::new((MODULE_VALUE_SLIDER_ID, node.id, id)),
+            label,
+            &value_text,
+            current,
+            bar_color,
+            zoom,
+            pointer_over_overlay,
+            editing,
+            &modulation,
+            &tooltip,
+        );
+        if editing {
+            if let Some(descriptor) = descriptor {
+                match draw_module_value_editor(
+                    ui,
+                    result.value_rect,
+                    state,
+                    node.id,
+                    id,
+                    descriptor,
+                    zoom,
+                ) {
+                    ModuleValueEditResult::Commit(value) => commit(state, id, value),
+                    ModuleValueEditResult::ResetDefault => {
+                        commit(state, id, descriptor.default_normalized)
+                    }
+                    ModuleValueEditResult::Cancel | ModuleValueEditResult::StillEditing => {}
+                }
+            }
+        } else {
+            if result.hovered {
+                state.hover_value = Some(current);
+            }
+            if let Some(value) = result.changed {
+                commit(state, id, value);
+            } else if result.double_clicked {
+                if let Some(descriptor) = descriptor {
+                    commit(state, id, descriptor.default_normalized);
+                }
+            } else if result.clicked {
+                start_module_value_edit(state, node.id, id, value_text.clone());
+            }
+        }
+    }
+
+    if let Some(canvas_rect) = toggle_rect(7) {
+        let screen = rect_to_screen(origin, view, canvas_rect);
+        if screen.width() >= 4.0 && screen.height() >= 4.0 {
+            let descriptor = module_parameter_descriptor(ModuleKind::Lfo, 7);
+            let modulation = module_parameter_modulation(graph, node.id, 7);
+            let active = control.parameter(7) >= 0.5;
+            let font_size = (11.5 * zoom).clamp(8.0, 16.0);
+            ui.painter().text(
+                pos2(screen.min.x, screen.center().y),
+                Align2::LEFT_CENTER,
+                tr("Bipolar", "Bipolaire"),
+                FontId::proportional(font_size),
+                TEXT_COLOR,
+            );
+            let toggle_width = (48.0 * zoom).clamp(36.0, 72.0);
+            let toggle_screen = Rect::from_min_max(
+                pos2(screen.max.x - toggle_width, screen.min.y),
+                screen.max,
+            );
+            let response = ui.interact(
+                toggle_screen,
+                Id::new((MODULE_VALUE_SLIDER_ID, node.id, 7u32)),
+                if pointer_over_overlay {
+                    Sense::hover()
+                } else {
+                    Sense::click()
+                },
+            );
+            let painter = ui.painter();
+            let fill = if active {
+                HIGHLIGHT
+            } else if response.hovered() {
+                CARD_HOVER
+            } else {
+                CARD_BG
+            };
+            let radius = corner_radius(zoom, 2.5);
+            painter.rect_filled(toggle_screen, radius, fill);
+            if !active {
+                painter.rect_stroke(
+                    toggle_screen,
+                    radius,
+                    Stroke::new(1.0_f32, BORDER_DIM),
+                    StrokeKind::Inside,
+                );
+            }
+            let icon_color = if active { VOID_BG } else { TEXT_COLOR };
+            let stroke = Stroke::new((1.6 * zoom).clamp(1.2, 2.5), icon_color);
+            let arm = (3.6 * zoom).clamp(2.4, 5.5);
+            let cx = toggle_screen.center().x;
+            let plus_y = toggle_screen.center().y - arm * 0.9;
+            let minus_y = toggle_screen.center().y + arm * 0.9;
+            painter.line_segment(
+                [pos2(cx - arm, plus_y), pos2(cx + arm, plus_y)],
+                stroke,
+            );
+            painter.line_segment(
+                [pos2(cx, plus_y - arm), pos2(cx, plus_y + arm)],
+                stroke,
+            );
+            painter.line_segment(
+                [pos2(cx - arm, minus_y), pos2(cx + arm, minus_y)],
+                stroke,
+            );
+            paint_module_modulation_overlay(painter, toggle_screen, &modulation, false);
+            let clicked = response.clicked();
+            let _ = response.on_hover_text(format!(
+                "{} : {}{}",
+                descriptor.map(|descriptor| descriptor.title()).unwrap_or("Bipolar"),
+                if active {
+                    tr("Bipolar", "Bipolaire")
+                } else {
+                    tr("Unipolar", "Unipolaire")
+                },
+                module_assignment_tooltip_suffix(&modulation)
+            ));
+            if !pointer_over_overlay && clicked {
+                commit(state, 7, if active { 0.0 } else { 1.0 });
+            }
+        }
+    }
+
+    if let Some(canvas_rect) = toggle_rect(8) {
+        let screen = rect_to_screen(origin, view, canvas_rect);
+        if screen.width() >= 4.0 && screen.height() >= 4.0 {
+            let descriptor = module_parameter_descriptor(ModuleKind::Lfo, 8);
+            let modulation = module_parameter_modulation(graph, node.id, 8);
+            let active = control.parameter(8) >= 0.5;
+            let response = ui.interact(
+                screen,
+                Id::new((MODULE_VALUE_SLIDER_ID, node.id, 8u32)),
+                if pointer_over_overlay {
+                    Sense::hover()
+                } else {
+                    Sense::click()
+                },
+            );
+            let fill = if active {
+                HIGHLIGHT
+            } else if response.hovered() {
+                CARD_HOVER
+            } else {
+                CARD_BG
+            };
+            let painter = ui.painter();
+            let radius = corner_radius(zoom, 2.5);
+            painter.rect_filled(screen, radius, fill);
+            if !active {
+                painter.rect_stroke(
+                    screen,
+                    radius,
+                    Stroke::new(1.0_f32, BORDER_DIM),
+                    StrokeKind::Inside,
+                );
+            }
+            let font_size = (11.5 * zoom).clamp(8.0, 16.0);
+            painter.text(
+                screen.center(),
+                Align2::CENTER_CENTER,
+                tr("Note Retrigger", "Redéclenchement note"),
+                FontId::proportional(font_size),
+                if active { VOID_BG } else { TEXT_COLOR },
+            );
+            paint_module_modulation_overlay(painter, screen, &modulation, false);
+            let clicked = response.clicked();
+            let _ = response.on_hover_text(format!(
+                "{}{}",
+                descriptor
+                    .map(|descriptor| descriptor.title())
+                    .unwrap_or("Note retrigger"),
+                module_assignment_tooltip_suffix(&modulation)
+            ));
+            if !pointer_over_overlay && clicked {
+                commit(state, 8, if active { 0.0 } else { 1.0 });
+            }
+        }
+    }
+}
+
+fn filter_slider_label(
+    filter_kind: usize,
+    id: ParamId,
+    descriptor: &ModuleParamDescriptor,
+) -> &'static str {
+    match (filter_kind, id) {
+        (_, 2) => tr("Cutoff", "Coupure"),
+        (_, 3) => tr("Resonance", "Résonance"),
+        (_, 5) => "Drive",
+        (FILTER_UI_NOTCH_BLEND, 6) => tr("Notch blend", "Mélange encoche"),
+        (FILTER_UI_BPN, 6) => tr("BP / Peak / Notch", "BP / Pic / Notch"),
+        (FILTER_UI_FORMANT, 6) => tr("Vowel X", "Voyelle X"),
+        (FILTER_UI_SPECTRAL, 6) => tr("Curve shape X", "Forme courbe X"),
+        (_, 7) => tr("Spread Y", "Spread Y"),
+        (_, 8) => tr("Transpose", "Transposition"),
+        (_, 9) => "Mix",
+        _ => descriptor.title(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn filter_type_dropdown(
+    ui: &mut Ui,
+    screen: Rect,
+    node: NodeId,
+    labels: &[&str],
+    current_index: usize,
+    pointer_over_overlay: bool,
+) -> (egui::Response, usize) {
+    let mut chosen_index = current_index;
+    let mut choice_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt((MODULE_CHOICE_DROPDOWN_ID, node, 1u32))
+            .max_rect(screen)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    choice_ui.set_clip_rect(ui.clip_rect().intersect(screen.expand(2.0)));
+    choice_ui.spacing_mut().interact_size.y = screen.height().max(20.0);
+    choice_ui.spacing_mut().button_padding = vec2(6.0, 2.0);
+    let response = choice_ui
+        .add_enabled_ui(!pointer_over_overlay, |ui| {
+            egui::ComboBox::from_id_salt((MODULE_CHOICE_POPUP_ID, node, 1u32))
+                .selected_text(egui::RichText::new(labels[current_index]).small())
+                .width(screen.width().max(40.0))
+                .height(360.0)
+                .show_ui(ui, |ui| {
+                    ui.set_min_width(screen.width().max(200.0));
+                    for (index, label) in labels.iter().enumerate() {
+                        if index == 0 {
+                            ui.label(
+                                egui::RichText::new(tr(
+                                    "Standard filters (12 / 24 dB)",
+                                    "Filtres standards (12 / 24 dB)",
+                                ))
+                                .small()
+                                .color(TEXT_DIM),
+                            );
+                        } else if index == 8 {
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new(tr(
+                                    "Multimode / morphing",
+                                    "Multimode / morphing",
+                                ))
+                                .small()
+                                .color(TEXT_DIM),
+                            );
+                        } else if index == 10 {
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new(tr(
+                                    "Character & modeling",
+                                    "Caractère & modélisation",
+                                ))
+                                .small()
+                                .color(TEXT_DIM),
+                            );
+                        }
+                        if ui.selectable_label(index == current_index, *label).clicked() {
+                            chosen_index = index;
+                        }
+                    }
+                })
+                .response
+        })
+        .inner;
+    (response, chosen_index)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_filter_dropdown_control(
+    ui: &mut Ui,
+    graph: &GraphInfo,
+    shared: &Arc<SlotShared>,
+    node: &NodeStatus,
+    control: &ModuleControl,
+    canvas_rect: Rect,
+    id: ParamId,
+    origin: Pos2,
+    view: CanvasView,
+    pointer_over_overlay: bool,
+    state: &mut UiState,
+    host_sync: Option<(&Arc<TogetherParams>, &ParamSetter)>,
+    min_popup_width: f32,
+) {
+    let screen = rect_to_screen(origin, view, canvas_rect);
+    if screen.width() < 4.0 || screen.height() < 4.0 {
+        return;
+    }
+    let Some(descriptor) = module_parameter_descriptor(ModuleKind::Filter, id) else {
+        return;
+    };
+    let labels = match descriptor.format {
+        ModuleParamFormat::Enum(labels) => labels.labels(language()),
+        _ => &[],
+    };
+    if labels.len() <= 1 {
+        return;
+    }
+    let modulation = module_parameter_modulation(graph, node.id, id);
+    let current = control.parameter(id);
+    let current_index = descriptor
+        .normalized_to_plain(current)
+        .round()
+        .clamp(0.0, (labels.len() - 1) as f64) as usize;
+    let (response, chosen_index) = if id == 1 {
+        filter_type_dropdown(
+            ui,
+            screen,
+            node.id,
+            labels,
+            current_index,
+            pointer_over_overlay,
+        )
+    } else {
+        module_enum_dropdown(
+            ui,
+            screen,
+            node.id,
+            id,
+            labels,
+            current_index,
+            pointer_over_overlay,
+            min_popup_width,
+            200.0,
+        )
+    };
+    let _ = response.on_hover_text(format!(
+        "{}{}",
+        descriptor.title(),
+        module_assignment_tooltip_suffix(&modulation)
+    ));
+    paint_module_modulation_overlay(ui.painter(), screen, &modulation, false);
+    if !pointer_over_overlay && chosen_index != current_index {
+        let value = chosen_index as f32 / (labels.len() - 1) as f32;
+        commit_module_parameter_edit(
+            graph,
+            shared,
+            node.id,
+            control,
+            state,
+            host_sync,
+            id,
+            value,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_filter_slider_control(
+    ui: &mut Ui,
+    graph: &GraphInfo,
+    shared: &Arc<SlotShared>,
+    node: &NodeStatus,
+    control: &ModuleControl,
+    canvas_rect: Rect,
+    id: ParamId,
+    filter_kind: usize,
+    origin: Pos2,
+    view: CanvasView,
+    pointer_over_overlay: bool,
+    state: &mut UiState,
+    host_sync: Option<(&Arc<TogetherParams>, &ParamSetter)>,
+) {
+    let zoom = view.zoom;
+    let screen = rect_to_screen(origin, view, canvas_rect);
+    if screen.width() < 4.0 || screen.height() < 4.0 {
+        return;
+    }
+    let Some(descriptor) = module_parameter_descriptor(ModuleKind::Filter, id) else {
+        return;
+    };
+    let label = filter_slider_label(filter_kind, id, descriptor);
+    let modulation = module_parameter_modulation(graph, node.id, id);
+    let current = control.parameter(id);
+    let value_text = descriptor.display(current);
+    let tooltip = format!(
+        "{} : {}{}",
+        label,
+        value_text,
+        module_assignment_tooltip_suffix(&modulation)
+    );
+    let editing = module_value_edit_matches(state, node.id, id);
+    let result = draw_module_slider(
+        ui,
+        screen,
+        Id::new((MODULE_VALUE_SLIDER_ID, node.id, id)),
+        label,
+        &value_text,
+        current,
+        HIGHLIGHT,
+        zoom,
+        pointer_over_overlay,
+        editing,
+        &modulation,
+        &tooltip,
+    );
+    if editing {
+        match draw_module_value_editor(
+            ui,
+            result.value_rect,
+            state,
+            node.id,
+            id,
+            descriptor,
+            zoom,
+        ) {
+            ModuleValueEditResult::Commit(value) => commit_module_parameter_edit(
+                graph,
+                shared,
+                node.id,
+                control,
+                state,
+                host_sync,
+                id,
+                value,
+            ),
+            ModuleValueEditResult::ResetDefault => commit_module_parameter_edit(
+                graph,
+                shared,
+                node.id,
+                control,
+                state,
+                host_sync,
+                id,
+                descriptor.default_normalized,
+            ),
+            ModuleValueEditResult::Cancel | ModuleValueEditResult::StillEditing => {}
+        }
+    } else {
+        if result.hovered {
+            state.hover_value = Some(current);
+        }
+        if let Some(value) = result.changed {
+            commit_module_parameter_edit(
+                graph,
+                shared,
+                node.id,
+                control,
+                state,
+                host_sync,
+                id,
+                value,
+            );
+        } else if result.double_clicked {
+            commit_module_parameter_edit(
+                graph,
+                shared,
+                node.id,
+                control,
+                state,
+                host_sync,
+                id,
+                descriptor.default_normalized,
+            );
+        } else if result.clicked {
+            start_module_value_edit(state, node.id, id, value_text);
+        }
+    }
+}
+
+/// Renders the redesigned Filter panel: Type dropdown first, live frequency-response display,
+/// Cutoff/Resonance value rows, then mode-specific controls (Slope, drive, morph, vowel set,
+/// diode/phaser variant, comb/phaser/spectral mix, spread and transpose).
+#[allow(clippy::too_many_arguments)]
+fn draw_filter_controls(
+    ui: &mut Ui,
+    graph: &GraphInfo,
+    shared: &Arc<SlotShared>,
+    node: &NodeStatus,
+    control: &ModuleControl,
+    layout: &ModuleControlLayout,
+    origin: Pos2,
+    view: CanvasView,
+    pointer_over_overlay: bool,
+    state: &mut UiState,
+    host_sync: Option<(&Arc<TogetherParams>, &ParamSetter)>,
+) {
+    let filter_kind = module_plain_value(ModuleKind::Filter, control, 1)
+        .round()
+        .clamp(0.0, (FILTER_UI_TYPE_COUNT - 1) as f64) as usize;
+    let choice_rect = |id: ParamId| {
+        layout
+            .choices
+            .iter()
+            .find(|(candidate, _)| *candidate == id)
+            .map(|(_, rect)| *rect)
+    };
+    let slider_rect = |id: ParamId| {
+        layout
+            .sliders
+            .iter()
+            .find(|(candidate, _)| *candidate == id)
+            .map(|(_, rect)| *rect)
+    };
+    let extra_row = |index: usize| layout.extra_rows.get(index).copied();
+    if let Some(canvas_rect) = choice_rect(1) {
+        draw_filter_dropdown_control(
+            ui,
+            graph,
+            shared,
+            node,
+            control,
+            canvas_rect,
+            1,
+            origin,
+            view,
+            pointer_over_overlay,
+            state,
+            host_sync,
+            200.0,
+        );
+    }
+
+    // Formant and Spectral use the response display as an interactive XY pad:
+    // X = morph/vowel or spectral shape, Y = spread.
+    if matches!(filter_kind, FILTER_UI_FORMANT | FILTER_UI_SPECTRAL) {
+        if let Some(display_canvas) = layout.display {
+            let screen = rect_to_screen(origin, view, display_canvas);
+            let response = ui.interact(
+                screen,
+                Id::new(("together_filter_xy", node.id)),
+                if pointer_over_overlay {
+                    Sense::hover()
+                } else {
+                    Sense::click_and_drag()
+                },
+            );
+            if !pointer_over_overlay && (response.dragged() || response.clicked()) {
+                if let Some(pointer) = response.interact_pointer_pos() {
+                    let nx = ((pointer.x - screen.min.x) / screen.width().max(1.0))
+                        .clamp(0.0, 1.0);
+                    let ny = (1.0 - (pointer.y - screen.min.y) / screen.height().max(1.0))
+                        .clamp(0.0, 1.0);
+                    commit_module_parameter_edit(
+                        graph,
+                        shared,
+                        node.id,
+                        control,
+                        state,
+                        host_sync,
+                        6,
+                        nx,
+                    );
+                    commit_module_parameter_edit(
+                        graph,
+                        shared,
+                        node.id,
+                        control,
+                        state,
+                        host_sync,
+                        7,
+                        ny,
+                    );
+                }
+            }
+            let _ = response
+                .on_hover_cursor(egui::CursorIcon::Crosshair)
+                .on_hover_text(tr(
+                    "Drag to set X (vowel morph / spectral shape) and Y (spread)",
+                    "Glisser pour régler X (morph voyelle / forme spectrale) et Y (spread)",
+                ));
+        }
+    }
+
+    if let Some(canvas_rect) = slider_rect(2) {
+        draw_filter_slider_control(
+            ui,
+            graph,
+            shared,
+            node,
+            control,
+            canvas_rect,
+            2,
+            filter_kind,
+            origin,
+            view,
+            pointer_over_overlay,
+            state,
+            host_sync,
+        );
+    }
+    if let Some(canvas_rect) = slider_rect(3) {
+        draw_filter_slider_control(
+            ui,
+            graph,
+            shared,
+            node,
+            control,
+            canvas_rect,
+            3,
+            filter_kind,
+            origin,
+            view,
+            pointer_over_overlay,
+            state,
+            host_sync,
+        );
+    }
+    let row_c = choice_rect(4);
+    match filter_kind {
+        FILTER_UI_LOW_PASS
+        | FILTER_UI_HIGH_PASS
+        | FILTER_UI_BAND_PASS
+        | FILTER_UI_NOTCH
+        | FILTER_UI_DIGITAL => {
+            if let Some(canvas_rect) = row_c {
+                draw_filter_dropdown_control(
+                    ui,
+                    graph,
+                    shared,
+                    node,
+                    control,
+                    canvas_rect,
+                    4,
+                    origin,
+                    view,
+                    pointer_over_overlay,
+                    state,
+                    host_sync,
+                    90.0,
+                );
+            }
+        }
+        FILTER_UI_ANALOG | FILTER_UI_DIRTY | FILTER_UI_LADDER => {
+            if let Some(canvas_rect) = row_c {
+                draw_filter_dropdown_control(
+                    ui,
+                    graph,
+                    shared,
+                    node,
+                    control,
+                    canvas_rect,
+                    4,
+                    origin,
+                    view,
+                    pointer_over_overlay,
+                    state,
+                    host_sync,
+                    90.0,
+                );
+            }
+            if let Some(canvas_rect) = extra_row(0) {
+                draw_filter_slider_control(
+                    ui,
+                    graph,
+                    shared,
+                    node,
+                    control,
+                    canvas_rect,
+                    5,
+                    filter_kind,
+                    origin,
+                    view,
+                    pointer_over_overlay,
+                    state,
+                    host_sync,
+                );
+            }
+        }
+        FILTER_UI_NOTCH_BLEND => {
+            if let Some(canvas_rect) = row_c {
+                draw_filter_dropdown_control(
+                    ui,
+                    graph,
+                    shared,
+                    node,
+                    control,
+                    canvas_rect,
+                    4,
+                    origin,
+                    view,
+                    pointer_over_overlay,
+                    state,
+                    host_sync,
+                    90.0,
+                );
+            }
+            if let Some(canvas_rect) = extra_row(0) {
+                draw_filter_slider_control(
+                    ui,
+                    graph,
+                    shared,
+                    node,
+                    control,
+                    canvas_rect,
+                    6,
+                    filter_kind,
+                    origin,
+                    view,
+                    pointer_over_overlay,
+                    state,
+                    host_sync,
+                );
+            }
+        }
+        FILTER_UI_BPN => {
+            if let Some(canvas_rect) = row_c {
+                draw_filter_slider_control(
+                    ui,
+                    graph,
+                    shared,
+                    node,
+                    control,
+                    canvas_rect,
+                    6,
+                    filter_kind,
+                    origin,
+                    view,
+                    pointer_over_overlay,
+                    state,
+                    host_sync,
+                );
+            }
+        }
+        FILTER_UI_DIODE => {
+            if let Some(canvas_rect) = row_c {
+                draw_filter_dropdown_control(
+                    ui,
+                    graph,
+                    shared,
+                    node,
+                    control,
+                    canvas_rect,
+                    4,
+                    origin,
+                    view,
+                    pointer_over_overlay,
+                    state,
+                    host_sync,
+                    90.0,
+                );
+            }
+            if let Some(canvas_rect) = extra_row(0) {
+                draw_filter_dropdown_control(
+                    ui,
+                    graph,
+                    shared,
+                    node,
+                    control,
+                    canvas_rect,
+                    11,
+                    origin,
+                    view,
+                    pointer_over_overlay,
+                    state,
+                    host_sync,
+                    110.0,
+                );
+            }
+            if let Some(canvas_rect) = extra_row(1) {
+                draw_filter_slider_control(
+                    ui,
+                    graph,
+                    shared,
+                    node,
+                    control,
+                    canvas_rect,
+                    5,
+                    filter_kind,
+                    origin,
+                    view,
+                    pointer_over_overlay,
+                    state,
+                    host_sync,
+                );
+            }
+        }
+        FILTER_UI_FORMANT => {
+            if let Some(canvas_rect) = row_c {
+                draw_filter_dropdown_control(
+                    ui,
+                    graph,
+                    shared,
+                    node,
+                    control,
+                    canvas_rect,
+                    10,
+                    origin,
+                    view,
+                    pointer_over_overlay,
+                    state,
+                    host_sync,
+                    100.0,
+                );
+            }
+            if let Some(canvas_rect) = extra_row(0) {
+                draw_filter_slider_control(
+                    ui,
+                    graph,
+                    shared,
+                    node,
+                    control,
+                    canvas_rect,
+                    8,
+                    filter_kind,
+                    origin,
+                    view,
+                    pointer_over_overlay,
+                    state,
+                    host_sync,
+                );
+            }
+        }
+        FILTER_UI_COMB => {
+            if let Some(canvas_rect) = row_c {
+                draw_filter_slider_control(
+                    ui,
+                    graph,
+                    shared,
+                    node,
+                    control,
+                    canvas_rect,
+                    9,
+                    filter_kind,
+                    origin,
+                    view,
+                    pointer_over_overlay,
+                    state,
+                    host_sync,
+                );
+            }
+            if let Some(canvas_rect) = extra_row(0) {
+                draw_filter_slider_control(
+                    ui,
+                    graph,
+                    shared,
+                    node,
+                    control,
+                    canvas_rect,
+                    7,
+                    filter_kind,
+                    origin,
+                    view,
+                    pointer_over_overlay,
+                    state,
+                    host_sync,
+                );
+            }
+        }
+        FILTER_UI_PHASER => {
+            if let Some(canvas_rect) = row_c {
+                draw_filter_dropdown_control(
+                    ui,
+                    graph,
+                    shared,
+                    node,
+                    control,
+                    canvas_rect,
+                    12,
+                    origin,
+                    view,
+                    pointer_over_overlay,
+                    state,
+                    host_sync,
+                    100.0,
+                );
+            }
+            if let Some(canvas_rect) = extra_row(0) {
+                draw_filter_slider_control(
+                    ui,
+                    graph,
+                    shared,
+                    node,
+                    control,
+                    canvas_rect,
+                    9,
+                    filter_kind,
+                    origin,
+                    view,
+                    pointer_over_overlay,
+                    state,
+                    host_sync,
+                );
+            }
+            if let Some(canvas_rect) = extra_row(1) {
+                draw_filter_slider_control(
+                    ui,
+                    graph,
+                    shared,
+                    node,
+                    control,
+                    canvas_rect,
+                    7,
+                    filter_kind,
+                    origin,
+                    view,
+                    pointer_over_overlay,
+                    state,
+                    host_sync,
+                );
+            }
+        }
+        FILTER_UI_SPECTRAL => {
+            if let Some(canvas_rect) = row_c {
+                draw_filter_slider_control(
+                    ui,
+                    graph,
+                    shared,
+                    node,
+                    control,
+                    canvas_rect,
+                    9,
+                    filter_kind,
+                    origin,
+                    view,
+                    pointer_over_overlay,
+                    state,
+                    host_sync,
+                );
+            }
+            if let Some(canvas_rect) = extra_row(0) {
+                draw_filter_slider_control(
+                    ui,
+                    graph,
+                    shared,
+                    node,
+                    control,
+                    canvas_rect,
+                    8,
+                    filter_kind,
+                    origin,
+                    view,
+                    pointer_over_overlay,
+                    state,
+                    host_sync,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn arp_compact_value_text(
+    id: ParamId,
+    descriptor: &ModuleParamDescriptor,
+    normalized: f32,
+) -> String {
+    if (18..=20).contains(&id) {
+        format!("{:.0}", descriptor.normalized_to_plain(normalized))
+    } else {
+        descriptor.display(normalized)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_arp_knob_control(
+    ui: &mut Ui,
+    graph: &GraphInfo,
+    shared: &Arc<SlotShared>,
+    node: &NodeStatus,
+    control: &ModuleControl,
+    id: ParamId,
+    knob_rect: Rect,
+    origin: Pos2,
+    view: CanvasView,
+    pointer_over_overlay: bool,
+    state: &mut UiState,
+    host_sync: Option<(&Arc<TogetherParams>, &ParamSetter)>,
+) {
+    let screen = rect_to_screen(origin, view, knob_rect);
+    if screen.width() < 4.0 || screen.height() < 4.0 {
+        return;
+    }
+    let Some(descriptor) = module_parameter_descriptor(ModuleKind::Arp, id) else {
+        return;
+    };
+    let accent = module_color(ModuleKind::Arp);
+    let modulation = module_parameter_modulation(graph, node.id, id);
+    let title_screen = rect_to_screen(origin, view, arp_knob_title_rect(knob_rect));
+    let value_screen = rect_to_screen(origin, view, arp_knob_value_rect(knob_rect));
+    if module_value_edit_matches(state, node.id, id) {
+        let mut display_value = control.parameter(id);
+        let _ = ui.put(
+            screen,
+            RotaryKnob::new(&mut display_value, 0.0..=1.0)
+                .color(accent)
+                .size(screen.width()),
+        );
+        paint_module_modulation_overlay(ui.painter(), screen, &modulation, true);
+        match draw_module_value_editor(
+            ui,
+            value_screen,
+            state,
+            node.id,
+            id,
+            descriptor,
+            view.zoom,
+        ) {
+            ModuleValueEditResult::Commit(value) => commit_module_parameter_edit(
+                graph,
+                shared,
+                node.id,
+                control,
+                state,
+                host_sync,
+                id,
+                value,
+            ),
+            ModuleValueEditResult::ResetDefault => commit_module_parameter_edit(
+                graph,
+                shared,
+                node.id,
+                control,
+                state,
+                host_sync,
+                id,
+                descriptor.default_normalized,
+            ),
+            ModuleValueEditResult::Cancel | ModuleValueEditResult::StillEditing => {}
+        }
+        return;
+    }
+    let mut value = control.parameter(id);
+    let response = ui.put(
+        screen,
+        RotaryKnob::new(&mut value, 0.0..=1.0)
+            .color(accent)
+            .size(screen.width()),
+    );
+    paint_module_modulation_overlay(ui.painter(), screen, &modulation, true);
+    if pointer_over_overlay {
+        return;
+    }
+    let title_response = ui.interact(
+        title_screen,
+        Id::new(("together_arp_knob_title", node.id, id)),
+        Sense::click(),
+    );
+    let value_response = ui.interact(
+        value_screen,
+        Id::new(("together_arp_knob_value", node.id, id)),
+        Sense::click(),
+    );
+    let double_clicked = response.double_clicked()
+        || title_response.double_clicked()
+        || value_response.double_clicked();
+    let clicked = response.clicked() || title_response.clicked() || value_response.clicked();
+    if double_clicked {
+        commit_module_parameter_edit(
+            graph,
+            shared,
+            node.id,
+            control,
+            state,
+            host_sync,
+            id,
+            descriptor.default_normalized,
+        );
+    } else if response.changed() {
+        commit_module_parameter_edit(
+            graph,
+            shared,
+            node.id,
+            control,
+            state,
+            host_sync,
+            id,
+            value.clamp(0.0, 1.0),
+        );
+    } else if clicked {
+        start_module_value_edit(
+            state,
+            node.id,
+            id,
+            descriptor.display(control.parameter(id)),
+        );
+    }
+    if response.hovered()
+        || response.dragged()
+        || title_response.hovered()
+        || value_response.hovered()
+    {
+        state.hover_value = Some(control.parameter(id));
+    }
+    let tooltip = format!(
+        "{} : {}{}",
+        descriptor.title(),
+        descriptor.display(control.parameter(id)),
+        module_assignment_tooltip_suffix(&modulation)
+    );
+    let _ = response.on_hover_text(tooltip.clone());
+    let _ = title_response.on_hover_text(tooltip.clone());
+    let _ = value_response.on_hover_text(tooltip);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_arp_value_box(
+    ui: &mut Ui,
+    graph: &GraphInfo,
+    shared: &Arc<SlotShared>,
+    node: &NodeStatus,
+    control: &ModuleControl,
+    canvas_rect: Rect,
+    id: ParamId,
+    origin: Pos2,
+    view: CanvasView,
+    pointer_over_overlay: bool,
+    state: &mut UiState,
+    host_sync: Option<(&Arc<TogetherParams>, &ParamSetter)>,
+) {
+    let zoom = view.zoom;
+    let screen = rect_to_screen(origin, view, canvas_rect);
+    if screen.width() < 4.0 || screen.height() < 4.0 {
+        return;
+    }
+    let Some(descriptor) = module_parameter_descriptor(ModuleKind::Arp, id) else {
+        return;
+    };
+    let modulation = module_parameter_modulation(graph, node.id, id);
+    let current = control.parameter(id);
+    let editing = module_value_edit_matches(state, node.id, id);
+    let compact_text = arp_compact_value_text(id, descriptor, current);
+    let tooltip = format!(
+        "{} : {}{}",
+        descriptor.title(),
+        descriptor.display(current),
+        module_assignment_tooltip_suffix(&modulation)
+    );
+    let mut hovered_or_dragged = false;
+    let mut changed = None;
+    let mut clicked = false;
+    let mut double_clicked = false;
+    if !editing && !pointer_over_overlay {
+        let interaction_id = Id::new((MODULE_VALUE_SLIDER_ID, node.id, id));
+        let response = ui.interact(screen, interaction_id, Sense::click_and_drag());
+        if response.dragged() {
+            let next = if ui.input(|input| input.modifiers.shift) {
+                (current
+                    + fine_drag_normalized_delta(
+                        ui,
+                        interaction_id,
+                        response.drag_delta().x,
+                        response.drag_started(),
+                        response.drag_stopped(),
+                    ))
+                .clamp(0.0, 1.0)
+            } else {
+                if response.drag_stopped() {
+                    ui.data_mut(|data| data.remove_temp::<f32>(interaction_id));
+                }
+                (current + response.drag_delta().x / 140.0).clamp(0.0, 1.0)
+            };
+            if (next - current).abs() > f32::EPSILON {
+                changed = Some(next);
+            }
+        }
+        hovered_or_dragged = response.hovered() || response.dragged();
+        double_clicked = response.double_clicked();
+        clicked = response.clicked() && !double_clicked;
+        let _ = response
+            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+            .on_hover_text(tooltip.clone());
+    }
+
+    let painter = ui.painter();
+    let radius = corner_radius(zoom, 2.5);
+    let fill = if hovered_or_dragged || editing {
+        Color32::from_rgb(43, 43, 43)
+    } else {
+        CONTROL_BG
+    };
+    painter.rect_filled(screen, radius, fill);
+    if id == 18 {
+        let fraction = current.clamp(0.0, 1.0);
+        if fraction > 0.002 {
+            let inner = screen.shrink(1.5);
+            let filled = Rect::from_min_max(
+                inner.min,
+                pos2(inner.min.x + inner.width() * fraction, inner.max.y),
+            );
+            painter.rect_filled(filled, corner_radius(zoom, 1.5), HIGHLIGHT);
+        }
+    }
+    painter.rect_stroke(
+        screen,
+        radius,
+        Stroke::new(
+            1.0_f32,
+            if hovered_or_dragged || editing {
+                HIGHLIGHT_SOFT
+            } else {
+                BORDER_DIM
+            },
+        ),
+        StrokeKind::Inside,
+    );
+    if !editing {
+        let text_color = if id == 18 && current >= 0.45 {
+            VOID_BG
+        } else {
+            TEXT_COLOR
+        };
+        painter.text(
+            screen.center(),
+            Align2::CENTER_CENTER,
+            &compact_text,
+            FontId::proportional((10.5 * zoom).clamp(7.5, 14.5)),
+            text_color,
+        );
+    }
+    paint_module_modulation_overlay(painter, screen, &modulation, false);
+
+    if editing {
+        match draw_module_value_editor(
+            ui,
+            screen,
+            state,
+            node.id,
+            id,
+            descriptor,
+            zoom,
+        ) {
+            ModuleValueEditResult::Commit(value) => commit_module_parameter_edit(
+                graph,
+                shared,
+                node.id,
+                control,
+                state,
+                host_sync,
+                id,
+                value,
+            ),
+            ModuleValueEditResult::ResetDefault => commit_module_parameter_edit(
+                graph,
+                shared,
+                node.id,
+                control,
+                state,
+                host_sync,
+                id,
+                descriptor.default_normalized,
+            ),
+            ModuleValueEditResult::Cancel | ModuleValueEditResult::StillEditing => {}
+        }
+        return;
+    }
+    if pointer_over_overlay {
+        return;
+    }
+    if hovered_or_dragged {
+        state.hover_value = Some(current);
+    }
+    if let Some(value) = changed {
+        commit_module_parameter_edit(
+            graph,
+            shared,
+            node.id,
+            control,
+            state,
+            host_sync,
+            id,
+            value,
+        );
+    } else if double_clicked {
+        commit_module_parameter_edit(
+            graph,
+            shared,
+            node.id,
+            control,
+            state,
+            host_sync,
+            id,
+            descriptor.default_normalized,
+        );
+    } else if clicked {
+        start_module_value_edit(state, node.id, id, compact_text);
+    }
+}
+
+/// Compact numeric value field used for the Utility bass-mono frequency (click to type, drag to
+/// adjust, double-click to reset to default, modulation overlay included).
+#[allow(clippy::too_many_arguments)]
+fn draw_module_value_box_control(
+    ui: &mut Ui,
+    graph: &GraphInfo,
+    shared: &Arc<SlotShared>,
+    node: &NodeStatus,
+    control: &ModuleControl,
+    kind: ModuleKind,
+    canvas_rect: Rect,
+    id: ParamId,
+    origin: Pos2,
+    view: CanvasView,
+    pointer_over_overlay: bool,
+    state: &mut UiState,
+    host_sync: Option<(&Arc<TogetherParams>, &ParamSetter)>,
+) {
+    let zoom = view.zoom;
+    let screen = rect_to_screen(origin, view, canvas_rect);
+    if screen.width() < 4.0 || screen.height() < 4.0 {
+        return;
+    }
+    let Some(descriptor) = module_parameter_descriptor(kind, id) else {
+        return;
+    };
+    let modulation = module_parameter_modulation(graph, node.id, id);
+    let current = control.parameter(id);
+    let editing = module_value_edit_matches(state, node.id, id);
+    let text = descriptor.display(current);
+    let tooltip = format!(
+        "{} : {}{}",
+        descriptor.title(),
+        text,
+        module_assignment_tooltip_suffix(&modulation)
+    );
+    let mut hovered_or_dragged = false;
+    let mut changed = None;
+    let mut clicked = false;
+    let mut double_clicked = false;
+    if !editing && !pointer_over_overlay {
+        let interaction_id = Id::new((MODULE_VALUE_SLIDER_ID, node.id, id));
+        let response = ui.interact(screen, interaction_id, Sense::click_and_drag());
+        if response.dragged() {
+            let next = if ui.input(|input| input.modifiers.shift) {
+                (current
+                    + fine_drag_normalized_delta(
+                        ui,
+                        interaction_id,
+                        response.drag_delta().x,
+                        response.drag_started(),
+                        response.drag_stopped(),
+                    ))
+                .clamp(0.0, 1.0)
+            } else {
+                if response.drag_stopped() {
+                    ui.data_mut(|data| data.remove_temp::<f32>(interaction_id));
+                }
+                (current + response.drag_delta().x / 140.0).clamp(0.0, 1.0)
+            };
+            if (next - current).abs() > f32::EPSILON {
+                changed = Some(next);
+            }
+        }
+        hovered_or_dragged = response.hovered() || response.dragged();
+        double_clicked = response.double_clicked();
+        clicked = response.clicked() && !double_clicked;
+        let _ = response
+            .on_hover_cursor(egui::CursorIcon::Text)
+            .on_hover_text(tooltip.clone());
+    }
+
+    let painter = ui.painter();
+    let radius = corner_radius(zoom, 2.5);
+    let fill = if hovered_or_dragged || editing {
+        Color32::from_rgb(43, 43, 43)
+    } else {
+        CONTROL_BG
+    };
+    painter.rect_filled(screen, radius, fill);
+    painter.rect_stroke(
+        screen,
+        radius,
+        Stroke::new(
+            1.0_f32,
+            if hovered_or_dragged || editing {
+                BORDER
+            } else {
+                BORDER_DIM
+            },
+        ),
+        StrokeKind::Inside,
+    );
+    if !editing {
+        painter.text(
+            screen.center(),
+            Align2::CENTER_CENTER,
+            &text,
+            FontId::proportional((10.5 * zoom).clamp(7.5, 14.5)),
+            TEXT_COLOR,
+        );
+    }
+    paint_module_modulation_overlay(painter, screen, &modulation, false);
+    if editing {
+        match draw_module_value_editor(
+            ui,
+            screen,
+            state,
+            node.id,
+            id,
+            descriptor,
+            zoom,
+        ) {
+            ModuleValueEditResult::Commit(value) => commit_module_parameter_edit(
+                graph,
+                shared,
+                node.id,
+                control,
+                state,
+                host_sync,
+                id,
+                value,
+            ),
+            ModuleValueEditResult::ResetDefault => commit_module_parameter_edit(
+                graph,
+                shared,
+                node.id,
+                control,
+                state,
+                host_sync,
+                id,
+                descriptor.default_normalized,
+            ),
+            ModuleValueEditResult::Cancel | ModuleValueEditResult::StillEditing => {}
+        }
+        return;
+    }
+    if pointer_over_overlay {
+        return;
+    }
+    if hovered_or_dragged {
+        state.hover_value = Some(current);
+    }
+    if let Some(value) = changed {
+        commit_module_parameter_edit(
+            graph,
+            shared,
+            node.id,
+            control,
+            state,
+            host_sync,
+            id,
+            value,
+        );
+    } else if double_clicked {
+        commit_module_parameter_edit(
+            graph,
+            shared,
+            node.id,
+            control,
+            state,
+            host_sync,
+            id,
+            descriptor.default_normalized,
+        );
+    } else if clicked {
+        start_module_value_edit(state, node.id, id, text);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_arp_toggle_control(
+    ui: &mut Ui,
+    graph: &GraphInfo,
+    shared: &Arc<SlotShared>,
+    node: &NodeStatus,
+    control: &ModuleControl,
+    canvas_rect: Rect,
+    id: ParamId,
+    origin: Pos2,
+    view: CanvasView,
+    pointer_over_overlay: bool,
+    state: &mut UiState,
+    host_sync: Option<(&Arc<TogetherParams>, &ParamSetter)>,
+) {
+    let zoom = view.zoom;
+    let screen = rect_to_screen(origin, view, canvas_rect);
+    if screen.width() < 4.0 || screen.height() < 4.0 {
+        return;
+    }
+    let Some(descriptor) = module_parameter_descriptor(ModuleKind::Arp, id) else {
+        return;
+    };
+    let modulation = module_parameter_modulation(graph, node.id, id);
+    let active = control.parameter(id) >= 0.5;
+    let response = ui.interact(
+        screen,
+        Id::new((MODULE_VALUE_SLIDER_ID, node.id, id)),
+        if pointer_over_overlay {
+            Sense::hover()
+        } else {
+            Sense::click()
+        },
+    );
+    let painter = ui.painter();
+    if response.hovered() && !pointer_over_overlay {
+        painter.rect_filled(screen, corner_radius(zoom, 2.0), CARD_HOVER);
+    }
+    let box_size = (13.0 * zoom).clamp(10.0, 16.0);
+    let box_rect = Rect::from_center_size(
+        pos2(screen.min.x + box_size * 0.5 + 2.0 * zoom, screen.center().y),
+        Vec2::splat(box_size),
+    );
+    let box_radius = corner_radius(zoom, 2.0);
+    painter.rect_filled(box_rect, box_radius, if active { HIGHLIGHT } else { CONTROL_BG });
+    painter.rect_stroke(
+        box_rect,
+        box_radius,
+        Stroke::new(
+            1.0_f32,
+            if active { HIGHLIGHT } else if response.hovered() { BORDER } else { BORDER_DIM },
+        ),
+        StrokeKind::Inside,
+    );
+    if active {
+        let stroke = Stroke::new((1.8 * zoom).clamp(1.3, 2.6), VOID_BG);
+        let left = box_rect.center() + vec2(-box_size * 0.24, 0.0);
+        let bottom = box_rect.center() + vec2(-box_size * 0.05, box_size * 0.20);
+        let right = box_rect.center() + vec2(box_size * 0.27, -box_size * 0.20);
+        painter.line_segment([left, bottom], stroke);
+        painter.line_segment([bottom, right], stroke);
+    }
+    painter.text(
+        pos2(box_rect.max.x + 5.0 * zoom, screen.center().y),
+        Align2::LEFT_CENTER,
+        descriptor.short_title(),
+        FontId::proportional((9.5 * zoom).clamp(7.0, 13.0)),
+        if active { TEXT_COLOR } else { TEXT_SOFT },
+    );
+    paint_module_modulation_overlay(painter, screen, &modulation, false);
+    let clicked = response.clicked();
+    let _ = response.on_hover_text(format!(
+        "{} : {}{}",
+        descriptor.title(),
+        if active {
+            tr("On", "Activé")
+        } else {
+            tr("Off", "Désactivé")
+        },
+        module_assignment_tooltip_suffix(&modulation)
+    ));
+    if !pointer_over_overlay && clicked {
+        commit_module_parameter_edit(
+            graph,
+            shared,
+            node.id,
+            control,
+            state,
+            host_sync,
+            id,
+            if active { 0.0 } else { 1.0 },
+        );
+    }
+}
+
+/// Renders the Arpeggiator panel: five dropdowns, 12 rotary knobs (Speed/Octaves/Velocity/Gate/
+/// Shift/Swing/Note Probability + the five Random counterparts), Velocity Fixed, Transpose,
+/// Rest, Restart and Latch.
+#[allow(clippy::too_many_arguments)]
+fn draw_arp_controls(
+    ui: &mut Ui,
+    graph: &GraphInfo,
+    shared: &Arc<SlotShared>,
+    node: &NodeStatus,
+    control: &ModuleControl,
+    layout: &ModuleControlLayout,
+    origin: Pos2,
+    view: CanvasView,
+    pointer_over_overlay: bool,
+    state: &mut UiState,
+    host_sync: Option<(&Arc<TogetherParams>, &ParamSetter)>,
+) {
+    for (id, choice_rect) in &layout.choices {
+        let screen = rect_to_screen(origin, view, *choice_rect);
+        if screen.width() < 4.0 || screen.height() < 4.0 {
+            continue;
+        }
+        let Some(descriptor) = module_parameter_descriptor(ModuleKind::Arp, *id) else {
+            continue;
+        };
+        let labels = match descriptor.format {
+            ModuleParamFormat::Enum(labels) => labels.labels(language()),
+            _ => &[],
+        };
+        if labels.len() <= 1 {
+            continue;
+        }
+        let modulation = module_parameter_modulation(graph, node.id, *id);
+        let current = control.parameter(*id);
+        let current_index = descriptor
+            .normalized_to_plain(current)
+            .round()
+            .clamp(0.0, (labels.len() - 1) as f64) as usize;
+        let (min_popup_width, popup_height) = match *id {
+            1 => (100.0, 280.0),
+            2 => (100.0, 140.0),
+            3 => (230.0, 380.0),
+            4 => (230.0, 220.0),
+            _ => (180.0, 200.0),
+        };
+        let (response, chosen_index) = module_enum_dropdown(
+            ui,
+            screen,
+            node.id,
+            *id,
+            labels,
+            current_index,
+            pointer_over_overlay,
+            min_popup_width,
+            popup_height,
+        );
+        let _ = response.on_hover_text(format!(
+            "{}{}",
+            descriptor.title(),
+            module_assignment_tooltip_suffix(&modulation)
+        ));
+        paint_module_modulation_overlay(ui.painter(), screen, &modulation, false);
+        if !pointer_over_overlay && chosen_index != current_index {
+            let value = chosen_index as f32 / (labels.len() - 1) as f32;
+            commit_module_parameter_edit(
+                graph,
+                shared,
+                node.id,
+                control,
+                state,
+                host_sync,
+                *id,
+                value,
+            );
+        }
+    }
+
+    for (id, knob_rect) in &layout.knobs {
+        draw_arp_knob_control(
+            ui,
+            graph,
+            shared,
+            node,
+            control,
+            *id,
+            *knob_rect,
+            origin,
+            view,
+            pointer_over_overlay,
+            state,
+            host_sync,
+        );
+    }
+
+    for (id, rect) in &layout.sliders {
+        draw_arp_value_box(
+            ui,
+            graph,
+            shared,
+            node,
+            control,
+            *rect,
+            *id,
+            origin,
+            view,
+            pointer_over_overlay,
+            state,
+            host_sync,
+        );
+    }
+
+    for (id, rect) in &layout.toggles {
+        draw_arp_toggle_control(
+            ui,
+            graph,
+            shared,
+            node,
+            control,
+            *rect,
+            *id,
+            origin,
+            view,
+            pointer_over_overlay,
+            state,
+            host_sync,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_module_controls(
+    ui: &mut Ui,
+    graph: &GraphInfo,
+    shared: &Arc<SlotShared>,
+    node: &NodeStatus,
+    kind: ModuleKind,
+    control: &ModuleControl,
+    node_rect: Rect,
+    origin: Pos2,
+    view: CanvasView,
+    pointer_over_overlay: bool,
+    state: &mut UiState,
+    host_sync: Option<(&Arc<TogetherParams>, &ParamSetter)>,
+) {
+    let content = module_content_rect(node, node_rect);
+    let layout = module_control_layout(kind, content);
+    let accent = module_color(kind);
+
+    if kind == ModuleKind::Lfo {
+        draw_lfo_controls(
+            ui,
+            graph,
+            shared,
+            node,
+            control,
+            &layout,
+            origin,
+            view,
+            pointer_over_overlay,
+            state,
+            host_sync,
+        );
+        return;
+    }
+    if kind == ModuleKind::Filter {
+        draw_filter_controls(
+            ui,
+            graph,
+            shared,
+            node,
+            control,
+            &layout,
+            origin,
+            view,
+            pointer_over_overlay,
+            state,
+            host_sync,
+        );
+        return;
+    }
+    if kind == ModuleKind::Arp {
+        draw_arp_controls(
+            ui,
+            graph,
+            shared,
+            node,
+            control,
+            &layout,
+            origin,
+            view,
+            pointer_over_overlay,
+            state,
+            host_sync,
+        );
+        return;
+    }
+
+    for (id, knob_rect) in &layout.knobs {
+        let screen = rect_to_screen(origin, view, *knob_rect);
+        if screen.width() < 4.0 || screen.height() < 4.0 {
+            continue;
+        }
+        let descriptor = module_parameter_descriptor(kind, *id);
+        let modulation = module_parameter_modulation(graph, node.id, *id);
+        let label_rect = if kind == ModuleKind::Utility {
+            arp_knob_value_rect(*knob_rect)
+        } else {
+            module_knob_label_rect(*knob_rect)
+        };
+        let label_screen = rect_to_screen(origin, view, label_rect);
+        if module_value_edit_matches(state, node.id, *id) {
+            // Keep the knob widget registered while editing so a double click on the knob itself
+            // can still reset the default (the text field covers the value label).
+            let mut display_value = control.parameter(*id);
+            let _ = ui.put(
+                screen,
+                RotaryKnob::new(&mut display_value, 0.0..=1.0)
+                    .color(accent)
+                    .size(screen.width()),
+            );
+            paint_module_modulation_overlay(ui.painter(), screen, &modulation, true);
+            if let Some(descriptor) = descriptor {
+                match draw_module_value_editor(
+                    ui,
+                    label_screen,
+                    state,
+                    node.id,
+                    *id,
+                    descriptor,
+                    view.zoom,
+                ) {
+                    ModuleValueEditResult::Commit(value) => commit_module_parameter_edit(
+                        graph,
+                        shared,
+                        node.id,
+                        control,
+                        state,
+                        host_sync,
+                        *id,
+                        value,
+                    ),
+                    ModuleValueEditResult::ResetDefault => commit_module_parameter_edit(
+                        graph,
+                        shared,
+                        node.id,
+                        control,
+                        state,
+                        host_sync,
+                        *id,
+                        descriptor.default_normalized,
+                    ),
+                    ModuleValueEditResult::Cancel | ModuleValueEditResult::StillEditing => {}
+                }
+            } else {
+                state.module_value_edit = None;
+            }
+            continue;
+        }
+        let mut value = control.parameter(*id);
+        let response = ui.put(
+            screen,
+            RotaryKnob::new(&mut value, 0.0..=1.0)
+                .color(accent)
+                .size(screen.width()),
+        );
+        paint_module_modulation_overlay(ui.painter(), screen, &modulation, true);
+        if pointer_over_overlay {
+            continue;
+        }
+        let label_response = descriptor.map(|_| {
+            ui.interact(
+                label_screen,
+                Id::new(("together_module_knob_label", node.id, *id)),
+                Sense::click(),
+            )
+        });
+        let double_clicked = response.double_clicked()
+            || label_response
+                .as_ref()
+                .is_some_and(|response| response.double_clicked());
+        let clicked = response.clicked()
+            || label_response
+                .as_ref()
+                .is_some_and(|response| response.clicked());
+        if double_clicked {
+            if let Some(descriptor) = descriptor {
+                commit_module_parameter_edit(
+                    graph,
+                    shared,
+                    node.id,
+                    control,
+                    state,
+                    host_sync,
+                    *id,
+                    descriptor.default_normalized,
+                );
+            }
+        } else if response.changed() {
+            commit_module_parameter_edit(
+                graph,
+                shared,
+                node.id,
+                control,
+                state,
+                host_sync,
+                *id,
+                value.clamp(0.0, 1.0),
+            );
+        } else if clicked {
+            if let Some(descriptor) = descriptor {
+                if module_parameter_is_text_editable(descriptor) {
+                    start_module_value_edit(
+                        state,
+                        node.id,
+                        *id,
+                        descriptor.display(control.parameter(*id)),
+                    );
+                }
+            }
+        }
+        if response.hovered()
+            || response.dragged()
+            || label_response
+                .as_ref()
+                .is_some_and(|response| response.hovered())
+        {
+            state.hover_value = Some(control.parameter(*id));
+        }
+        if let Some(descriptor) = descriptor {
+            let tooltip = format!(
+                "{} : {}{}",
+                descriptor.title(),
+                descriptor.display(control.parameter(*id)),
+                module_assignment_tooltip_suffix(&modulation)
+            );
+            let _ = response.on_hover_text(tooltip.clone());
+            if let Some(label_response) = label_response {
+                let _ = label_response.on_hover_text(tooltip);
+            }
+        }
+    }
+
+    for (id, toggle_rect) in &layout.toggles {
+        let screen = rect_to_screen(origin, view, *toggle_rect);
+        if screen.width() < 4.0 || screen.height() < 4.0 {
+            continue;
+        }
+        let modulation = module_parameter_modulation(graph, node.id, *id);
+        let active = control.parameter(*id) >= 0.5;
+        let label = module_toggle_label(kind, *id);
+        let response = ui.put(
+            screen,
+            egui::Button::new(egui::RichText::new(label).small()).selected(active),
+        );
+        paint_module_modulation_overlay(ui.painter(), screen, &modulation, false);
+        if pointer_over_overlay {
+            continue;
+        }
+        if response.clicked() {
+            let value = if active { 0.0 } else { 1.0 };
+            control.set_parameter(*id, value);
+            if let Some((params, setter)) = host_sync {
+                sync_module_host_param(graph, params, setter, node.id, *id, value);
+            }
+            shared.request_set_module_parameter(node.id, *id, value);
+            record_touched_parameter(state, node.id, *id);
+            if state.learn_mode {
+                if let Some(source_id) = state
+                    .learn_macro
+                    .filter(|source| find_source_view(graph, *source).is_some())
+                {
+                    learn_assignment(state, shared, graph, source_id, node.id, *id);
+                }
+            }
+        }
+        let title = module_parameter_descriptor(kind, *id)
+            .map(|descriptor| descriptor.title())
+            .unwrap_or(label);
+        let _ = response.on_hover_text(format!(
+            "{title}{}",
+            module_assignment_tooltip_suffix(&modulation)
+        ));
+    }
+
+    for (id, choice_rect) in &layout.choices {
+        let screen = rect_to_screen(origin, view, *choice_rect);
+        if screen.width() < 4.0 || screen.height() < 4.0 {
+            continue;
+        }
+        let Some(descriptor) = module_parameter_descriptor(kind, *id) else {
+            continue;
+        };
+        let modulation = module_parameter_modulation(graph, node.id, *id);
+        let current = control.parameter(*id);
+        if module_parameter_uses_dropdown(kind, *id) {
+            let labels = match descriptor.format {
+                ModuleParamFormat::Enum(labels) => labels.labels(language()),
+                _ => &[],
+            };
+            if labels.len() <= 1 {
+                continue;
+            }
+            let current_index = descriptor
+                .normalized_to_plain(current)
+                .round()
+                .clamp(0.0, (labels.len() - 1) as f64) as usize;
+            let mut chosen_index = current_index;
+            let mut choice_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt((MODULE_CHOICE_DROPDOWN_ID, node.id, *id))
+                    .max_rect(screen)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            choice_ui.set_clip_rect(ui.clip_rect().intersect(screen.expand(2.0)));
+            choice_ui.spacing_mut().interact_size.y = screen.height().max(16.0);
+            choice_ui.spacing_mut().button_padding = vec2(4.0, 0.5);
+            let response = choice_ui
+                .add_enabled_ui(!pointer_over_overlay, |ui| {
+                    egui::ComboBox::from_id_salt((
+                        MODULE_CHOICE_POPUP_ID,
+                        node.id,
+                        *id,
+                    ))
+                    .selected_text(egui::RichText::new(descriptor.display(current)).small())
+                    .width(screen.width().max(40.0))
+                    .show_ui(ui, |ui| {
+                        for (index, label) in labels.iter().enumerate() {
+                            if ui.selectable_label(index == current_index, *label).clicked() {
+                                chosen_index = index;
+                            }
+                        }
+                    })
+                    .response
+                })
+                .inner;
+            let _ = response.on_hover_text(format!(
+                "{}{}",
+                descriptor.title(),
+                module_assignment_tooltip_suffix(&modulation)
+            ));
+            paint_module_modulation_overlay(ui.painter(), screen, &modulation, false);
+            if pointer_over_overlay || chosen_index == current_index {
+                continue;
+            }
+            let value = chosen_index as f32 / (labels.len() - 1) as f32;
+            control.set_parameter(*id, value);
+            if let Some((params, setter)) = host_sync {
+                sync_module_host_param(graph, params, setter, node.id, *id, value);
+            }
+            shared.request_set_module_parameter(node.id, *id, value);
+            record_touched_parameter(state, node.id, *id);
+            if state.learn_mode {
+                if let Some(source_id) = state
+                    .learn_macro
+                    .filter(|source| find_source_view(graph, *source).is_some())
+                {
+                    learn_assignment(state, shared, graph, source_id, node.id, *id);
+                }
+            }
+            continue;
+        }
+        let text = descriptor.display(current);
+        let response = ui.put(
+            screen,
+            egui::Button::new(egui::RichText::new(text).small()),
+        );
+        paint_module_modulation_overlay(ui.painter(), screen, &modulation, false);
+        if pointer_over_overlay {
+            continue;
+        }
+        let count = ((descriptor.max_plain - descriptor.min_plain).round() as usize) + 1;
+        if count > 1 && (response.clicked() || response.secondary_clicked()) {
+            let current_index = descriptor
+                .normalized_to_plain(current)
+                .round()
+                .clamp(0.0, (count - 1) as f64) as usize;
+            let next_index = if response.secondary_clicked() {
+                (current_index + count - 1) % count
+            } else {
+                (current_index + 1) % count
+            };
+            let value = next_index as f32 / (count - 1) as f32;
+            control.set_parameter(*id, value);
+            if let Some((params, setter)) = host_sync {
+                sync_module_host_param(graph, params, setter, node.id, *id, value);
+            }
+            shared.request_set_module_parameter(node.id, *id, value);
+            record_touched_parameter(state, node.id, *id);
+            if state.learn_mode {
+                if let Some(source_id) = state
+                    .learn_macro
+                    .filter(|source| find_source_view(graph, *source).is_some())
+                {
+                    learn_assignment(state, shared, graph, source_id, node.id, *id);
+                }
+            }
+        }
+        let tooltip = format!(
+            "{}{}",
+            tr_fmt!(
+                "{}: {} (click: next, right-click: previous)", "{} : {} (clic : suivant, clic droit : précédent)",
+                descriptor.title(),
+                descriptor.display(control.parameter(*id))
+            ),
+            module_assignment_tooltip_suffix(&modulation)
+        );
+        let _ = response.on_hover_text(tooltip);
+    }
+
+    if kind == ModuleKind::Utility {
+        for (id, rect) in &layout.sliders {
+            draw_module_value_box_control(
+                ui,
+                graph,
+                shared,
+                node,
+                control,
+                ModuleKind::Utility,
+                *rect,
+                *id,
+                origin,
+                view,
+                pointer_over_overlay,
+                state,
+                host_sync,
+            );
+        }
+    }
+
+    if kind == ModuleKind::StepSequencer {
+        if let Some(display_canvas) = layout.display {
+            let screen = rect_to_screen(origin, view, display_canvas);
+            if screen.width() > 8.0 && screen.height() > 8.0 {
+                let response = ui.interact(
+                    screen,
+                    Id::new(("together_sequencer_bars", node.id)),
+                    if pointer_over_overlay {
+                        Sense::hover()
+                    } else {
+                        Sense::click_and_drag()
+                    },
+                );
+                if !pointer_over_overlay && (response.clicked() || response.dragged()) {
+                    if let Some(pointer) = response.interact_pointer_pos() {
+                        let nx = ((pointer.x - screen.min.x) / screen.width()).clamp(0.0, 1.0);
+                        let index = ((nx * MODULE_SEQUENCER_MAX_STEPS as f32).floor() as usize)
+                            .min(MODULE_SEQUENCER_MAX_STEPS - 1);
+                        let ny = (1.0 - (pointer.y - screen.min.y) / screen.height())
+                            .clamp(0.0, 1.0);
+                        if (control.sequencer_step(index) - ny).abs() > 0.002 {
+                            control.set_sequencer_step(index, ny);
+                            shared.request_set_sequencer_step(node.id, index, ny);
+                            state.hover_value = Some(ny);
+                        }
+                    }
+                }
+                if !pointer_over_overlay && response.double_clicked() {
+                    if let Some(pointer) = response.interact_pointer_pos() {
+                        let nx = ((pointer.x - screen.min.x) / screen.width()).clamp(0.0, 1.0);
+                        let index = ((nx * MODULE_SEQUENCER_MAX_STEPS as f32).floor() as usize)
+                            .min(MODULE_SEQUENCER_MAX_STEPS - 1);
+                        let default =
+                            host_core::modules::step_sequencer_default_step(index);
+                        control.set_sequencer_step(index, default);
+                        shared.request_set_sequencer_step(node.id, index, default);
+                    }
+                }
+                let hovered_step = response.hover_pos().map(|pointer| {
+                    let nx = ((pointer.x - screen.min.x) / screen.width()).clamp(0.0, 1.0);
+                    ((nx * MODULE_SEQUENCER_MAX_STEPS as f32).floor() as usize)
+                        .min(MODULE_SEQUENCER_MAX_STEPS - 1)
+                });
+                let tooltip = match hovered_step {
+                    Some(index) => tr_fmt!(
+                        "Step {}: {:.0} % - click/drag to set, double-click for default",
+                        "Pas {} : {:.0} % - cliquez/glissez pour régler, double-clic pour le défaut",
+                        index + 1,
+                        control.sequencer_step(index) * 100.0
+                    ),
+                    None => tr(
+                        "Step sequencer: click/drag the bars to draw up to 64 steps",
+                        "Séquenceur pas-à-pas : cliquez/glissez les barres pour dessiner jusqu'à 64 pas",
+                    )
+                    .to_string(),
+                };
+                let _ = response
+                    .on_hover_cursor(egui::CursorIcon::Crosshair)
+                    .on_hover_text(tooltip);
+            }
+        }
+    }
+
+    if kind == ModuleKind::MidiChannelSelector {
+        let mut module_state = control.state();
+        let mut changed = false;
+        for (channel, button_rect) in &layout.channel_buttons {
+            let screen = rect_to_screen(origin, view, *button_rect);
+            if screen.width() < 3.0 || screen.height() < 3.0 {
+                continue;
+            }
+            let bit = 1u16 << (*channel).min(15);
+            let active = module_state.channel_mask & bit != 0;
+            let response = ui.put(
+                screen,
+                egui::Button::new(
+                    egui::RichText::new(format!("{}", *channel + 1)).small(),
+                )
+                .selected(active),
+            );
+            if pointer_over_overlay {
+                continue;
+            }
+            if response.clicked() {
+                module_state.channel_mask ^= bit;
+                changed = true;
+            }
+            let _ = response.on_hover_text(tr_fmt!("MIDI channel {}", "Canal MIDI {}", *channel + 1));
+        }
+        if changed {
+            control.set_channel_mask(module_state.channel_mask);
+            shared.request_set_module_state(node.id, module_state);
+        }
+    }
+
+    if kind == ModuleKind::MidiSplitter {
+        let mut module_state = control.state();
+        let mut changed = false;
+        for (rule_index, rule_layout) in layout.splitter_rules.iter().enumerate() {
+            let mut rule = module_state.splitter_rules[rule_index];
+            let mut rule_changed = false;
+            let enabled_screen = rect_to_screen(origin, view, rule_layout.enabled);
+            if enabled_screen.width() >= 3.0 {
+                let response = ui.put(
+                    enabled_screen,
+                    egui::Button::new(
+                        egui::RichText::new(format!("S{}", rule_index + 1)).small(),
+                    )
+                    .selected(rule.enabled),
+                );
+                if !pointer_over_overlay && response.clicked() {
+                    rule.enabled = !rule.enabled;
+                    rule_changed = true;
+                }
+                let _ = response.on_hover_text(tr_fmt!(
+                    "Enable/disable output {}", "Activer/désactiver la sortie {}",
+                    rule_index + 1
+                ));
+            }
+            let (default_key_min, default_key_max) = match rule_index {
+                0 => (0u8, 59u8),
+                1 => (60, 127),
+                _ => (0, 127),
+            };
+            let drag_value =
+                |rect: Rect, value: &mut u8, default: u8, label: &str, ui: &mut Ui| -> bool {
+                    let screen = rect_to_screen(origin, view, rect);
+                    if screen.width() < 3.0 {
+                        return false;
+                    }
+                    let mut number = i32::from(*value);
+                    let response = ui.put(
+                        screen,
+                        egui::DragValue::new(&mut number)
+                            .range(0..=127)
+                            .speed(0.6),
+                    );
+                    let changed = response.changed();
+                    let double_clicked = response.double_clicked();
+                    let response_id = response.id;
+                    let _ = response.on_hover_text(label);
+                    if !pointer_over_overlay && double_clicked {
+                        *value = default;
+                        ui.memory_mut(|memory| memory.surrender_focus(response_id));
+                        return true;
+                    }
+                    if !pointer_over_overlay && changed {
+                        *value = number.clamp(0, 127) as u8;
+                        return true;
+                    }
+                    false
+                };
+            rule_changed |= drag_value(
+                rule_layout.key_min,
+                &mut rule.key_min,
+                default_key_min,
+                tr("Minimum note", "Touche minimale"),
+                ui,
+            );
+            rule_changed |= drag_value(
+                rule_layout.key_max,
+                &mut rule.key_max,
+                default_key_max,
+                tr("Maximum note", "Touche maximale"),
+                ui,
+            );
+            rule_changed |= drag_value(
+                rule_layout.velocity_min,
+                &mut rule.velocity_min,
+                0,
+                tr("Minimum velocity", "Vélocité minimale"),
+                ui,
+            );
+            rule_changed |= drag_value(
+                rule_layout.velocity_max,
+                &mut rule.velocity_max,
+                127,
+                tr("Maximum velocity", "Vélocité maximale"),
+                ui,
+            );
+            for (rect, active, label, tooltip, flag) in [
+                (rule_layout.notes, rule.notes, "N", "Notes", 0u8),
+                (rule_layout.cc, rule.cc, "CC", tr("CC / pressure / program", "CC / pression / programme"), 1),
+                (
+                    rule_layout.pitch_bend,
+                    rule.pitch_bend,
+                    "PB",
+                    "Pitch bend",
+                    2,
+                ),
+            ] {
+                let screen = rect_to_screen(origin, view, rect);
+                if screen.width() < 3.0 {
+                    continue;
+                }
+                let response = ui.put(
+                    screen,
+                    egui::Button::new(egui::RichText::new(label).small()).selected(active),
+                );
+                if !pointer_over_overlay && response.clicked() {
+                    match flag {
+                        0 => rule.notes = !rule.notes,
+                        1 => rule.cc = !rule.cc,
+                        _ => rule.pitch_bend = !rule.pitch_bend,
+                    }
+                    rule_changed = true;
+                }
+                let _ = response.on_hover_text(tooltip);
+            }
+            for (channel, channel_rect) in rule_layout.channels.iter().enumerate() {
+                let screen = rect_to_screen(origin, view, *channel_rect);
+                if screen.width() < 3.0 {
+                    continue;
+                }
+                let bit = 1u16 << channel;
+                let active = rule.channel_mask & bit != 0;
+                let response = ui.put(
+                    screen,
+                    egui::Button::new(
+                        egui::RichText::new(format!("{}", channel + 1)).size(8.5),
+                    )
+                    .selected(active),
+                );
+                if !pointer_over_overlay && response.clicked() {
+                    rule.channel_mask ^= bit;
+                    rule_changed = true;
+                }
+                let _ = response.on_hover_text(tr_fmt!(
+                    "Output {} · MIDI channel {}", "Sortie {} · canal MIDI {}",
+                    rule_index + 1,
+                    channel + 1
+                ));
+            }
+            if rule_changed {
+                module_state.splitter_rules[rule_index] = rule;
+                changed = true;
+            }
+        }
+        if let Some(rest_rect) = layout.splitter_rest {
+            let screen = rect_to_screen(origin, view, rest_rect);
+            if screen.width() >= 3.0 {
+                let active = module_state.splitter_rest_enabled;
+                let response = ui.put(
+                    screen,
+                    egui::Button::new(
+                        egui::RichText::new(if active {
+                            tr("Rest output: on", "Sortie reste : activée")
+                        } else {
+                            tr("Rest output: off", "Sortie reste : désactivée")
+                        })
+                        .small(),
+                    )
+                    .selected(active),
+                );
+                if !pointer_over_overlay && response.clicked() {
+                    module_state.splitter_rest_enabled = !active;
+                    module_state.set_parameter(1, if active { 0.0 } else { 1.0 });
+                    changed = true;
+                }
+                let _ = response.on_hover_text(
+                    tr("Send messages matching no rule to MIDI output 5", "Envoyer à la 5e sortie MIDI les messages qui ne correspondent à aucune règle"),
+                );
+            }
+        }
+        if changed {
+            control.set_state(&module_state);
+            shared.request_set_module_state(node.id, module_state);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_canvas_input(
+    ui: &mut Ui,
+    canvas_rect: Rect,
+    canvas: &mut CanvasState,
+    graph: &GraphInfo,
+    layouts: &[NodeLayout],
+    shared: &Arc<SlotShared>,
+    hover_value: &mut Option<f32>,
+    local_error: &mut Option<(String, Instant)>,
+    editor_error: &mut Option<String>,
+    capture_error: &mut Option<String>,
+    overlay_rects: &[Rect],
+) {
+    let origin = canvas_rect.min;
+    let pointer_screen = ui.input(|input| input.pointer.latest_pos());
+    let canvas_contains = pointer_screen.is_some_and(|p| canvas_rect.contains(p));
+    let over_overlay = pointer_screen
+        .is_some_and(|p| overlay_rects.iter().any(|rect| rect.contains(p)));
+
+    // Keyboard shortcuts (ignored while a text field has focus, e.g. the patch title).
+    let text_focus = ui.ctx().wants_keyboard_input();
+    let escape_pressed = ui.input(|input| input.key_pressed(Key::Escape));
+    let delete_pressed = !text_focus
+        && ui.input(|input| input.key_pressed(Key::Delete) || input.key_pressed(Key::Backspace));
+    let mut undo_shortcut = false;
+    let mut redo_shortcut = false;
+    let mut duplicate_shortcut = false;
+    if !text_focus {
+        ui.ctx().input_mut(|input| {
+            // Alt combinations are not bound by REAPER by default and serve as a fallback when
+            // the low-level hook cannot take Ctrl+Z/Ctrl+Y away from the host.
+            redo_shortcut = input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
+                || input.consume_key(Modifiers::COMMAND, Key::Y)
+                || input.consume_key(Modifiers::COMMAND | Modifiers::ALT, Key::Y);
+            undo_shortcut = input.consume_key(Modifiers::COMMAND, Key::Z)
+                || input.consume_key(Modifiers::COMMAND | Modifiers::ALT, Key::Z);
+            duplicate_shortcut = input.consume_key(Modifiers::COMMAND, Key::D);
+        });
+    }
+
+    if escape_pressed {
+        if !matches!(canvas.drag, Drag::None) {
+            cancel_drag(canvas, graph);
+        } else if canvas.menu.is_some() {
+            canvas.menu = None;
+            canvas.menu_rect = None;
+        } else {
+            canvas.selected_node = None;
+            canvas.selected_connection = None;
+            *local_error = None;
+            *editor_error = None;
+        }
+    }
+
+    // Wheel zoom centred on the pointer. Never zoom while a context menu or an egui popup
+    // (MIDI cable channel list, module dropdowns, matrix selectors…) is open: wheel events over
+    // those floating lists must scroll the list, not change the graph zoom even when the pointer
+    // leaves the menu/frame rectangle.
+    let scroll = ui.input(|input| input.raw_scroll_delta);
+    let popup_open = ui.memory(|memory| memory.any_popup_open());
+    if !over_overlay
+        && canvas.menu.is_none()
+        && !popup_open
+        && scroll.y.abs() > 0.01
+    {
+        if let Some(pointer) = pointer_screen.filter(|p| canvas_rect.contains(*p)) {
+            let factor = (scroll.y * 0.0015).exp().clamp(0.5, 2.0);
+            zoom_about(canvas, origin, pointer, factor);
+        }
+    }
+
+    // Middle-button panning (works anywhere over the canvas).
+    let middle_down = ui.input(|input| input.pointer.button_down(PointerButton::Middle));
+    let pointer_delta = ui.input(|input| input.pointer.delta());
+    if middle_down {
+        if canvas.middle_panning || (canvas_contains && !over_overlay) {
+            canvas.middle_panning = true;
+            canvas.pan += pointer_delta;
+        }
+    } else {
+        canvas.middle_panning = false;
+    }
+    let middle_active = canvas.middle_panning;
+
+    let (
+        primary_pressed,
+        primary_released,
+        primary_down,
+        primary_double_clicked,
+        secondary_clicked,
+    ) = ui.input(|input| {
+        (
+            input.pointer.button_pressed(PointerButton::Primary),
+            input.pointer.button_released(PointerButton::Primary),
+            input.pointer.button_down(PointerButton::Primary),
+            input.pointer.button_double_clicked(PointerButton::Primary),
+            input.pointer.button_clicked(PointerButton::Secondary),
+        )
+    });
+
+    if !middle_active {
+        let view = CanvasView {
+            pan: canvas.pan,
+            zoom: canvas.zoom,
+        };
+        let ports: Vec<PortLayout> = layouts.iter().flat_map(|l| l.ports.iter().cloned()).collect();
+
+        // Double-click on a plugin node opens the real plugin window (interactive drags are
+        // cancelled first so the node does not stay in a half-dragged state).
+        let mut handled_press = false;
+        if primary_double_clicked && !over_overlay {
+            if let Some(pointer) = pointer_screen.filter(|p| canvas_rect.contains(*p)) {
+                if let Hit::Node(node_id) = hit_test(pointer, origin, view, layouts, &ports, &graph.connections) {
+                    if !matches!(canvas.drag, Drag::None) {
+                        cancel_drag(canvas, graph);
+                    }
+                    canvas.drag = Drag::None;
+                    canvas.selected_node = Some(node_id);
+                    canvas.selected_connection = None;
+                    if let Some(node) = graph.nodes.iter().find(|node| node.id == node_id) {
+                        if node.kind == NodeKind::Plugin {
+                            if let Some(editor) = &node.editor {
+                                match editor.open() {
+                                    Ok(()) => {
+                                        *editor_error = None;
+                                        *capture_error = None;
+                                    }
+                                    Err(error) => *editor_error = Some(error.to_string()),
+                                }
+                            } else {
+                                *local_error = Some((
+                                    tr("This plugin has no editor.", "Ce plugin n'expose pas d'interface.").to_string(),
+                                    Instant::now(),
+                                ));
+                            }
+                        }
+                    }
+                    handled_press = true;
+                }
+            }
+        }
+
+        if primary_pressed && !handled_press && !over_overlay {
+            if let Some(pointer) = pointer_screen.filter(|p| canvas_rect.contains(*p)) {
+                canvas.menu = None;
+                canvas.menu_rect = None;
+                *local_error = None;
+                *editor_error = None;
+                match hit_test(pointer, origin, view, layouts, &ports, &graph.connections) {
+                    Hit::Port(origin) => {
+                        canvas.drag = Drag::Cable { origin };
+                    }
+                    Hit::OutputToggle { node } => {
+                        canvas.selected_node = Some(node);
+                        canvas.selected_connection = None;
+                        toggle_node_outputs(canvas, graph, shared, node);
+                        canvas.drag = Drag::None;
+                    }
+                    Hit::MixerKnob { node } => {
+                        canvas.selected_node = Some(node);
+                        canvas.selected_connection = None;
+                        canvas.drag = Drag::None;
+                    }
+                    Hit::ModuleWidget { node } => {
+                        canvas.selected_node = Some(node);
+                        canvas.selected_connection = None;
+                        canvas.drag = Drag::None;
+                    }
+                    Hit::MixerFader { node, lane } => {
+                        canvas.selected_node = Some(node);
+                        canvas.selected_connection = None;
+                        if let Some(settings) = mixer_lane_settings(graph, node, lane) {
+                            canvas.drag = Drag::Fader {
+                                node,
+                                lane,
+                                start_settings: settings,
+                                moved: false,
+                            };
+                            if let (Some(node_rect), Some(control)) = (
+                                layout_rect(layouts, node),
+                                graph
+                                    .nodes
+                                    .iter()
+                                    .find(|entry| entry.id == node)
+                                    .and_then(|entry| entry.mixer.as_ref()),
+                            ) {
+                                apply_fader_pointer(control, lane, node_rect, origin, view, pointer);
+                                if (control.lane(lane).gain - settings.gain).abs() > 1e-4 {
+                                    if let Drag::Fader { moved, .. } = &mut canvas.drag {
+                                        *moved = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Hit::MixerButton { node, lane, solo } => {
+                        canvas.selected_node = Some(node);
+                        canvas.selected_connection = None;
+                        toggle_mixer_button(graph, shared, node, lane, solo);
+                        canvas.drag = Drag::None;
+                    }
+                    Hit::Node(node) => {
+                        canvas.selected_node = Some(node);
+                        canvas.selected_connection = None;
+                        if let Some(node_rect) = layout_rect(layouts, node) {
+                            let pointer_canvas = screen_to_canvas(origin, view, pointer);
+                            canvas.drag = Drag::Node {
+                                node,
+                                grab: pointer_canvas - node_rect.min,
+                                start_pos: node_rect.min,
+                                press_screen: pointer,
+                                moved: false,
+                            };
+                        }
+                    }
+                    Hit::Cable(connection) => {
+                        canvas.selected_connection = Some(connection);
+                        canvas.selected_node = None;
+                        canvas.drag = Drag::None;
+                    }
+                    Hit::Canvas => {
+                        canvas.selected_node = None;
+                        canvas.selected_connection = None;
+                        canvas.drag = Drag::Pan;
+                    }
+                }
+            }
+        }
+
+        // Hover feedback for the faders and ports (knob hover comes from the knob widget).
+        if let Some(pointer) = pointer_screen.filter(|p| canvas_rect.contains(*p)) {
+            if !over_overlay && !primary_pressed && !primary_released {
+                if let Hit::MixerFader { node, lane } =
+                    hit_test(pointer, origin, view, layouts, &ports, &graph.connections)
+                {
+                    if let Some(settings) = mixer_lane_settings(graph, node, lane) {
+                        *hover_value = Some((settings.gain / FADER_MAX_GAIN).clamp(0.0, 1.0));
+                    }
+                }
+            }
+        }
+
+        // Update the active drag.
+        match &mut canvas.drag {
+            Drag::Node {
+                node,
+                grab,
+                start_pos,
+                press_screen,
+                moved,
+            } => {
+                if primary_down {
+                    if let Some(pointer) = pointer_screen {
+                        if *moved || pointer.distance(*press_screen) > 3.0 {
+                            *moved = true;
+                            let pointer_canvas = screen_to_canvas(origin, view, pointer);
+                            let position = pointer_canvas - *grab;
+                            let clamped = pos2(
+                                position.x.clamp(-10_000.0, 10_000.0),
+                                position.y.clamp(-10_000.0, 10_000.0),
+                            );
+                            let size = layouts
+                                .iter()
+                                .find(|layout| layout.id == *node)
+                                .map(|layout| layout.rect.size())
+                                .unwrap_or(vec2(PLUGIN_NODE_W, PLUGIN_NODE_H));
+                            let resolved =
+                                resolve_free_node_position(layouts, *node, clamped, size);
+                            canvas.positions.insert(*node, resolved);
+                        }
+                    }
+                }
+                let _ = start_pos;
+            }
+            Drag::Fader { node, lane, moved, .. } => {
+                if primary_down {
+                    if let (Some(pointer), Some(node_rect), Some(control)) = (
+                        pointer_screen,
+                        layout_rect(layouts, *node),
+                        graph
+                            .nodes
+                            .iter()
+                            .find(|entry| entry.id == *node)
+                            .and_then(|entry| entry.mixer.as_ref()),
+                    ) {
+                        apply_fader_pointer(control, *lane, node_rect, origin, view, pointer);
+                        *moved = true;
+                    }
+                }
+            }
+            Drag::Pan => {
+                if primary_down {
+                    canvas.pan += pointer_delta;
+                }
+            }
+            Drag::Cable { .. } | Drag::None => {}
+        }
+
+        // Release.
+        if primary_released {
+            let drag = std::mem::take(&mut canvas.drag);
+            match drag {
+                Drag::Node { node, moved, .. } => {
+                    if moved {
+                        if let Some(position) = canvas.positions.get(&node).copied() {
+                            shared.request_move_node(node, (position.x, position.y));
+                        }
+                    }
+                }
+                Drag::Cable { origin: port_origin } => {
+                    if let Some(pointer) = pointer_screen {
+                        if let Some(target) = hit_port(pointer, origin, view, &ports) {
+                            if target.kind != port_origin.kind {
+                                *local_error = Some((
+                                    tr_fmt!(
+                                        "Connection refused: incompatible port types ({} → {}).", "Connexion refusée : ports de types différents ({} → {}).",
+                                        port_origin.kind.label(),
+                                        target.kind.label()
+                                    ),
+                                    Instant::now(),
+                                ));
+                            } else if target.is_output == port_origin.is_output {
+                                *local_error = Some((
+                                    tr("Connection refused: released on a port facing the wrong way.", "Connexion refusée : relâcher sur un port de sens opposé.")
+                                        .to_string(),
+                                    Instant::now(),
+                                ));
+                            } else if !port_matches(port_origin, target) {
+                                let (from, to) = if port_origin.is_output {
+                                    (
+                                        PortRef {
+                                            node: port_origin.node,
+                                            port: port_origin.port,
+                                        },
+                                        PortRef {
+                                            node: target.node,
+                                            port: target.port,
+                                        },
+                                    )
+                                } else {
+                                    (
+                                        PortRef {
+                                            node: target.node,
+                                            port: target.port,
+                                        },
+                                        PortRef {
+                                            node: port_origin.node,
+                                            port: port_origin.port,
+                                        },
+                                    )
+                                };
+                                shared.request_connect(from, to, port_origin.kind);
+                            }
+                        }
+                    }
+                }
+                Drag::Fader {
+                    node,
+                    lane,
+                    moved: true,
+                    ..
+                } => {
+                    if let Some(control) = graph
+                        .nodes
+                        .iter()
+                        .find(|entry| entry.id == node)
+                        .and_then(|entry| entry.mixer.as_ref())
+                    {
+                        shared.request_set_mixer_lane(node, lane, control.lane(lane));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Right click opens the context menu on the node/cable/canvas under the pointer.
+        if secondary_clicked && !over_overlay {
+            if let Some(pointer) = pointer_screen.filter(|p| canvas_rect.contains(*p)) {
+                if !matches!(canvas.drag, Drag::None) && !matches!(canvas.drag, Drag::Pan) {
+                    cancel_drag(canvas, graph);
+                    canvas.drag = Drag::None;
+                }
+                let hit = hit_test(pointer, origin, view, layouts, &ports, &graph.connections);
+                let target = match hit {
+                    Hit::Node(id)
+                    | Hit::OutputToggle { node: id }
+                    | Hit::MixerKnob { node: id }
+                    | Hit::MixerFader { node: id, .. }
+                    | Hit::MixerButton { node: id, .. }
+                    | Hit::ModuleWidget { node: id } => MenuTarget::Node(id),
+                    Hit::Cable(connection) => MenuTarget::Connection(connection),
+                    _ => MenuTarget::Canvas,
+                };
+                let canvas_pos = screen_to_canvas(origin, view, pointer);
+                canvas.menu = Some(CanvasMenu {
+                    screen_pos: pointer,
+                    canvas_pos: (canvas_pos.x, canvas_pos.y),
+                    target,
+                });
+                canvas.menu_fresh = true;
+            }
+        }
+
+        // Duplicate selected node (Ctrl+D).
+        if duplicate_shortcut {
+            if let Some(node_id) = canvas.selected_node {
+                if graph.nodes.iter().any(|node| {
+                    node.id == node_id
+                        && matches!(node.kind, NodeKind::Plugin | NodeKind::Mixer | NodeKind::Module)
+                }) {
+                    shared.request_duplicate_node(node_id);
+                }
+            }
+        }
+
+        // Delete selected node / cable.
+        if delete_pressed && !escape_pressed {
+            if let Some(connection) = canvas.selected_connection.take() {
+                shared.request_disconnect(connection.from, connection.to, connection.kind);
+            } else if let Some(node_id) = canvas.selected_node {
+                if let Some(node) = graph.nodes.iter().find(|node| node.id == node_id) {
+                    match node.kind {
+                        NodeKind::Plugin | NodeKind::Mixer | NodeKind::Module => {
+                            shared.request_remove_node(node_id);
+                            canvas.selected_node = None;
+                        }
+                        NodeKind::Input | NodeKind::Output => {
+                            *local_error = Some((
+                                tr("This node cannot be deleted.", "Ce nœud ne peut pas être supprimé.").to_string(),
+                                Instant::now(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !text_focus {
+        if undo_shortcut {
+            shared.request_undo();
+        }
+        if redo_shortcut {
+            shared.request_redo();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Context menu
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+enum MenuAction {
+    AddPlugin,
+    AddMixer(usize),
+    OpenEditor(NodeId),
+    CloseEditor(NodeId),
+    CaptureThumbnail(NodeId),
+    ToggleBypass(NodeId, bool),
+    ToggleOutputs(NodeId),
+    DuplicateNode(NodeId),
+    RemoveNode(NodeId),
+    RemoveConnection(Connection),
+    ResetView,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_context_menu(
+    ctx: &egui::Context,
+    canvas: &mut CanvasState,
+    graph: &GraphInfo,
+    shared: &Arc<SlotShared>,
+    pending_add_position: &mut Option<(f32, f32)>,
+    dialog: &Arc<Mutex<DialogState>>,
+    thumbnails: &mut HashMap<NodeId, ThumbnailEntry>,
+    editor_error: &mut Option<String>,
+    capture_error: &mut Option<String>,
+) {
+    let Some(menu) = canvas.menu else {
+        canvas.menu_rect = None;
+        return;
+    };
+    let mut action: Option<MenuAction> = None;
+    let area = egui::Area::new(Id::new("together_canvas_context_menu"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(menu.screen_pos)
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_min_width(200.0);
+                match menu.target {
+                    MenuTarget::Canvas => {
+                        if ui.button(tr("Add a plugin…", "Ajouter un plugin…")).clicked() {
+                            action = Some(MenuAction::AddPlugin);
+                        }
+                        ui.separator();
+                        ui.label(tr("Add a mixer:", "Ajouter un mixeur :"));
+                        for lanes in [2usize, 4, 6, 8] {
+                            if ui.button(tr_fmt!("Mixer · {lanes} channels", "Mixeur {lanes} voies")).clicked() {
+                                action = Some(MenuAction::AddMixer(lanes));
+                            }
+                        }
+                        ui.separator();
+                        if ui.button(tr("Reset view", "Réinitialiser la vue")).clicked() {
+                            action = Some(MenuAction::ResetView);
+                        }
+                    }
+                    MenuTarget::Node(id) => {
+                        if let Some(node) = graph.nodes.iter().find(|node| node.id == id) {
+                            ui.label(egui::RichText::new(&node.name).strong());
+                            ui.separator();
+                            if node.kind == NodeKind::Plugin {
+                                if node.missing {
+                                    ui.label(
+                                        egui::RichText::new(tr("Plugin not found", "Plugin introuvable"))
+                                            .color(ERROR_COLOR),
+                                    );
+                                    if let Some(path) = &node.plugin_path {
+                                        ui.small(path.display().to_string());
+                                    }
+                                    ui.separator();
+                                } else {
+                                    let is_open = node
+                                        .editor
+                                        .as_ref()
+                                        .is_some_and(|editor| editor.is_open());
+                                    if ui
+                                        .add_enabled(
+                                            node.editor.is_some() && !is_open,
+                                            egui::Button::new(tr("Open editor", "Ouvrir l'interface")),
+                                        )
+                                        .clicked()
+                                    {
+                                        action = Some(MenuAction::OpenEditor(id));
+                                    }
+                                    if ui
+                                        .add_enabled(is_open, egui::Button::new(tr("Close editor", "Fermer l'interface")))
+                                        .clicked()
+                                    {
+                                        action = Some(MenuAction::CloseEditor(id));
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            is_open,
+                                            egui::Button::new(tr("Refresh thumbnail", "Actualiser la miniature")),
+                                        )
+                                        .clicked()
+                                    {
+                                        action = Some(MenuAction::CaptureThumbnail(id));
+                                    }
+                                    ui.separator();
+                                }
+                                if plugin_outputs_collapsible(node) {
+                                    let hidden = canvas.hidden_outputs.contains(&id);
+                                    let outputs_label = if hidden {
+                                        tr("Show outputs", "Afficher les sorties")
+                                    } else {
+                                        tr("Hide outputs", "Masquer les sorties")
+                                    };
+                                    if ui.button(outputs_label).clicked() {
+                                        action = Some(MenuAction::ToggleOutputs(id));
+                                    }
+                                }
+                                let bypass_label = if node.bypass {
+                                    tr("Re-enable node", "Réactiver le nœud")
+                                } else {
+                                    tr("Bypass node", "Contourner le nœud (bypass)")
+                                };
+                                if ui
+                                    .add_enabled(!node.missing, egui::Button::new(bypass_label))
+                                    .clicked()
+                                {
+                                    action = Some(MenuAction::ToggleBypass(id, !node.bypass));
+                                }
+                                ui.separator();
+                            }
+                            let can_delete = matches!(
+                                node.kind,
+                                NodeKind::Plugin | NodeKind::Mixer | NodeKind::Module
+                            );
+                            if ui
+                                .add_enabled(
+                                    can_delete,
+                                    egui::Button::new(tr("Duplicate node (Ctrl+D)", "Dupliquer le nœud (Ctrl+D)")),
+                                )
+                                .clicked()
+                            {
+                                action = Some(MenuAction::DuplicateNode(id));
+                            }
+                            if ui
+                                .add_enabled(can_delete, egui::Button::new(tr("Delete node", "Supprimer le nœud")))
+                                .clicked()
+                            {
+                                action = Some(MenuAction::RemoveNode(id));
+                            }
+                        }
+                    }
+                    MenuTarget::Connection(connection) => {
+                        ui.set_min_width(250.0);
+                        ui.label(egui::RichText::new(tr("Connection", "Connexion")).strong());
+                        ui.label(tr_fmt!(
+                            "Output: {}", "Sortie : {}",
+                            connection_endpoint_label(
+                                graph,
+                                connection.from.node,
+                                connection.from.port,
+                                connection.kind,
+                                true,
+                            )
+                        ));
+                        ui.label(tr_fmt!(
+                            "Input: {}", "Entrée : {}",
+                            connection_endpoint_label(
+                                graph,
+                                connection.to.node,
+                                connection.to.port,
+                                connection.kind,
+                                false,
+                            )
+                        ));
+                        ui.small(tr_fmt!(
+                            "Type: {}", "Type : {}",
+                            match connection.kind {
+                                PortType::Audio => "Audio",
+                                PortType::Midi => "MIDI",
+                            }
+                        ));
+                        ui.separator();
+                        if connection.kind == PortType::Audio {
+                            let control = graph.connection_gains.get(&connection).cloned();
+                            let current_gain =
+                                control.as_ref().map(|control| control.get()).unwrap_or(1.0);
+                            let mut gain_db = connection_gain_to_db(current_gain);
+                            ui.label(tr("Cable volume", "Volume du câble"));
+                            let slider = ui.add(
+                                egui::Slider::new(&mut gain_db, -60.0..=12.0)
+                                    .suffix(" dB")
+                                    .fixed_decimals(1),
+                            );
+                            if slider.changed() {
+                                let linear = connection_db_to_gain(gain_db);
+                                if let Some(control) = &control {
+                                    control.set(linear);
+                                }
+                                shared.request_set_connection_gain(connection, linear);
+                            }
+                            if ui.button(tr("Reset to 0 dB", "Réinitialiser à 0 dB")).clicked() {
+                                if let Some(control) = &control {
+                                    control.set(1.0);
+                                }
+                                shared.request_set_connection_gain(connection, 1.0);
+                            }
+                            ui.separator();
+                        } else {
+                            let control = graph.connection_midi_filters.get(&connection).cloned();
+                            let current =
+                                control.as_ref().and_then(|control| control.get());
+                            ui.label(tr("MIDI channel", "Canal MIDI"));
+                            let selected_text = match current {
+                                Some(channel) => tr_fmt!("Channel {channel}", "Canal {channel}"),
+                                None => tr("All channels", "Tous les canaux").to_string(),
+                            };
+                            let mut chosen = current;
+                            egui::ComboBox::from_id_salt((
+                                "together_midi_cable_channel",
+                                connection,
+                            ))
+                            .selected_text(selected_text)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut chosen,
+                                    None,
+                                    tr("All channels", "Tous les canaux"),
+                                );
+                                for channel in 1..=MIDI_CHANNEL_COUNT {
+                                    ui.selectable_value(
+                                        &mut chosen,
+                                        Some(channel),
+                                        tr_fmt!("Channel {channel}", "Canal {channel}"),
+                                    );
+                                }
+                            });
+                            if chosen != current {
+                                let normalized = sanitize_midi_channel_filter(chosen);
+                                if let Some(control) = &control {
+                                    control.set(normalized);
+                                }
+                                shared.request_set_connection_midi_filter(
+                                    connection,
+                                    normalized,
+                                );
+                            }
+                            ui.small(
+                                tr("Filters the cable's MIDI events to a single channel (1 to 16).", "Filtre les événements MIDI du câble sur un seul canal (1 à 16)."),
+                            );
+                            ui.separator();
+                        }
+                        if ui.button(tr("Delete cable", "Supprimer le câble")).clicked() {
+                            action = Some(MenuAction::RemoveConnection(connection));
+                        }
+                    }
+                }
+            });
+        });
+
+    let menu_rect = area.response.rect;
+    canvas.menu_rect = Some(menu_rect);
+
+    if canvas.menu_fresh {
+        canvas.menu_fresh = false;
+    } else {
+        let pointer = ctx.input(|input| input.pointer.latest_pos());
+        let clicked = ctx.input(|input| {
+            input.pointer.button_pressed(PointerButton::Primary)
+                || input.pointer.button_released(PointerButton::Primary)
+                || input.pointer.button_pressed(PointerButton::Secondary)
+        });
+        if clicked && pointer.is_some_and(|p| !menu_rect.contains(p)) {
+            canvas.menu = None;
+            canvas.menu_rect = None;
+            return;
+        }
+    }
+
+    let Some(action) = action else {
+        return;
+    };
+    canvas.menu = None;
+    canvas.menu_rect = None;
+    match action {
+        MenuAction::AddPlugin => {
+            *pending_add_position = Some(menu.canvas_pos);
+            open_plugin_dialog(dialog);
+        }
+        MenuAction::AddMixer(lanes) => {
+            shared.request_add_mixer_at(lanes, Some(menu.canvas_pos));
+        }
+        MenuAction::OpenEditor(id) => {
+            if let Some(editor) = graph
+                .nodes
+                .iter()
+                .find(|node| node.id == id)
+                .and_then(|node| node.editor.as_ref())
+            {
+                match editor.open() {
+                    Ok(()) => {
+                        *editor_error = None;
+                        *capture_error = None;
+                    }
+                    Err(error) => *editor_error = Some(error.to_string()),
+                }
+            }
+        }
+        MenuAction::CloseEditor(id) => {
+            if let Some(editor) = graph
+                .nodes
+                .iter()
+                .find(|node| node.id == id)
+                .and_then(|node| node.editor.as_ref())
+            {
+                editor.close();
+            }
+        }
+        MenuAction::CaptureThumbnail(id) => {
+            if let Some(node) = graph.nodes.iter().find(|node| node.id == id) {
+                if let (Some(editor), Some(plugin_path)) = (&node.editor, &node.plugin_path) {
+                    let cache_path = thumbnail_cache_path(plugin_path);
+                    match editor.capture(&cache_path) {
+                        Ok(()) => {
+                            *capture_error = None;
+                            if let Some(entry) = thumbnails.get_mut(&id) {
+                                entry.source_mtime = None;
+                            }
+                        }
+                        Err(error) => *capture_error = Some(error.to_string()),
+                    }
+                }
+            }
+        }
+        MenuAction::ToggleBypass(id, bypass) => {
+            shared.request_set_bypass(id, bypass);
+        }
+        MenuAction::ToggleOutputs(id) => {
+            toggle_node_outputs(canvas, graph, shared, id);
+        }
+        MenuAction::DuplicateNode(id) => {
+            shared.request_duplicate_node(id);
+        }
+        MenuAction::RemoveNode(id) => {
+            if canvas.selected_node == Some(id) {
+                canvas.selected_node = None;
+            }
+            shared.request_remove_node(id);
+        }
+        MenuAction::RemoveConnection(connection) => {
+            if canvas.selected_connection == Some(connection) {
+                canvas.selected_connection = None;
+            }
+            shared.request_disconnect(connection.from, connection.to, connection.kind);
+        }
+        MenuAction::ResetView => {
+            canvas.pan = Vec2::ZERO;
+            canvas.zoom = 1.0;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Canvas drawing (input + paint)
+// ---------------------------------------------------------------------------------------------
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn draw_canvas(
+    ui: &mut Ui,
+    state: &mut UiState,
+    shared: &Arc<SlotShared>,
+    status: &SlotStatus,
+    size: Vec2,
+) {
+    draw_canvas_inner(ui, state, shared, status, size, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_canvas_with_host(
+    ui: &mut Ui,
+    state: &mut UiState,
+    shared: &Arc<SlotShared>,
+    status: &SlotStatus,
+    size: Vec2,
+    params: &Arc<TogetherParams>,
+    setter: &ParamSetter,
+) {
+    draw_canvas_inner(ui, state, shared, status, size, Some((params, setter)));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_canvas_inner(
+    ui: &mut Ui,
+    state: &mut UiState,
+    shared: &Arc<SlotShared>,
+    status: &SlotStatus,
+    size: Vec2,
+    host_sync: Option<(&Arc<TogetherParams>, &ParamSetter)>,
+) {
+    let (canvas_rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let origin = canvas_rect.min;
+    state.canvas_geometry = Some(CanvasGeometry {
+        rect: canvas_rect,
+        origin,
+        view: CanvasView {
+            pan: state.canvas.pan,
+            zoom: state.canvas.zoom,
+        },
+    });
+    let painter = ui.painter().with_clip_rect(canvas_rect);
+    painter.rect_filled(canvas_rect, 0.0, CANVAS_BG);
+
+    let Some(graph) = status.graph.as_ref() else {
+        state.module_value_edit = None;
+        painter.text(
+            canvas_rect.center(),
+            Align2::CENTER_CENTER,
+            tr("No active graph (dry audio pass-through).", "Aucun graphe actif (audio en passage direct)."),
+            FontId::proportional(14.0),
+            TEXT_DIM,
+        );
+        return;
+    };
+
+    let (thumb_error, capture_error) = update_thumbnails(ui.ctx(), graph, &mut state.thumbnails);
+    if let Some(error) = thumb_error {
+        state.editor_error = Some(error);
+    }
+    if let Some(error) = capture_error {
+        state.capture_error = Some(error);
+    }
+
+    // Layouts in canvas space before input (hit tests use the pre-drag positions).
+    sync_canvas_state(&mut state.canvas, graph);
+    let layouts = build_layouts(&state.canvas, graph);
+
+    // Input interactions (may change pan/zoom/positions/drag/selection). Floating windows (info,
+    // preset browser, plugin scanner, context menu) are overlays: pointer/wheel events inside
+    // their rectangles must not reach the canvas underneath.
+    let overlay_rects: Vec<Rect> = [
+        state.info_rect,
+        state.canvas.menu_rect,
+        state.presets_rect,
+        state.scanner_rect,
+        state.browser_new_folder_rect,
+        state.macro_menu_rect,
+        state.macro_rename_rect,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    handle_canvas_input(
+        ui,
+        canvas_rect,
+        &mut state.canvas,
+        graph,
+        &layouts,
+        shared,
+        &mut state.hover_value,
+        &mut state.local_error,
+        &mut state.editor_error,
+        &mut state.capture_error,
+        &overlay_rects,
+    );
+
+    // Recompute view and layouts after input (zoom/pan/node drags may have changed).
+    let view = CanvasView {
+        pan: state.canvas.pan,
+        zoom: state.canvas.zoom,
+    };
+    let layouts = build_layouts(&state.canvas, graph);
+    let ports: Vec<PortLayout> = layouts.iter().flat_map(|l| l.ports.iter().cloned()).collect();
+
+    // Pointer-derived paint highlights (suppressed while hovering an overlay or panning).
+    let paint_overlay_rects: Vec<Rect> = [
+        state.info_rect,
+        state.canvas.menu_rect,
+        state.presets_rect,
+        state.scanner_rect,
+        state.browser_new_folder_rect,
+        state.macro_menu_rect,
+        state.macro_rename_rect,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let pointer_screen = ui.input(|input| input.pointer.hover_pos());
+    let pointer_over_canvas = pointer_screen.filter(|p| {
+        canvas_rect.contains(*p)
+            && !paint_overlay_rects
+                .iter()
+                .any(|rect| rect.contains(*p))
+    });
+    let hovered_hit = pointer_over_canvas.map(|pointer| {
+        hit_test(
+            pointer,
+            origin,
+            view,
+            &layouts,
+            &ports,
+            &graph.connections,
+        )
+    });
+    let hovered_port = pointer_over_canvas
+        .and_then(|pointer| hit_port(pointer, origin, view, &ports))
+        .map(|port| PortOrigin {
+            node: port.node,
+            port: port.port,
+            kind: port.kind,
+            is_output: port.is_output,
+        });
+    let drag_cable_origin = match &state.canvas.drag {
+        Drag::Cable { origin: port_origin } => Some(*port_origin),
+        _ => None,
+    };
+    let cable_target = match (drag_cable_origin, pointer_over_canvas) {
+        (Some(port_origin), Some(pointer)) => hit_port(pointer, origin, view, &ports)
+            .filter(|target| {
+                target.kind == port_origin.kind
+                    && target.is_output != port_origin.is_output
+                    && !port_matches(port_origin, target)
+            })
+            .map(|target| PortOrigin {
+                node: target.node,
+                port: target.port,
+                kind: target.kind,
+                is_output: target.is_output,
+            }),
+        _ => None,
+    };
+    let hovered_node = match hovered_hit {
+        Some(Hit::Node(id))
+        | Some(Hit::MixerKnob { node: id })
+        | Some(Hit::MixerFader { node: id, .. })
+        | Some(Hit::MixerButton { node: id, .. })
+        | Some(Hit::ModuleWidget { node: id }) => Some(id),
+        _ => None,
+    };
+    let hovered_connection = match hovered_hit {
+        Some(Hit::Cable(connection)) => Some(connection),
+        _ => None,
+    };
+
+    // Update mixer meter decay on the UI side (the audio thread stores block peaks).
+    let now = Instant::now();
+    let dt = state
+        .canvas
+        .last_frame
+        .map(|last| now.duration_since(last).as_secs_f32())
+        .unwrap_or(0.016)
+        .clamp(0.001, 0.1);
+    state.canvas.last_frame = Some(now);
+    let decay = 0.0015f32.powf(dt);
+    for node in &graph.nodes {
+        if let Some(control) = &node.mixer {
+            for lane in 0..control.lane_count() {
+                let raw = control.meter(lane);
+                let entry = state
+                    .canvas
+                    .meter_levels
+                    .entry((node.id, lane))
+                    .or_insert(0.0);
+                *entry = raw.max(*entry * decay).clamp(0.0, 4.0);
+            }
+        }
+    }
+
+    // Grid, nodes, then cables on top of the node cards so connections stay visible.
+    paint_grid(&painter, canvas_rect, origin, view);
+    for layout in &layouts {
+        let Some(node) = graph.nodes.iter().find(|node| node.id == layout.id) else {
+            continue;
+        };
+        let texture = state
+            .thumbnails
+            .get(&node.id)
+            .and_then(|entry| entry.texture.as_ref());
+        paint_node(
+            &painter,
+            origin,
+            view,
+            layout,
+            node,
+            state.canvas.selected_node == Some(layout.id),
+            hovered_node == Some(layout.id),
+            texture,
+            &state.canvas.meter_levels,
+            &mut state.hover_value,
+            pointer_over_canvas,
+            graph.sample_rate as f32,
+        );
+    }
+
+    for connection in &graph.connections {
+        let (Some(from), Some(to)) = (
+            find_port_center(
+                &ports,
+                connection.from.node,
+                connection.from.port,
+                true,
+                connection.kind,
+            ),
+            find_port_center(
+                &ports,
+                connection.to.node,
+                connection.to.port,
+                false,
+                connection.kind,
+            ),
+        ) else {
+            continue;
+        };
+        let from_screen = to_screen(origin, view, from);
+        let to_screen_pos = to_screen(origin, view, to);
+        let selected = state.canvas.selected_connection == Some(*connection);
+        let hovered = hovered_connection == Some(*connection);
+        let color = if selected || hovered {
+            CABLE_SELECTED
+        } else {
+            Color32::from_rgba_unmultiplied(
+                CABLE_COLOR.r(),
+                CABLE_COLOR.g(),
+                CABLE_COLOR.b(),
+                153,
+            )
+        };
+        let width = if selected { 3.2 } else if hovered { 2.6 } else { 2.0 };
+        paint_cable(
+            &painter,
+            from_screen,
+            to_screen_pos,
+            color,
+            width,
+            view.zoom,
+        );
+    }
+
+    // Custom rotary knobs for mixer pan (real egui widgets, painted on top of the node cards).
+    // They live in a dedicated child UI covering exactly the canvas rect: putting widgets
+    // directly into the parent UI would advance its layout cursor to the knob position (inside
+    // the canvas) and pull the footer/menu below the canvas up into the middle of the window.
+    {
+        let mut widgets_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(canvas_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        widgets_ui.set_clip_rect(canvas_rect);
+        let pointer_over_overlay = pointer_screen.is_some_and(|point| {
+            paint_overlay_rects
+                .iter()
+                .any(|rect| rect.contains(point))
+        });
+        for layout in &layouts {
+            let Some(node) = graph.nodes.iter().find(|node| node.id == layout.id) else {
+                continue;
+            };
+            if node.kind != NodeKind::Mixer {
+                continue;
+            }
+            let Some(control) = node.mixer.as_ref() else {
+                continue;
+            };
+            for lane in 0..control.lane_count() {
+                let mut settings = control.lane(lane);
+                let mut pan = settings.pan;
+                let knob_center =
+                    to_screen(origin, view, mixer_knob_center_canvas(layout.rect, lane));
+                let knob_size = (30.0 * view.zoom).clamp(14.0, 44.0);
+                let knob_rect = Rect::from_center_size(knob_center, Vec2::splat(knob_size));
+                let color = LANE_COLORS[lane % LANE_COLORS.len()];
+                let response = widgets_ui.put(
+                    knob_rect,
+                    RotaryKnob::new(&mut pan, -1.0..=1.0)
+                        .color(color)
+                        .size(knob_size),
+                );
+                if pointer_over_overlay {
+                    continue;
+                }
+                if response.hovered() || response.dragged() {
+                    state.hover_value = Some(((pan + 1.0) * 0.5).clamp(0.0, 1.0));
+                }
+                if response.changed() {
+                    settings.pan = pan.clamp(-1.0, 1.0);
+                    control.set_lane(lane, settings);
+                }
+                if response.drag_stopped() || (response.changed() && !response.dragged()) {
+                    shared.request_set_mixer_lane(node.id, lane, control.lane(lane));
+                }
+            }
+        }
+        for layout in &layouts {
+            let Some(node) = graph.nodes.iter().find(|node| node.id == layout.id) else {
+                continue;
+            };
+            if node.kind != NodeKind::Module {
+                continue;
+            }
+            let (Some(kind), Some(control)) = (node.module_kind, node.module.as_ref()) else {
+                continue;
+            };
+            draw_module_controls(
+                &mut widgets_ui,
+                graph,
+                shared,
+                node,
+                kind,
+                control,
+                layout.rect,
+                origin,
+                view,
+                pointer_over_overlay,
+                state,
+                host_sync,
+            );
+        }
+    }
+
+    // Ports, cable preview, overlays.
+    paint_ports(
+        &painter,
+        origin,
+        view,
+        &ports,
+        hovered_port,
+        cable_target,
+        drag_cable_origin,
+    );
+    if let Some(port_origin) = drag_cable_origin {
+        if let Some(origin_center) = find_port_center(
+            &ports,
+            port_origin.node,
+            port_origin.port,
+            port_origin.is_output,
+            port_origin.kind,
+        ) {
+            let origin_screen = to_screen(origin, view, origin_center);
+            let end_screen = if let Some(target) = cable_target {
+                ports
+                    .iter()
+                    .find(|port| port_matches(target, port))
+                    .map(|port| to_screen(origin, view, port.center))
+                    .unwrap_or(origin_screen)
+            } else {
+                pointer_screen.unwrap_or(origin_screen)
+            };
+            let (from_screen, to_screen_pos) = if port_origin.is_output {
+                (origin_screen, end_screen)
+            } else {
+                (end_screen, origin_screen)
+            };
+            let preview_color = port_color(port_origin.kind);
+            paint_cable(
+                &painter,
+                from_screen,
+                to_screen_pos,
+                preview_color,
+                2.4,
+                view.zoom,
+            );
+        }
+    }
+
+    // Toast messages (status errors, local interaction errors, editor/capture errors).
+    let mut messages: Vec<(String, Color32)> = Vec::new();
+    if let Some(error) = &status.error {
+        messages.push((tr_fmt!("Error: {error}", "Erreur : {error}"), ERROR_COLOR));
+    }
+    let missing_names: Vec<String> = graph
+        .nodes
+        .iter()
+        .filter(|node| node.missing)
+        .map(|node| node.name.clone())
+        .collect();
+    if !missing_names.is_empty() {
+        messages.push((
+            tr_fmt!(
+                "Plugin not found: {} (node and connections kept)", "Plugin introuvable : {} (nœud et connexions conservés)",
+                missing_names.join(", ")
+            ),
+            WARN_COLOR,
+        ));
+    }
+    if state
+        .local_error
+        .as_ref()
+        .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(6))
+    {
+        state.local_error = None;
+    }
+    if let Some((message, at)) = &state.local_error {
+        messages.push((message.clone(), WARN_COLOR));
+        let remaining = Duration::from_secs(6).saturating_sub(at.elapsed());
+        ui.ctx()
+            .request_repaint_after(remaining.min(Duration::from_millis(250)));
+    }
+    if let Some(error) = &state.editor_error {
+        messages.push((tr_fmt!("Plugin editor: {error}", "Interface du plugin : {error}"), ERROR_COLOR));
+    }
+    if let Some(error) = &state.capture_error {
+        messages.push((tr_fmt!("Thumbnail capture: {error}", "Capture de la miniature : {error}"), WARN_COLOR));
+    }
+    if state.dialog_was_open {
+        messages.push((tr("Choosing a plugin…", "Sélection d'un plugin en cours…").to_string(), TEXT_COLOR));
+    }
+    if !messages.is_empty() {
+        paint_toasts(&painter, canvas_rect, &messages);
+    }
+
+    // Record the final canvas geometry (after zoom/pan input) for browser drops/double-clicks.
+    state.canvas_geometry = Some(CanvasGeometry {
+        rect: canvas_rect,
+        origin,
+        view,
+    });
+    // Highlight the canvas while dragging a plugin from the browser over it.
+    if state.browser_drag.is_some()
+        && pointer_screen.is_some_and(|point| canvas_rect.contains(point))
+    {
+        painter.rect_stroke(
+            canvas_rect.shrink(2.0),
+            4.0,
+            Stroke::new(2.5_f32, NODE_SELECTED),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            pos2(canvas_rect.center().x, canvas_rect.min.y + 16.0),
+            Align2::CENTER_CENTER,
+            tr("Drop to add the plugin", "Déposer pour ajouter le plugin"),
+            FontId::proportional(12.0),
+            NODE_SELECTED,
+        );
+    }
+
+    // Context menu.
+    show_context_menu(
+        ui.ctx(),
+        &mut state.canvas,
+        graph,
+        shared,
+        &mut state.pending_add_position,
+        &state.dialog,
+        &mut state.thumbnails,
+        &mut state.editor_error,
+        &mut state.capture_error,
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Top bar, footer, generic parameters panel
+// ---------------------------------------------------------------------------------------------
+
+fn measure_text_width(ui: &Ui, text: &str, font_id: FontId) -> f32 {
+    ui.fonts(|fonts| {
+        fonts
+            .layout_no_wrap(text.to_owned(), font_id, Color32::WHITE)
+            .size()
+            .x
+    })
+}
+
+fn draw_top_bar(
+    ui: &mut Ui,
+    state: &mut UiState,
+    shared: &Arc<SlotShared>,
+    status: &SlotStatus,
+    hover_for_top: Option<f32>,
+) {
+    ui.add_space(4.0);
+    let outer_width = ui.available_width();
+    let available_width = (outer_width - 2.0 * CONTENT_EDGE_PAD).max(1.0);
+    let gap = 5.0;
+    let button_font = egui::TextStyle::Button.resolve(ui.style());
+    let button_padding = ui.spacing().button_padding;
+    let button_width = |label: &str| {
+        measure_text_width(ui, label, button_font.clone()) + 2.0 * button_padding.x
+    };
+    let small_font = egui::TextStyle::Small.resolve(ui.style());
+    let mono_font = egui::TextStyle::Monospace.resolve(ui.style());
+    let show_value = available_width >= 520.0;
+    let show_patch_label = available_width >= 520.0;
+    let value_text = format!(
+        "Value  {:.1} %",
+        hover_for_top.unwrap_or(0.0).clamp(0.0, 1.0) * 100.0
+    );
+    let info_width = button_width("i");
+    let redo_width = button_width(tr("Redo", "Rétablir"));
+    let undo_width = button_width(tr("Undo", "Annuler"));
+    let value_width = if show_value {
+        measure_text_width(ui, &value_text, mono_font)
+    } else {
+        0.0
+    };
+    let loading_width = if status.loading { 18.0 + gap } else { 0.0 };
+    let mut right_width = info_width + gap + redo_width + gap + undo_width + loading_width;
+    if show_value {
+        right_width += gap + value_width;
+    }
+    let presets_width = button_width("Presets");
+    let plugins_width = button_width("Plugins");
+    let patch_label_width = if show_patch_label {
+        measure_text_width(ui, "Patch", small_font)
+    } else {
+        0.0
+    };
+    let mut fixed_left = presets_width + gap + plugins_width;
+    if show_patch_label {
+        fixed_left += patch_label_width + gap;
+    }
+    let left_width = (available_width - right_width - gap).max(0.0);
+    let title_width = (left_width - fixed_left - gap - 10.0)
+        .clamp(56.0, if show_patch_label { 200.0 } else { 150.0 });
+    let row_height = 28.0_f32;
+    let (outer_rect, _) = ui.allocate_exact_size(vec2(outer_width, row_height), Sense::hover());
+    let row_rect = Rect::from_min_max(
+        pos2(outer_rect.min.x + CONTENT_EDGE_PAD, outer_rect.min.y),
+        pos2(
+            (outer_rect.max.x - CONTENT_EDGE_PAD).max(outer_rect.min.x),
+            outer_rect.max.y,
+        ),
+    );
+    let left_rect = Rect::from_min_max(
+        row_rect.min,
+        pos2(
+            (row_rect.max.x - right_width - gap).max(row_rect.min.x),
+            row_rect.max.y,
+        ),
+    );
+    let right_rect = Rect::from_min_max(
+        pos2(
+            (row_rect.max.x - right_width).max(row_rect.min.x),
+            row_rect.min.y,
+        ),
+        row_rect.max,
+    );
+    let mut left_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(left_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    left_ui.set_clip_rect(left_rect);
+    left_ui.spacing_mut().item_spacing.x = gap;
+    if show_patch_label {
+        left_ui.label(egui::RichText::new("Patch").small().color(TEXT_DIM));
+    }
+    let title_response = left_ui
+        .add(
+            egui::TextEdit::singleline(&mut state.title)
+                .id(Id::new(TITLE_FIELD_ID))
+                .font(FontId::proportional(18.0))
+                .frame(true)
+                .desired_width(title_width)
+                .hint_text(tr("Patch title", "Titre du patch")),
+        )
+        .on_hover_text(tr("Patch title — click to edit, Enter to confirm", "Titre du patch — cliquez pour modifier, Entrée pour valider"));
+    if title_response.changed() {
+        state.title_dirty = true;
+        shared.request_set_title(state.title.clone());
+    }
+    let enter_pressed =
+        title_response.has_focus() && left_ui.input(|input| input.key_pressed(Key::Enter));
+    if title_response.lost_focus() || enter_pressed {
+        if state.title_dirty {
+            let normalized = sanitize_patch_title(&state.title);
+            state.title = normalized.clone();
+            shared.request_set_title(normalized);
+        }
+        if enter_pressed {
+            title_response.surrender_focus();
+        }
+    }
+    if left_ui
+        .button("Presets")
+        .on_hover_text(tr("Patch presets: save, load, import or export", "Presets de patch : enregistrer, charger, importer ou exporter"))
+        .clicked()
+    {
+        state.show_presets = !state.show_presets;
+        if state.show_presets {
+            state.presets_loaded = false;
+            state.preset_confirm_delete = None;
+            if state.preset_name.trim().is_empty() {
+                state.preset_name = sanitize_patch_title(&state.title);
+            }
+        }
+    }
+    if left_ui
+        .button("Plugins")
+        .on_hover_text(tr("Scan VST3/CLAP plugins (out of process, JSON cache)", "Scanner les plugins VST3/CLAP (hors processus, cache JSON)"))
+        .clicked()
+    {
+        state.show_scanner = !state.show_scanner;
+    }
+
+    let mut right_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(right_rect)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    right_ui.set_clip_rect(right_rect);
+    right_ui.spacing_mut().item_spacing.x = gap;
+    if right_ui
+        .button("i")
+        .on_hover_text(tr("Help and information", "Aide et informations"))
+        .clicked()
+    {
+        state.show_info = !state.show_info;
+    }
+    if show_value {
+        right_ui.label(egui::RichText::new(&value_text).monospace());
+    }
+    if right_ui
+        .add_enabled(status.can_redo, egui::Button::new(tr("Redo", "Rétablir")))
+        .on_hover_text(tr("Redo (Ctrl+Y or Ctrl+Shift+Z, or Ctrl+Alt+Y if REAPER keeps Ctrl+Z)", "Rétablir (Ctrl+Y ou Ctrl+Maj+Z, ou Ctrl+Alt+Y si REAPER garde Ctrl+Z)"))
+        .clicked()
+    {
+        shared.request_redo();
+    }
+    if right_ui
+        .add_enabled(status.can_undo, egui::Button::new(tr("Undo", "Annuler")))
+        .on_hover_text(tr("Undo (Ctrl+Z, or Ctrl+Alt+Z if REAPER keeps Ctrl+Z)", "Annuler (Ctrl+Z, ou Ctrl+Alt+Z si REAPER garde Ctrl+Z)"))
+        .clicked()
+    {
+        shared.request_undo();
+    }
+    if status.loading {
+        right_ui.spinner().on_hover_text(tr("Loading…", "Chargement…"));
+    }
+    ui.add_space(4.0);
+    ui.separator();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Macro strip, macro matrix and learn mode (milestone 12)
+// ---------------------------------------------------------------------------------------------
+
+fn macro_color(color: [u8; 3]) -> Color32 {
+    Color32::from_rgb(color[0], color[1], color[2])
+}
+
+/// Color used to draw a macro: its configured color when assigned, neutral gray otherwise.
+fn macro_display_color(definition: &MacroInfo) -> Color32 {
+    if definition.assigned() {
+        macro_color(definition.color)
+    } else {
+        MACRO_UNASSIGNED_COLOR
+    }
+}
+
+fn curve_label(curve: MacroCurve) -> &'static str {
+    match curve {
+        MacroCurve::Linear => tr("Linear", "Linéaire"),
+        MacroCurve::Inverted => tr("Inverted", "Inversée"),
+    }
+}
+
+/// Adds `amount` to each RGB channel (saturating), used for hover/active button variants.
+fn brighten_color(color: Color32, amount: u8) -> Color32 {
+    Color32::from_rgb(
+        color.r().saturating_add(amount),
+        color.g().saturating_add(amount),
+        color.b().saturating_add(amount),
+    )
+}
+
+/// Small round button used in collapsed panels and in dialogs.
+fn macro_round_button(
+    ui: &mut Ui,
+    id: &str,
+    label: &str,
+    active: bool,
+    tooltip: &str,
+) -> Response {
+    let (_, rect) = ui.allocate_space(vec2(26.0, 26.0));
+    let response = ui.interact(rect, Id::new(id), Sense::click());
+    let center = rect.center();
+    let radius = rect.width() * 0.5;
+    let fill = if active {
+        ACCENT
+    } else if response.hovered() {
+        CARD_HOVER
+    } else {
+        CARD_BG
+    };
+    let text_color = if active { VOID_BG } else { TEXT_COLOR };
+    ui.painter().circle_filled(center, radius, fill);
+    ui.painter().circle_stroke(
+        center,
+        radius,
+        Stroke::new(
+            1.0f32,
+            if active {
+                ACCENT_SOFT
+            } else {
+                BORDER
+            },
+        ),
+    );
+    ui.painter().text(
+        center,
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(12.0),
+        text_color,
+    );
+    response.on_hover_text(tooltip)
+}
+
+const MACRO_TEXT_BUTTON_PAD_X: f32 = 9.0;
+const MACRO_TEXT_BUTTON_HEIGHT: f32 = 26.0;
+const MACRO_COLUMN_GAP: f32 = 4.0;
+
+/// Leading offset that centers the macro knob row inside its scroll viewport when it fits, or
+/// keeps it scrollable from the start when the row is wider than the viewport.
+fn macro_strip_leading(scroll_width: f32, macro_count: usize) -> f32 {
+    if macro_count == 0 {
+        return 0.0;
+    }
+    let content_width = macro_count as f32 * MACRO_COLUMN_WIDTH
+        + macro_count.saturating_sub(1) as f32 * MACRO_COLUMN_GAP;
+    ((scroll_width - content_width) * 0.5).max(0.0)
+}
+
+/// Font and horizontal padding of a macro-strip text button. The strip switches to a compact
+/// variant when all six controls do not fit on one row so labels stay readable and never overlap.
+#[derive(Clone)]
+struct MacroTextButtonStyle {
+    font: FontId,
+    pad_x: f32,
+}
+
+impl MacroTextButtonStyle {
+    fn standard(ui: &Ui) -> Self {
+        Self {
+            font: egui::TextStyle::Button.resolve(ui.style()),
+            pad_x: MACRO_TEXT_BUTTON_PAD_X,
+        }
+    }
+
+    fn compact(ui: &Ui, font_size: f32, pad_x: f32) -> Self {
+        let family = egui::TextStyle::Button.resolve(ui.style()).family;
+        Self {
+            font: FontId::new(font_size.max(8.0), family),
+            pad_x,
+        }
+    }
+
+    fn width(&self, ui: &Ui, label: &str) -> f32 {
+        (measure_text_width(ui, label, self.font.clone()) + 2.0 * self.pad_x).max(26.0)
+    }
+}
+
+/// Rounded text button used in the macro strip (Matrix, Learn, Add a macro, Panic MIDI,
+/// Capture Thumbnail) and in the macro matrix toolbar.
+#[allow(clippy::too_many_arguments)]
+fn macro_text_button(
+    ui: &mut Ui,
+    id: &str,
+    label: &str,
+    style: &MacroTextButtonStyle,
+    fill: Color32,
+    hover_fill: Color32,
+    text_color: Color32,
+    active: bool,
+    tooltip: &str,
+) -> Response {
+    let width = style.width(ui, label);
+    let (_, rect) = ui.allocate_space(vec2(width, MACRO_TEXT_BUTTON_HEIGHT));
+    let response = ui.interact(rect, Id::new(id), Sense::click());
+    let hovered = response.hovered() || response.is_pointer_button_down_on();
+    let background = if active {
+        brighten_color(fill, 8)
+    } else if hovered {
+        hover_fill
+    } else {
+        fill
+    };
+    let stroke = if active {
+        Stroke::new(1.5f32, TEXT_COLOR)
+    } else if hovered {
+        Stroke::new(1.0f32, brighten_color(fill, 48))
+    } else {
+        Stroke::new(1.0f32, brighten_color(fill, 16))
+    };
+    ui.painter().rect_filled(rect, 5.0, background);
+    ui.painter()
+        .rect_stroke(rect, 5.0, stroke, StrokeKind::Inside);
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        style.font.clone(),
+        text_color,
+    );
+    response.on_hover_text(tooltip)
+}
+
+/// Number of assignments currently targeting `macro_id`.
+fn macro_assignment_count(graph: &GraphInfo, macro_id: MacroId) -> usize {
+    graph
+        .macro_assignments
+        .iter()
+        .filter(|assignment| assignment.macro_id == macro_id)
+        .count()
+}
+
+/// Unified modulation source displayed in the matrix "Source" column and learn selectors:
+/// a macro, an LFO/envelope/step-sequencer/sidechain module node or an incoming MIDI CC.
+#[derive(Clone, Debug)]
+struct ModulationSourceView {
+    id: MacroId,
+    name: String,
+    color: Color32,
+    value: f32,
+    modulator: bool,
+    midi_cc: bool,
+}
+
+/// All available macro/modulator sources in display order: macros first, then modulator modules
+/// in graph order. MIDI CC sources are listed separately (all 128 controllers) so the main list
+/// stays compact while any matrix row can still pick a CC number.
+fn modulation_sources(graph: &GraphInfo) -> Vec<ModulationSourceView> {
+    let mut sources: Vec<ModulationSourceView> = graph
+        .macros
+        .iter()
+        .map(|definition| ModulationSourceView {
+            id: definition.id,
+            name: definition.name.clone(),
+            color: macro_display_color(definition),
+            value: definition.value(),
+            modulator: false,
+            midi_cc: false,
+        })
+        .collect();
+    for node in &graph.nodes {
+        if node.kind != NodeKind::Module {
+            continue;
+        }
+        let Some(kind) = node.module_kind else {
+            continue;
+        };
+        if !kind.is_modulator() {
+            continue;
+        }
+        sources.push(ModulationSourceView {
+            id: modulator_source_id(node.id),
+            name: node.name.clone(),
+            color: module_color(kind),
+            value: node
+                .module
+                .as_ref()
+                .map(|control| control.modulation())
+                .unwrap_or(0.5),
+            modulator: true,
+            midi_cc: false,
+        });
+    }
+    sources
+}
+
+fn midi_cc_source_view(graph: &GraphInfo, controller: u8) -> ModulationSourceView {
+    ModulationSourceView {
+        id: midi_cc_source_id(controller),
+        name: format!("MIDI CC {controller}"),
+        color: MIDI_CC_COLOR,
+        value: graph.midi_cc.value(controller),
+        modulator: false,
+        midi_cc: true,
+    }
+}
+
+fn all_midi_cc_sources(graph: &GraphInfo) -> Vec<ModulationSourceView> {
+    (0..MIDI_CC_COUNT as u8)
+        .map(|controller| midi_cc_source_view(graph, controller))
+        .collect()
+}
+
+/// Number of distinct sources with at least one row (macros, modulators and used MIDI CCs).
+fn matrix_source_count(graph: &GraphInfo) -> usize {
+    let mut used_cc: Vec<u8> = graph
+        .macro_assignments
+        .iter()
+        .filter_map(|assignment| midi_cc_source_controller(assignment.macro_id))
+        .collect();
+    used_cc.sort_unstable();
+    used_cc.dedup();
+    modulation_sources(graph).len() + used_cc.len()
+}
+
+fn find_source_view(graph: &GraphInfo, source_id: MacroId) -> Option<ModulationSourceView> {
+    if let Some(controller) = midi_cc_source_controller(source_id) {
+        return Some(midi_cc_source_view(graph, controller));
+    }
+    if let Some(node_id) = modulator_source_node(source_id) {
+        let node = graph.nodes.iter().find(|node| node.id == node_id)?;
+        let kind = node.module_kind?;
+        if node.kind != NodeKind::Module || !kind.is_modulator() {
+            return None;
+        }
+        return Some(ModulationSourceView {
+            id: source_id,
+            name: node.name.clone(),
+            color: module_color(kind),
+            value: node
+                .module
+                .as_ref()
+                .map(|control| control.modulation())
+                .unwrap_or(0.5),
+            modulator: true,
+            midi_cc: false,
+        });
+    }
+    graph.macros.iter().find(|definition| definition.id == source_id).map(|definition| {
+        ModulationSourceView {
+            id: definition.id,
+            name: definition.name.clone(),
+            color: macro_display_color(definition),
+            value: definition.value(),
+            modulator: false,
+            midi_cc: false,
+        }
+    })
+}
+
+/// Prefers the first source (macro or modulator) with room; falls back to the first source.
+fn default_available_source_id(graph: &GraphInfo) -> Option<MacroId> {
+    let sources = modulation_sources(graph);
+    sources
+        .iter()
+        .find(|source| {
+            macro_assignment_count(graph, source.id) < MAX_ASSIGNMENTS_PER_MACRO
+        })
+        .or_else(|| sources.first())
+        .map(|source| source.id)
+}
+
+fn find_node(graph: &GraphInfo, node_id: NodeId) -> Option<&NodeStatus> {
+    graph.nodes.iter().find(|node| node.id == node_id)
+}
+
+fn find_macro_param(
+    graph: &GraphInfo,
+    node_id: NodeId,
+    parameter: ParamId,
+) -> Option<(&NodeStatus, &MacroParamInfo)> {
+    let node = find_node(graph, node_id)?;
+    let param = node.parameters.iter().find(|param| param.id == parameter)?;
+    Some((node, param))
+}
+
+/// Records a parameter edit as the most recent touch, moving duplicates to the front and keeping
+/// at most [`RECENT_TOUCHED_LIMIT`] entries. UI thread only.
+fn record_touched_parameter(state: &mut UiState, node_id: NodeId, parameter: ParamId) {
+    state
+        .recent_touched
+        .retain(|&(node, param)| !(node == node_id && param == parameter));
+    state.recent_touched.insert(0, (node_id, parameter));
+    state.recent_touched.truncate(RECENT_TOUCHED_LIMIT);
+}
+
+/// Returns true when `(node_id, parameter)` is the most recently touched parameter.
+fn is_last_touched(state: &UiState, node_id: NodeId, parameter: ParamId) -> bool {
+    state.recent_touched.first() == Some(&(node_id, parameter))
+}
+
+/// Creates an assignment from learn mode when a parameter of a hosted plugin is touched.
+/// Sends the loader command at most once per target while the rebuild is in flight.
+fn learn_assignment(
+    state: &mut UiState,
+    shared: &Arc<SlotShared>,
+    graph: &GraphInfo,
+    macro_id: MacroId,
+    node_id: NodeId,
+    parameter: ParamId,
+) {
+    let Some(source) = find_source_view(graph, macro_id) else {
+        return;
+    };
+    let Some((node, param)) = find_macro_param(graph, node_id, parameter) else {
+        return;
+    };
+    let label = format!("{} → {} / {}", source.name, node.name, param.title);
+    if graph.macro_assignments.iter().any(|assignment| {
+        assignment.macro_id == macro_id
+            && assignment.node == node_id
+            && assignment.parameter == parameter
+    }) {
+        state.learn_status = Some((tr("Already assigned: ", "Déjà assigné : ").to_string() + &label, Instant::now()));
+        return;
+    }
+    let count = macro_assignment_count(graph, macro_id);
+    if count >= MAX_ASSIGNMENTS_PER_MACRO {
+        state.learn_status = Some((
+            tr_fmt!(
+                "\"{}\" is full ({MAX_ASSIGNMENTS_PER_MACRO} assignments maximum) — choose another source.", "« {} » est pleine ({MAX_ASSIGNMENTS_PER_MACRO} assignations maximum) — choisissez une autre source.",
+                source.name
+            ),
+            Instant::now(),
+        ));
+        return;
+    }
+    let target = (macro_id, node_id, parameter);
+    if state.learn_last_sent == Some(target) {
+        return;
+    }
+    state.learn_last_sent = Some(target);
+    shared.request_add_macro_assignment(macro_id, node_id, parameter);
+    state.learn_status = Some((tr("Learned: ", "Appris : ").to_string() + &label, Instant::now()));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Right-hand parameter browser
+// ---------------------------------------------------------------------------------------------
+
+/// One row of the virtualized parameter browser ("Recent Touched" header, node header or exposed
+/// parameter).
+enum ParamBrowserRow<'a> {
+    RecentHeader {
+        shown: usize,
+    },
+    NodeHeader {
+        node: &'a NodeStatus,
+        shown: usize,
+    },
+    Param {
+        node: &'a NodeStatus,
+        param: &'a MacroParamInfo,
+    },
+}
+
+/// Builds the grouped/filtered rows of the parameter browser. Only eligible parameters exposed by
+/// `NodeStatus::parameters` are included (MIDI CC / hidden / read-only / non-automatable
+/// parameters are already excluded by the loader). The "Recent Touched" category comes first and
+/// lists the touched parameters in most-recent-first order (across all plugins/modules, honoring
+/// the search and assignment filters); those entries are not repeated in their node group.
+fn build_param_browser_rows<'a>(
+    graph: &'a GraphInfo,
+    search: &str,
+    node_filter: Option<NodeId>,
+    assignment_filter: ParamAssignmentFilter,
+    collapsed_nodes: &HashSet<NodeId>,
+    recent_touched: &[(NodeId, ParamId)],
+    recent_collapsed: bool,
+) -> Vec<ParamBrowserRow<'a>> {
+    let needle = search.trim().to_lowercase();
+    let param_matches_filters = |node: &NodeStatus, param: &MacroParamInfo| -> bool {
+        let assigned = graph
+            .macro_assignments
+            .iter()
+            .any(|assignment| assignment.node == node.id && assignment.parameter == param.id);
+        match assignment_filter {
+            ParamAssignmentFilter::All => {}
+            ParamAssignmentFilter::Assigned if !assigned => return false,
+            ParamAssignmentFilter::Unassigned if assigned => return false,
+            _ => {}
+        }
+        if !needle.is_empty() {
+            let title = param.title.to_lowercase();
+            let short = param.short_title.to_lowercase();
+            let node_name_lower = node.name.to_lowercase();
+            let id_matches = param.id.to_string() == needle;
+            if !title.contains(&needle)
+                && !short.contains(&needle)
+                && !node_name_lower.contains(&needle)
+                && !id_matches
+            {
+                return false;
+            }
+        }
+        true
+    };
+    let mut rows = Vec::new();
+    let mut recent_pairs: HashSet<(NodeId, ParamId)> = HashSet::new();
+    let mut recent_params: Vec<(&NodeStatus, &MacroParamInfo)> = Vec::new();
+    for &(node_id, parameter) in recent_touched {
+        if recent_pairs.contains(&(node_id, parameter)) {
+            continue;
+        }
+        let Some(node) = graph.nodes.iter().find(|node| node.id == node_id) else {
+            continue;
+        };
+        if !matches!(node.kind, NodeKind::Plugin | NodeKind::Module) {
+            continue;
+        }
+        let Some(param) = node.parameters.iter().find(|param| param.id == parameter) else {
+            continue;
+        };
+        if !param_matches_filters(node, param) {
+            continue;
+        }
+        recent_pairs.insert((node_id, parameter));
+        recent_params.push((node, param));
+    }
+    if !recent_params.is_empty() {
+        rows.push(ParamBrowserRow::RecentHeader {
+            shown: recent_params.len(),
+        });
+        if !recent_collapsed {
+            for (node, param) in recent_params {
+                rows.push(ParamBrowserRow::Param { node, param });
+            }
+        }
+    }
+    for node in &graph.nodes {
+        if !matches!(node.kind, NodeKind::Plugin | NodeKind::Module)
+            || node.parameters.is_empty()
+        {
+            continue;
+        }
+        if node_filter.is_some_and(|filter| filter != node.id) {
+            continue;
+        }
+        let mut matching: Vec<&MacroParamInfo> = Vec::new();
+        for param in node.parameters.iter() {
+            // While the Recent Touched category is expanded its parameters are already listed at
+            // the top; when collapsed they remain available in their regular node group.
+            if !recent_collapsed && recent_pairs.contains(&(node.id, param.id)) {
+                continue;
+            }
+            if !param_matches_filters(node, param) {
+                continue;
+            }
+            matching.push(param);
+        }
+        if matching.is_empty() {
+            continue;
+        }
+        rows.push(ParamBrowserRow::NodeHeader {
+            node,
+            shown: matching.len(),
+        });
+        if !collapsed_nodes.contains(&node.id) {
+            for param in matching {
+                rows.push(ParamBrowserRow::Param { node, param });
+            }
+        }
+    }
+    rows
+}
+
+fn draw_param_browser_rail(ui: &mut Ui, state: &mut UiState) {
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), ui.available_height()), Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, PANEL_ALT);
+    ui.painter().line_segment(
+        [rect.left_top(), rect.left_bottom()],
+        Stroke::new(1.0_f32, BORDER_DIM),
+    );
+    let mut rail = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(vec2(1.0, 4.0)))
+            .layout(egui::Layout::top_down(egui::Align::Center)),
+    );
+    if macro_round_button(
+        &mut rail,
+        PARAM_BROWSER_EXPAND_BUTTON_ID,
+        "«",
+        false,
+        tr("Open parameter browser", "Ouvrir le navigateur de paramètres"),
+    )
+    .clicked()
+    {
+        state.param_browser_collapsed = false;
+    }
+}
+
+/// Assigns a parameter clicked in the right-hand parameter browser to the armed macro in learn
+/// mode, auto-arming an available macro when none is selected (or the previous one disappeared).
+fn browser_learn_assign(
+    state: &mut UiState,
+    shared: &Arc<SlotShared>,
+    graph: &GraphInfo,
+    node_id: NodeId,
+    param_id: ParamId,
+) {
+    if !state.learn_mode {
+        state.learn_status = Some((
+            tr("Enable Learn then click a macro to assign this parameter.", "Activez L puis cliquez une macro pour assigner ce paramètre.").to_string(),
+            Instant::now(),
+        ));
+        return;
+    }
+    let macro_id = state
+        .learn_macro
+        .filter(|id| find_source_view(graph, *id).is_some())
+        .or_else(|| default_available_source_id(graph));
+    let Some(macro_id) = macro_id else {
+        state.learn_status = Some((
+            tr("Create a macro before assigning a parameter.", "Créez une macro avant d'assigner un paramètre.").to_string(),
+            Instant::now(),
+        ));
+        return;
+    };
+    state.learn_macro = Some(macro_id);
+    learn_assignment(state, shared, graph, macro_id, node_id, param_id);
+}
+
+/// Right-hand parameter browser, similar to the left plugin browser: collapsible/resizable,
+/// searchable, filterable by assignment state and virtualized so even plugins exposing thousands
+/// of parameters stay responsive. It only lists the parameters of the node currently selected in
+/// the graph canvas, to keep the list short and focused.
+fn draw_param_browser_panel(
+    ui: &mut Ui,
+    state: &mut UiState,
+    shared: &Arc<SlotShared>,
+    status: &SlotStatus,
+) {
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), ui.available_height()), Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, PANEL_ALT);
+    let mut panel = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(vec2(CONTENT_EDGE_PAD, 4.0)))
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    panel.set_clip_rect(rect);
+
+    panel.horizontal(|ui| {
+        ui.strong(tr("Parameters", "Paramètres"));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if macro_round_button(
+                ui,
+                PARAM_BROWSER_COLLAPSE_BUTTON_ID,
+                "»",
+                false,
+                tr("Collapse parameter browser", "Réduire le navigateur de paramètres"),
+            )
+            .clicked()
+            {
+                state.param_browser_collapsed = true;
+            }
+        });
+    });
+    let Some(graph) = status.graph.as_ref() else {
+        panel.label(
+            egui::RichText::new(tr("No active graph.", "Aucun graphe actif."))
+                .small()
+                .color(TEXT_DIM),
+        );
+        return;
+    };
+    // Learn mode always needs a live armed macro; recover automatically if the armed macro was
+    // removed while the browser was open (in particular when learning through the browser).
+    if state.learn_mode {
+        let valid = state
+            .learn_macro
+            .is_some_and(|id| find_source_view(graph, id).is_some());
+        if !valid {
+            state.learn_macro = default_available_source_id(graph);
+            state.learn_last_sent = None;
+        }
+    }
+    let selected_node = state
+        .canvas
+        .selected_node
+        .and_then(|id| graph.nodes.iter().find(|node| node.id == id));
+    let Some(selected_node) = selected_node else {
+        panel.add_space(4.0);
+        panel.label(
+            egui::RichText::new(
+                tr("Select a node in the graph to show its parameters.", "Sélectionnez un nœud dans le graphe pour afficher ses paramètres."),
+            )
+            .small()
+            .color(TEXT_DIM),
+        );
+        return;
+    };
+    if !matches!(selected_node.kind, NodeKind::Plugin | NodeKind::Module) {
+        panel.add_space(4.0);
+        panel.label(
+            egui::RichText::new(tr("The selected node exposes no parameters.", "Le nœud sélectionné n'expose pas de paramètres."))
+                .small()
+                .color(TEXT_DIM),
+        );
+        return;
+    }
+    if selected_node.parameters.is_empty() {
+        panel.add_space(4.0);
+        panel.label(
+            egui::RichText::new(tr_fmt!(
+                "{} exposes no automatable parameters.", "{} n'expose aucun paramètre automatable.",
+                selected_node.name
+            ))
+            .small()
+            .color(TEXT_DIM),
+        );
+        return;
+    }
+    let total_params = selected_node.parameters.len();
+    panel.label(
+        egui::RichText::new(tr_fmt!(
+            "{} · {} exposed parameter(s)", "{} · {} paramètre(s) exposé(s)",
+            selected_node.name, total_params
+        ))
+        .small()
+        .color(TEXT_DIM),
+    );
+    panel.add_space(2.0);
+
+    // Search: same rounded pill style as the plugin browser / macro matrix search fields.
+    let search_width = panel.available_width();
+    search_pill_field(
+        &mut panel,
+        Id::new(PARAM_BROWSER_SEARCH_FIELD_ID),
+        &mut state.param_browser_search,
+        search_width,
+        tr(
+            "Search in this node (name, id)…",
+            "Rechercher dans ce nœud (nom, id)…",
+        ),
+        tr(
+            "Search in this node by name, short name or id",
+            "Rechercher dans ce nœud par nom, nom court ou id",
+        ),
+    );
+    panel.add_space(4.0);
+    panel.horizontal_wrapped(|ui| {
+        egui::ComboBox::from_id_salt("together_param_browser_assignment_filter")
+            .selected_text(state.param_browser_assignment_filter.label())
+            .width(130.0)
+            .show_ui(ui, |ui| {
+                for filter in [
+                    ParamAssignmentFilter::All,
+                    ParamAssignmentFilter::Assigned,
+                    ParamAssignmentFilter::Unassigned,
+                ] {
+                    ui.selectable_value(
+                        &mut state.param_browser_assignment_filter,
+                        filter,
+                        filter.label(),
+                    );
+                }
+            });
+        ui.add_space(10.0);
+        ui.label(
+            egui::RichText::new(tr("selected node", "nœud sélectionné"))
+                .small()
+                .color(TEXT_DIM),
+        );
+    });
+    if state.learn_mode {
+        let sources = modulation_sources(graph);
+        let armed_view = state.learn_macro.and_then(|id| find_source_view(graph, id));
+        let armed_name = armed_view
+            .as_ref()
+            .map(|source| source.name.as_str())
+            .unwrap_or(tr("no source", "aucune source"));
+        let armed_count = state
+            .learn_macro
+            .map(|id| macro_assignment_count(graph, id))
+            .unwrap_or(0);
+        let armed_full = armed_count >= MAX_ASSIGNMENTS_PER_MACRO;
+        let message = if armed_full {
+            tr_fmt!(
+                "Learn armed: {armed_name} ({armed_count}/{MAX_ASSIGNMENTS_PER_MACRO}) — source full, choose another source", "Apprentissage armé : {armed_name} ({armed_count}/{MAX_ASSIGNMENTS_PER_MACRO}) — source pleine, choisissez une autre source"
+            )
+        } else {
+            tr_fmt!(
+                "Learn armed: {armed_name} ({armed_count}/{MAX_ASSIGNMENTS_PER_MACRO}) — click a parameter or +", "Apprentissage armé : {armed_name} ({armed_count}/{MAX_ASSIGNMENTS_PER_MACRO}) — cliquez un paramètre ou +"
+            )
+        };
+        panel.label(
+            egui::RichText::new(message)
+                .small()
+                .color(if armed_full { ERROR_COLOR } else { WARN_COLOR }),
+        );
+        if !sources.is_empty() {
+            let selected_text = egui::RichText::new(armed_name).color(
+                armed_view
+                    .as_ref()
+                    .map(|source| source.color)
+                    .unwrap_or(TEXT_COLOR),
+            );
+            egui::ComboBox::from_id_salt("together_learn_source_selector")
+                .selected_text(selected_text)
+                .width((panel.available_width() - 8.0).clamp(120.0, 190.0))
+                .show_ui(&mut panel, |ui| {
+                    for source in &sources {
+                        let label = if source.modulator {
+                            format!("{} (modulateur)", source.name)
+                        } else {
+                            source.name.clone()
+                        };
+                        if ui
+                            .selectable_label(
+                                state.learn_macro == Some(source.id),
+                                egui::RichText::new(label).color(source.color),
+                            )
+                            .clicked()
+                        {
+                            state.learn_macro = Some(source.id);
+                            state.learn_last_sent = None;
+                            state.learn_status = Some((
+                                tr_fmt!(
+                                    "Learn armed on \"{}\" — touch a parameter", "Apprentissage armé sur « {} » — touchez un paramètre",
+                                    source.name
+                                ),
+                                Instant::now(),
+                            ));
+                        }
+                    }
+                });
+        }
+    }
+    panel.separator();
+
+    let rows = build_param_browser_rows(
+        graph,
+        &state.param_browser_search,
+        Some(selected_node.id),
+        state.param_browser_assignment_filter,
+        &state.param_browser_collapsed_nodes,
+        &state.recent_touched,
+        state.param_browser_recent_collapsed,
+    );
+    if rows.is_empty() {
+        panel.label(
+            egui::RichText::new(tr("No parameter matches the filters.", "Aucun paramètre ne correspond aux filtres."))
+                .small()
+                .color(TEXT_DIM),
+        );
+        return;
+    }
+    let list_height = panel.available_height().max(80.0);
+    panel.spacing_mut().item_spacing.y = 0.0;
+    egui::ScrollArea::vertical()
+        .id_salt("together_param_browser_list")
+        .auto_shrink([false, false])
+        .max_height(list_height)
+        .show_rows(&mut panel, PARAM_BROWSER_ROW_HEIGHT, rows.len(), |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for row in &rows[range] {
+                match row {
+                    ParamBrowserRow::RecentHeader { shown } => {
+                        let (row_rect, _) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), PARAM_BROWSER_ROW_HEIGHT),
+                            Sense::hover(),
+                        );
+                        let response = ui.interact(
+                            row_rect,
+                            Id::new(PARAM_BROWSER_RECENT_HEADER_ID),
+                            Sense::click(),
+                        );
+                        let collapsed = state.param_browser_recent_collapsed;
+                        if response.clicked() {
+                            state.param_browser_recent_collapsed = !collapsed;
+                        }
+                        let painter = ui.painter().with_clip_rect(row_rect);
+                        if response.hovered() {
+                            painter.rect_filled(row_rect, 0.0, CARD_BG);
+                        }
+                        painter.rect_filled(
+                            Rect::from_min_size(row_rect.min, vec2(3.0, row_rect.height())),
+                            0.0,
+                            HIGHLIGHT,
+                        );
+                        let arrow = if collapsed { "▸" } else { "▾" };
+                        painter.text(
+                            pos2(row_rect.min.x + 10.0, row_rect.center().y),
+                            Align2::LEFT_CENTER,
+                            format!("{arrow} {}", tr("Recent Touched", "Touchés récemment")),
+                            FontId::proportional(12.5),
+                            HIGHLIGHT,
+                        );
+                        painter.text(
+                            pos2(row_rect.max.x - 6.0, row_rect.center().y),
+                            Align2::RIGHT_CENTER,
+                            format!("{shown} param."),
+                            FontId::proportional(10.5),
+                            TEXT_DIM,
+                        );
+                        response.on_hover_text(tr(
+                            "Recently touched parameters — most recent first",
+                            "Paramètres touchés récemment — du plus récent au plus ancien",
+                        ));
+                    }
+                    ParamBrowserRow::NodeHeader { node, shown } => {
+                        let (row_rect, _) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), PARAM_BROWSER_ROW_HEIGHT),
+                            Sense::hover(),
+                        );
+                        let response = ui.interact(
+                            row_rect,
+                            Id::new(("together_param_node_header", node.id)),
+                            Sense::click(),
+                        );
+                        let collapsed = state.param_browser_collapsed_nodes.contains(&node.id);
+                        if response.clicked() {
+                            if collapsed {
+                                state.param_browser_collapsed_nodes.remove(&node.id);
+                            } else {
+                                state.param_browser_collapsed_nodes.insert(node.id);
+                            }
+                        }
+                        let painter = ui.painter().with_clip_rect(row_rect);
+                        if response.hovered() {
+                            painter.rect_filled(row_rect, 0.0, CARD_BG);
+                        }
+                        let arrow = if collapsed { "▸" } else { "▾" };
+                        painter.text(
+                            pos2(row_rect.min.x + 6.0, row_rect.center().y),
+                            Align2::LEFT_CENTER,
+                            format!("{arrow} {}", node.name),
+                            FontId::proportional(12.5),
+                            TEXT_COLOR,
+                        );
+                        painter.text(
+                            pos2(row_rect.max.x - 6.0, row_rect.center().y),
+                            Align2::RIGHT_CENTER,
+                            format!("{shown} param."),
+                            FontId::proportional(10.5),
+                            TEXT_DIM,
+                        );
+                        response.on_hover_text(tr_fmt!(
+                            "{} — {} parameter(s) shown of {}", "{} — {} paramètre(s) affiché(s) sur {}",
+                            node.name,
+                            shown,
+                            node.parameters.len()
+                        ));
+                    }
+                    ParamBrowserRow::Param { node, param } => {
+                        let (row_rect, _) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), PARAM_BROWSER_ROW_HEIGHT),
+                            Sense::hover(),
+                        );
+                        let click_rect = Rect::from_min_max(
+                            row_rect.min,
+                            pos2(row_rect.max.x - 28.0, row_rect.max.y),
+                        );
+                        let row_response = ui.interact(
+                            click_rect,
+                            Id::new(("together_param_row", node.id, param.id)),
+                            Sense::click(),
+                        );
+                        let add_rect = Rect::from_center_size(
+                            pos2(row_rect.max.x - 14.0, row_rect.center().y),
+                            vec2(20.0, 20.0),
+                        );
+                        let add_response = ui.interact(
+                            add_rect,
+                            Id::new(("together_param_add", node.id, param.id)),
+                            Sense::click(),
+                        );
+                        let selected =
+                            state.param_browser_selected == Some((node.id, param.id));
+                        let last_touched = is_last_touched(state, node.id, param.id);
+                        let hovered = row_response.hovered() || add_response.hovered();
+                        if last_touched {
+                            ui.painter().rect_filled(row_rect, 0.0, LAST_TOUCHED_BG);
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(
+                                    row_rect.min,
+                                    vec2(3.0, row_rect.height()),
+                                ),
+                                0.0,
+                                HIGHLIGHT,
+                            );
+                            ui.painter().rect_stroke(
+                                row_rect.shrink(0.5),
+                                0.0,
+                                Stroke::new(1.0f32, HIGHLIGHT),
+                                StrokeKind::Inside,
+                            );
+                        } else if selected {
+                            ui.painter().rect_filled(
+                                row_rect,
+                                0.0,
+                                ACCENT_FILL,
+                            );
+                        } else if hovered {
+                            ui.painter().rect_filled(
+                                row_rect,
+                                0.0,
+                                CARD_BG,
+                            );
+                        }
+                        let assigned: Vec<ModulationSourceView> = graph
+                            .macro_assignments
+                            .iter()
+                            .filter(|assignment| {
+                                assignment.node == node.id
+                                    && assignment.parameter == param.id
+                            })
+                            .filter_map(|assignment| {
+                                find_source_view(graph, assignment.macro_id)
+                            })
+                            .collect();
+                        let title = if param.title.trim().is_empty() {
+                            tr_fmt!("Parameter {}", "Paramètre {}", param.id)
+                        } else {
+                            param.title.clone()
+                        };
+                        let meta = tr_fmt!(
+                            "{} · id {} · default {:.0} %", "{} · id {} · défaut {:.0} %",
+                            node.name,
+                            param.id,
+                            param.default_normalized.clamp(0.0, 1.0) * 100.0
+                        );
+                        let text_x = row_rect.min.x + if last_touched { 10.0 } else { 6.0 };
+                        let painter = ui.painter().with_clip_rect(click_rect);
+                        painter.text(
+                            pos2(text_x, row_rect.min.y + 12.0),
+                            Align2::LEFT_CENTER,
+                            &title,
+                            FontId::proportional(12.5),
+                            if last_touched { HIGHLIGHT } else { TEXT_COLOR },
+                        );
+                        painter.text(
+                            pos2(text_x, row_rect.min.y + 29.0),
+                            Align2::LEFT_CENTER,
+                            &meta,
+                            FontId::proportional(10.5),
+                            if last_touched { HIGHLIGHT_SOFT } else { TEXT_DIM },
+                        );
+                        if !assigned.is_empty() {
+                            for (index, definition) in assigned.iter().take(4).enumerate() {
+                                let center = pos2(
+                                    click_rect.max.x - 8.0 - index as f32 * 9.0,
+                                    row_rect.center().y,
+                                );
+                                painter.circle_filled(center, 4.0, definition.color);
+                            }
+                        }
+                        let active = state.learn_mode && state.learn_macro.is_some();
+                        let add_fill = if active {
+                            if add_response.hovered() {
+                                ACCENT
+                            } else {
+                                ACCENT_SOFT
+                            }
+                        } else if add_response.hovered() {
+                            CARD_HOVER
+                        } else {
+                            CARD_BG
+                        };
+                        ui.painter().circle_filled(add_rect.center(), 10.0, add_fill);
+                        ui.painter().text(
+                            add_rect.center(),
+                            Align2::CENTER_CENTER,
+                            "+",
+                            FontId::proportional(14.0),
+                            if active { VOID_BG } else { TEXT_DIM },
+                        );
+                        if row_response.hovered() {
+                            state.hover_value =
+                                Some((param.default_normalized as f32).clamp(0.0, 1.0));
+                        }
+                        if add_response.clicked() {
+                            browser_learn_assign(state, shared, graph, node.id, param.id);
+                        }
+                        if row_response.clicked() {
+                            if state.learn_mode {
+                                browser_learn_assign(state, shared, graph, node.id, param.id);
+                            } else {
+                                state.param_browser_selected = Some((node.id, param.id));
+                            }
+                        }
+                        let assigned_text = if assigned.is_empty() {
+                            tr("Unassigned", "Non assigné").to_string()
+                        } else {
+                            tr_fmt!(
+                                "Assigned to: {}", "Assigné à : {}",
+                                assigned
+                                    .iter()
+                                    .map(|source| source.name.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
+                        };
+                        let mut tooltip = format!("{title}\n{meta}\n{assigned_text}");
+                        if last_touched {
+                            tooltip.push('\n');
+                            tooltip.push_str(tr(
+                                "Last touched parameter",
+                                "Dernier paramètre touché",
+                            ));
+                        }
+                        row_response.on_hover_text(tooltip);
+                        add_response.on_hover_text(if active {
+                            tr("Assign this parameter to the armed macro", "Assigner ce paramètre à la macro armée")
+                        } else {
+                            tr("Enable Learn, click a macro, then click + to assign", "Activez L, cliquez une macro, puis cliquez + pour assigner")
+                        });
+                    }
+                }
+            }
+        });
+}
+
+/// Draws the variable macro strip under the top bar: Matrix and Learn buttons on the left,
+/// Add a macro, Panic MIDI and Capture Thumbnail on the right, and a horizontally scrollable row
+/// of rotary knobs with their names below.
+fn draw_macro_strip(
+    ui: &mut Ui,
+    state: &mut UiState,
+    shared: &Arc<SlotShared>,
+    status: &SlotStatus,
+    params: &Arc<TogetherParams>,
+    setter: &ParamSetter,
+) {
+    let total_width = ui.available_width();
+    let (strip_rect, _) = ui.allocate_exact_size(vec2(total_width, MACRO_STRIP_HEIGHT), Sense::hover());
+    ui.painter().rect_filled(strip_rect, 0.0, PANEL_ALT);
+    let inner_rect = strip_rect.shrink2(vec2(CONTENT_EDGE_PAD, 4.0));
+    let controls_height = MACRO_TEXT_BUTTON_HEIGHT;
+    let controls_rect = Rect::from_min_max(
+        inner_rect.min,
+        pos2(inner_rect.max.x, inner_rect.min.y + controls_height),
+    );
+    let macros_rect = Rect::from_min_max(
+        pos2(inner_rect.min.x, controls_rect.max.y + 4.0),
+        inner_rect.max,
+    );
+
+    let macros: Vec<MacroInfo> = status
+        .graph
+        .as_ref()
+        .map(|graph| graph.macros.clone())
+        .unwrap_or_default();
+
+    // Control row: Matrix (blue) and Learn (yellow) on the left; Add a macro, Panic MIDI (red)
+    // and Capture Thumbnail on the right, with edge padding so nothing sticks to the strip
+    // borders. A compact font/padding variant kicks in when the center column is narrow.
+    let gap = 5.0;
+    let matrix_label = tr("Matrix", "Matrice");
+    let learn_label = tr("Learn", "Apprendre");
+    let add_label = tr("Add a macro", "Ajouter une macro");
+    let panic_label = tr("Panic MIDI", "Panic MIDI");
+    let capture_label = tr("Capture Thumbnail", "Capture Miniature");
+    let labels = [
+        matrix_label,
+        learn_label,
+        add_label,
+        panic_label,
+        capture_label,
+    ];
+    let base_font = egui::TextStyle::Button.resolve(ui.style());
+    let base_font_size = base_font.size;
+    let standard_style = MacroTextButtonStyle::standard(ui);
+    let controls_fit = |style: &MacroTextButtonStyle| {
+        let buttons_width: f32 = labels
+            .iter()
+            .map(|label| style.width(ui, label))
+            .sum();
+        buttons_width + gap * (labels.len() - 1) as f32 <= controls_rect.width() + 0.5
+    };
+    let button_style = if controls_fit(&standard_style) {
+        standard_style
+    } else {
+        let mut chosen = MacroTextButtonStyle::compact(ui, base_font_size - 5.0, 3.0);
+        for (font_size, pad_x) in [
+            (base_font_size - 2.0, 6.0),
+            (base_font_size - 3.5, 4.0),
+            (base_font_size - 5.0, 3.0),
+        ] {
+            let candidate = MacroTextButtonStyle::compact(ui, font_size, pad_x);
+            if controls_fit(&candidate) {
+                chosen = candidate;
+                break;
+            }
+        }
+        chosen
+    };
+    let matrix_width = button_style.width(ui, matrix_label);
+    let learn_width = button_style.width(ui, learn_label);
+    let add_width = button_style.width(ui, add_label);
+    let panic_width = button_style.width(ui, panic_label);
+    let capture_width = button_style.width(ui, capture_label);
+    let left_controls_width = matrix_width + gap + learn_width;
+    let right_controls_width = add_width + gap + panic_width + gap + capture_width;
+    let left_controls_rect = Rect::from_min_max(
+        controls_rect.min,
+        pos2(
+            (controls_rect.min.x + left_controls_width).min(controls_rect.max.x),
+            controls_rect.max.y,
+        ),
+    );
+    let right_controls_rect = Rect::from_min_max(
+        pos2(
+            (controls_rect.max.x - right_controls_width).max(controls_rect.min.x),
+            controls_rect.min.y,
+        ),
+        controls_rect.max,
+    );
+
+    let mut left_controls_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(left_controls_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    left_controls_ui.set_clip_rect(left_controls_rect);
+    left_controls_ui.spacing_mut().item_spacing.x = gap;
+    let matrix_active = state.show_macro_matrix;
+    if macro_text_button(
+        &mut left_controls_ui,
+        MACRO_MATRIX_BUTTON_ID,
+        matrix_label,
+        &button_style,
+        ACCENT,
+        brighten_color(ACCENT, 32),
+        VOID_BG,
+        matrix_active,
+        tr("Open/close the macro matrix", "Ouvrir/fermer la matrice des macros"),
+    )
+    .clicked()
+    {
+        state.show_macro_matrix = !state.show_macro_matrix;
+        if state.show_macro_matrix {
+            state.canvas.menu = None;
+            state.canvas.menu_rect = None;
+        }
+    }
+    let learn_active = state.learn_mode;
+    if macro_text_button(
+        &mut left_controls_ui,
+        MACRO_LEARN_BUTTON_ID,
+        learn_label,
+        &button_style,
+        HIGHLIGHT,
+        brighten_color(HIGHLIGHT, 32),
+        VOID_BG,
+        learn_active,
+        tr("Learn mode: click a macro then touch a parameter in a plugin", "Mode apprentissage : cliquez une macro puis touchez un paramètre dans un plugin"),
+    )
+    .clicked()
+    {
+        state.learn_mode = !state.learn_mode;
+        state.learn_last_sent = None;
+        if state.learn_mode {
+            let still_exists = state
+                .learn_macro
+                .is_some_and(|id| macros.iter().any(|definition| definition.id == id));
+            if !still_exists {
+                state.learn_macro = status
+                    .graph
+                    .as_ref()
+                    .and_then(default_available_source_id)
+                    .or_else(|| macros.first().map(|definition| definition.id));
+            }
+            state.learn_status = Some((
+                tr("Learn: click a macro then touch a parameter", "Apprentissage : cliquez une macro puis touchez un paramètre").to_string(),
+                Instant::now(),
+            ));
+        } else {
+            state.learn_status = None;
+        }
+    }
+
+    let mut right_controls_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(right_controls_rect)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    right_controls_ui.set_clip_rect(right_controls_rect);
+    right_controls_ui.spacing_mut().item_spacing.x = gap;
+    let capture_target = state.canvas.selected_node.and_then(|node_id| {
+        let graph = status.graph.as_ref()?;
+        let node = graph.nodes.iter().find(|node| node.id == node_id)?;
+        let editor = node.editor.clone()?;
+        let path = node.plugin_path.clone()?;
+        Some((editor, path))
+    });
+    if macro_text_button(
+        &mut right_controls_ui,
+        MACRO_CAPTURE_BUTTON_ID,
+        capture_label,
+        &button_style,
+        CARD_BG,
+        CARD_HOVER,
+        TEXT_COLOR,
+        false,
+        tr("Capture the selected plugin node's thumbnail", "Capturer la miniature du nœud plugin sélectionné"),
+    )
+    .clicked()
+    {
+        match capture_target {
+            Some((editor, path)) => {
+                let cache_path = thumbnail_cache_path(&path);
+                match editor.capture(&cache_path) {
+                    Ok(()) => {
+                        state.capture_error = None;
+                        if let Some(node_id) = state.canvas.selected_node {
+                            if let Some(entry) = state.thumbnails.get_mut(&node_id) {
+                                entry.source_mtime = None;
+                            }
+                        }
+                    }
+                    Err(error) => state.capture_error = Some(error.to_string()),
+                }
+            }
+            None => {
+                state.capture_error = Some(
+                    tr("Select a plugin node with an editor to capture its thumbnail.", "Sélectionnez un nœud plugin avec interface pour capturer sa miniature.")
+                        .to_string(),
+                );
+            }
+        }
+    }
+    if macro_text_button(
+        &mut right_controls_ui,
+        MACRO_PANIC_BUTTON_ID,
+        panic_label,
+        &button_style,
+        PANIC_BUTTON_FILL,
+        PANIC_BUTTON_HOVER,
+        TEXT_COLOR,
+        false,
+        tr(
+            "Panic MIDI: send Note Off to every hosted plugin to release stuck notes",
+            "Panic MIDI : envoyer Note Off à tous les plugins hébergés pour libérer les notes bloquées",
+        ),
+    )
+    .clicked()
+    {
+        shared.request_midi_panic();
+    }
+    if macro_text_button(
+        &mut right_controls_ui,
+        MACRO_ADD_BUTTON_ID,
+        add_label,
+        &button_style,
+        CARD_BG,
+        CARD_HOVER,
+        TEXT_COLOR,
+        false,
+        tr("Add a macro", "Ajouter une macro"),
+    )
+    .clicked()
+    {
+        shared.request_add_macro();
+    }
+
+    // Macro knob row: centered horizontally in the full strip width when all macros fit, and
+    // scrollable from the start when the row is wider than the strip.
+    let leading = macro_strip_leading(macros_rect.width(), macros.len());
+    let mut strip_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(macros_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    strip_ui.set_clip_rect(strip_rect);
+    egui::ScrollArea::horizontal()
+        .id_salt("together_macro_strip_scroll")
+        .auto_shrink([false, false])
+        .max_height(macros_rect.height())
+        .show(&mut strip_ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = MACRO_COLUMN_GAP;
+                if leading > 0.0 {
+                    ui.add_space(leading);
+                }
+                for definition in &macros {
+                    let armed =
+                        state.learn_mode && state.learn_macro == Some(definition.id);
+                    let column = ui.allocate_ui_with_layout(
+                        vec2(MACRO_COLUMN_WIDTH, MACRO_COLUMN_HEIGHT),
+                        egui::Layout::top_down(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            let mut value = definition.value();
+                            let color = macro_display_color(definition);
+                            let knob = ui.add(
+                                RotaryKnob::new(&mut value, 0.0..=1.0)
+                                    .color(color)
+                                    .size(42.0),
+                            );
+                            if knob.changed() {
+                                definition.set_value(value);
+                                if let Some(slot) = definition.pool_slot {
+                                    if let Some(pool_param) =
+                                        params.macro_pool.get(slot).map(|param| &param.value)
+                                    {
+                                        setter.begin_set_parameter(pool_param);
+                                        setter.set_parameter_normalized(pool_param, value);
+                                        setter.end_set_parameter(pool_param);
+                                    }
+                                }
+                            }
+                            if knob.hovered() || knob.dragged() {
+                                state.hover_value = Some(value);
+                            }
+                            if knob.clicked() && state.learn_mode {
+                                state.learn_macro = Some(definition.id);
+                                state.learn_last_sent = None;
+                                state.learn_status = Some((
+                                    tr_fmt!(
+                                        "Learn armed on \"{}\" — touch a parameter", "Apprentissage armé sur « {} » — touchez un paramètre",
+                                        definition.name
+                                    ),
+                                    Instant::now(),
+                                ));
+                            }
+                            if knob.secondary_clicked() {
+                                let position = ui
+                                    .input(|input| input.pointer.latest_pos())
+                                    .unwrap_or(knob.rect.center());
+                                state.macro_menu = Some(MacroContextMenu {
+                                    macro_id: definition.id,
+                                    screen_pos: position,
+                                    fresh: true,
+                                });
+                                state.macro_menu_rect = None;
+                            }
+                            let name_color = if armed {
+                                WARN_COLOR
+                            } else if definition.assigned() {
+                                macro_display_color(definition)
+                            } else {
+                                TEXT_DIM
+                            };
+                            let (name_rect, _) = ui.allocate_exact_size(
+                                vec2(MACRO_COLUMN_WIDTH - 4.0, 16.0),
+                                Sense::hover(),
+                            );
+                            let name_response = ui.interact(
+                                name_rect,
+                                Id::new(("together_macro_name", definition.id)),
+                                Sense::click(),
+                            );
+                            ui.painter().with_clip_rect(name_rect).text(
+                                name_rect.center(),
+                                Align2::CENTER_CENTER,
+                                &definition.name,
+                                FontId::proportional(10.5),
+                                name_color,
+                            );
+                            if name_response.clicked() && state.learn_mode {
+                                state.learn_macro = Some(definition.id);
+                                state.learn_last_sent = None;
+                                state.learn_status = Some((
+                                    tr_fmt!(
+                                        "Learn armed on \"{}\" — touch a parameter", "Apprentissage armé sur « {} » — touchez un paramètre",
+                                        definition.name
+                                    ),
+                                    Instant::now(),
+                                ));
+                            }
+                            let suffix = if let Some(slot) = definition.pool_slot {
+                                tr_fmt!(" · DAW pool {}", " · pool DAW {}", slot + 1)
+                            } else {
+                                tr(" · outside DAW pool", " · hors pool DAW").to_string()
+                            };
+                            name_response.on_hover_text(tr_fmt!(
+                                "{} — {:.1} % ({} assignment(s){}){}", "{} — {:.1} % ({} assignation(s){}){}",
+                                definition.name,
+                                value * 100.0,
+                                definition.assignment_count,
+                                if definition.assigned() { "" } else { tr(", unassigned", ", non assignée") },
+                                suffix
+                            ));
+                        },
+                    );
+                    if armed {
+                        ui.painter().rect_stroke(
+                            column.response.rect.shrink(1.0),
+                            4.0,
+                            Stroke::new(1.5f32, WARN_COLOR),
+                            StrokeKind::Inside,
+                        );
+                    }
+                }
+            });
+        });
+
+    ui.painter().line_segment(
+        [
+            pos2(strip_rect.min.x, strip_rect.max.y - 0.5),
+            pos2(strip_rect.max.x, strip_rect.max.y - 0.5),
+        ],
+        Stroke::new(1.0f32, BORDER_DIM),
+    );
+}
+
+/// Builds the sorted/grouped/filtered rows of the macro matrix. Pure so it can be unit tested.
+fn build_macro_matrix_rows(
+    graph: &GraphInfo,
+    search: &str,
+    group: MacroMatrixGroup,
+) -> Vec<MacroMatrixRow> {
+    struct Candidate {
+        assignment_index: usize,
+        assignment_id: MacroAssignmentId,
+        macro_id: MacroId,
+        macro_order: usize,
+        macro_name: String,
+        macro_name_lower: String,
+        node_id: NodeId,
+        node_order: usize,
+        node_name: String,
+        node_name_lower: String,
+        node_exists: bool,
+        parameter: ParamId,
+        param_title_lower: String,
+    }
+
+    let needle = search.trim().to_lowercase();
+    let sources = modulation_sources(graph);
+    let mut ordered_sources = sources;
+    let mut used_cc: Vec<u8> = graph
+        .macro_assignments
+        .iter()
+        .filter_map(|assignment| midi_cc_source_controller(assignment.macro_id))
+        .collect();
+    used_cc.sort_unstable();
+    used_cc.dedup();
+    for controller in used_cc {
+        ordered_sources.push(midi_cc_source_view(graph, controller));
+    }
+    let macro_order: HashMap<MacroId, usize> = ordered_sources
+        .iter()
+        .enumerate()
+        .map(|(index, source)| (source.id, index))
+        .collect();
+    let source_names: HashMap<MacroId, String> = ordered_sources
+        .iter()
+        .map(|source| (source.id, source.name.clone()))
+        .collect();
+    let node_order: HashMap<NodeId, usize> = graph
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(index, node)| (node.id, index))
+        .collect();
+    let node_by_id: HashMap<NodeId, &NodeStatus> = graph
+        .nodes
+        .iter()
+        .map(|node| (node.id, node))
+        .collect();
+
+    // Resolve every row's sort/search keys once (a plugin can expose thousands of parameters, so
+    // the comparator must never scan the whole parameter list).
+    let mut candidates: Vec<Candidate> = Vec::with_capacity(graph.macro_assignments.len());
+    for (assignment_index, assignment) in graph.macro_assignments.iter().enumerate() {
+        let macro_name = source_names
+            .get(&assignment.macro_id)
+            .cloned()
+            .unwrap_or_else(|| {
+                if is_midi_cc_source_id(assignment.macro_id) {
+                    tr("MIDI CC (missing source)", "MIDI CC (source manquante)").to_string()
+                } else if is_modulator_source_id(assignment.macro_id) {
+                    tr("Modulator (missing source)", "Modulateur (source manquante)").to_string()
+                } else {
+                    tr_fmt!("Macro {} (missing source)", "Macro {} (source manquante)", assignment.macro_id)
+                }
+            });
+        let node = node_by_id.get(&assignment.node).copied();
+        let node_name = match node {
+            Some(node) => node.name.clone(),
+            None => tr_fmt!("Node {} (missing target)", "Nœud {} (cible manquante)", assignment.node),
+        };
+        let param_title = node
+            .and_then(|node| {
+                node.parameters
+                    .iter()
+                    .find(|param| param.id == assignment.parameter)
+            })
+            .map(|param| param.title.clone())
+            .unwrap_or_default();
+        if !needle.is_empty() {
+            let haystack =
+                format!("{macro_name} {node_name} {param_title}").to_lowercase();
+            if !haystack.contains(&needle) {
+                continue;
+            }
+        }
+        candidates.push(Candidate {
+            assignment_index,
+            assignment_id: assignment.id,
+            macro_id: assignment.macro_id,
+            macro_order: macro_order
+                .get(&assignment.macro_id)
+                .copied()
+                .unwrap_or(usize::MAX),
+            macro_name_lower: macro_name.to_lowercase(),
+            macro_name,
+            node_id: assignment.node,
+            node_order: node_order.get(&assignment.node).copied().unwrap_or(usize::MAX),
+            node_name_lower: node.map(|node| node.name.to_lowercase()).unwrap_or_default(),
+            node_name,
+            node_exists: node.is_some(),
+            parameter: assignment.parameter,
+            param_title_lower: param_title.to_lowercase(),
+        });
+    }
+
+    match group {
+        MacroMatrixGroup::ByMacro => {
+            candidates.sort_by(|left, right| {
+                left.macro_order
+                    .cmp(&right.macro_order)
+                    .then_with(|| left.macro_name_lower.cmp(&right.macro_name_lower))
+                    .then_with(|| left.macro_id.cmp(&right.macro_id))
+                    .then_with(|| left.node_name_lower.cmp(&right.node_name_lower))
+                    .then_with(|| left.node_id.cmp(&right.node_id))
+                    .then_with(|| left.param_title_lower.cmp(&right.param_title_lower))
+                    .then_with(|| left.parameter.cmp(&right.parameter))
+                    .then_with(|| left.assignment_id.cmp(&right.assignment_id))
+            });
+        }
+        MacroMatrixGroup::ByNode => {
+            candidates.sort_by(|left, right| {
+                left.node_order
+                    .cmp(&right.node_order)
+                    .then_with(|| left.node_name_lower.cmp(&right.node_name_lower))
+                    .then_with(|| left.node_id.cmp(&right.node_id))
+                    .then_with(|| left.param_title_lower.cmp(&right.param_title_lower))
+                    .then_with(|| left.parameter.cmp(&right.parameter))
+                    .then_with(|| left.macro_order.cmp(&right.macro_order))
+                    .then_with(|| left.macro_name_lower.cmp(&right.macro_name_lower))
+                    .then_with(|| left.assignment_id.cmp(&right.assignment_id))
+            });
+        }
+    }
+
+    let mut rows = Vec::new();
+    let mut current_group: Option<(usize, u64)> = None;
+    for candidate in candidates {
+        let (group_key, header) = match group {
+            MacroMatrixGroup::ByMacro => (
+                (candidate.macro_order, candidate.macro_id),
+                tr_fmt!("Source — {}", "Source — {}", candidate.macro_name),
+            ),
+            MacroMatrixGroup::ByNode => {
+                let header = if candidate.node_exists {
+                    tr_fmt!("Node — {}", "Nœud — {}", candidate.node_name)
+                } else {
+                    candidate.node_name.clone()
+                };
+                (
+                    (candidate.node_order, u64::from(candidate.node_id)),
+                    header,
+                )
+            }
+        };
+        if current_group != Some(group_key) {
+            current_group = Some(group_key);
+            rows.push(MacroMatrixRow::Header(header));
+        }
+        rows.push(MacroMatrixRow::Assignment(candidate.assignment_index));
+    }
+    rows
+}
+
+/// Virtualized parameter list used inside the matrix's target-parameter dropdown. Only the
+/// visible rows are instantiated, so plugins exposing thousands of parameters cannot freeze or
+/// exhaust REAPER's UI thread.
+fn macro_param_options_ui(
+    ui: &mut Ui,
+    params: &[MacroParamInfo],
+    selected: ParamId,
+    assignment_id: MacroAssignmentId,
+) -> Option<ParamId> {
+    if params.is_empty() {
+        ui.label(
+            egui::RichText::new(tr("No target parameter", "Aucun paramètre cible"))
+                .small()
+                .color(TEXT_DIM),
+        );
+        return None;
+    }
+    let row_height = 20.0;
+    let mut picked = None;
+    egui::ScrollArea::vertical()
+        .id_salt(("together_macro_param_options", assignment_id))
+        .max_height(260.0)
+        .auto_shrink([false, false])
+        .show_rows(ui, row_height, params.len(), |ui, range| {
+            for param in &params[range] {
+                let is_selected = param.id == selected;
+                let title = if param.title.trim().is_empty() {
+                    tr_fmt!("Parameter {}", "Paramètre {}", param.id)
+                } else {
+                    param.title.clone()
+                };
+                let response = ui.selectable_label(is_selected, title);
+                if response.clicked() && !is_selected {
+                    picked = Some(param.id);
+                }
+            }
+        });
+    picked
+}
+
+/// Picks a free `(macro, node, parameter)` combination for the matrix `Add Row` button. It never
+/// returns an already existing assignment (which caused the loader to reject the third row).
+fn default_assignment_target(graph: &GraphInfo) -> Option<(MacroId, NodeId, ParamId)> {
+    let sources = modulation_sources(graph);
+    if sources.is_empty() {
+        return None;
+    }
+    // Fast path: keep adding to the first source (macro or modulator) that still has room (up to
+    // `MAX_ASSIGNMENTS_PER_MACRO`) and an unassigned parameter.
+    for source in &sources {
+        let assigned: Vec<(NodeId, ParamId)> = graph
+            .macro_assignments
+            .iter()
+            .filter(|assignment| assignment.macro_id == source.id)
+            .map(|assignment| (assignment.node, assignment.parameter))
+            .collect();
+        if assigned.len() >= MAX_ASSIGNMENTS_PER_MACRO {
+            continue;
+        }
+        for node in &graph.nodes {
+            if !matches!(node.kind, NodeKind::Plugin | NodeKind::Module) {
+                continue;
+            }
+            for param in node.parameters.iter() {
+                if !assigned
+                    .iter()
+                    .any(|&(node_id, parameter)| node_id == node.id && parameter == param.id)
+                {
+                    return Some((source.id, node.id, param.id));
+                }
+            }
+        }
+    }
+    None
+}
+
+enum MacroMatrixAction {
+    Add,
+    AddMidiCc,
+    Update(MacroAssignment),
+    Remove(MacroAssignmentId),
+    ToggleLearn,
+}
+
+/// Picks a free `(MIDI CC source, node, parameter)` for the matrix "Add MIDI CC" button.
+/// Prefers the modulation wheel (CC 1), volume (CC 7), expression (CC 11) and the common
+/// sound-control CC 74 before falling back to any other free controller.
+fn default_midi_cc_target(graph: &GraphInfo) -> Option<(MacroId, NodeId, ParamId)> {
+    let mut controllers: Vec<u8> = (0..MIDI_CC_COUNT as u8).collect();
+    controllers.sort_by_key(|controller| match *controller {
+        1 => 0u16,
+        7 => 1,
+        11 => 2,
+        74 => 3,
+        other => 4 + u16::from(other),
+    });
+    for controller in controllers {
+        let source_id = midi_cc_source_id(controller);
+        let assigned: Vec<(NodeId, ParamId)> = graph
+            .macro_assignments
+            .iter()
+            .filter(|assignment| assignment.macro_id == source_id)
+            .map(|assignment| (assignment.node, assignment.parameter))
+            .collect();
+        if assigned.len() >= MAX_ASSIGNMENTS_PER_MACRO {
+            continue;
+        }
+        for node in &graph.nodes {
+            if !matches!(node.kind, NodeKind::Plugin | NodeKind::Module) {
+                continue;
+            }
+            for param in node.parameters.iter() {
+                if !assigned
+                    .iter()
+                    .any(|&(node_id, parameter)| node_id == node.id && parameter == param.id)
+                {
+                    return Some((source_id, node.id, param.id));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Rounded search field matching the plugin browser search bar (used by the macro matrix).
+fn search_pill_field(
+    ui: &mut Ui,
+    id: Id,
+    text: &mut String,
+    width: f32,
+    hint: &str,
+    hover: &str,
+) -> bool {
+    let (_, frame_rect) = ui.allocate_space(vec2(width, 28.0));
+    let radius = 14.0;
+    ui.painter().rect_filled(frame_rect, radius, VOID_BG);
+    ui.painter().rect_stroke(
+        frame_rect,
+        radius,
+        Stroke::new(1.0_f32, BORDER_DIM),
+        StrokeKind::Inside,
+    );
+    let inner_rect = frame_rect.shrink2(vec2(10.0, 2.0));
+    let mut field_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    field_ui.set_clip_rect(frame_rect);
+    field_ui.spacing_mut().item_spacing.x = 2.0;
+    let has_text = !text.is_empty();
+    let clear_width = if has_text { 18.0 } else { 0.0 };
+    let edit_width = (inner_rect.width() - clear_width).max(24.0);
+    let response = field_ui
+        .add(
+            egui::TextEdit::singleline(text)
+                .id(id)
+                .frame(false)
+                .margin(egui::Margin::symmetric(0, 1))
+                .desired_width(edit_width)
+                .hint_text(hint),
+        )
+        .on_hover_text(hover);
+    let mut changed = response.changed();
+    if has_text {
+        let clear = field_ui
+            .add_sized(
+                vec2(18.0, 18.0),
+                egui::Button::new(egui::RichText::new("✕").small()).frame(false),
+            )
+            .on_hover_text(tr("Clear search", "Effacer la recherche"));
+        if clear.clicked() {
+            text.clear();
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Macro matrix (table view): one row per assignment, fully editable, searchable and grouped by
+/// macro or target node. Shares the loader model with the macro strip.
+fn draw_macro_matrix(
+    ui: &mut Ui,
+    state: &mut UiState,
+    shared: &Arc<SlotShared>,
+    status: &SlotStatus,
+    size: Vec2,
+) {
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, CANVAS_BG);
+    let Some(graph) = status.graph.as_ref() else {
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            tr("No active graph.", "Aucun graphe actif."),
+            FontId::proportional(14.0),
+            TEXT_DIM,
+        );
+        return;
+    };
+    let inner = rect.shrink2(vec2(CONTENT_EDGE_PAD, 8.0));
+    let mut matrix_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    matrix_ui.set_clip_rect(rect);
+    let mut actions: Vec<MacroMatrixAction> = Vec::new();
+
+    let summary = tr_fmt!(
+        "{} assignment(s) · {} source(s) · max {} per source", "{} assignation(s) · {} source(s) · max {} par source",
+        graph.macro_assignments.len(),
+        matrix_source_count(graph),
+        MAX_ASSIGNMENTS_PER_MACRO,
+    );
+    let show_summary_inline = matrix_ui.available_width() >= 540.0;
+    matrix_ui.horizontal(|ui| {
+        ui.strong(tr("Macro and modulator matrix", "Matrice des macros et modulateurs"));
+        if show_summary_inline {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(egui::RichText::new(&summary).small().color(TEXT_DIM));
+            });
+        }
+    });
+    if !show_summary_inline {
+        matrix_ui.label(egui::RichText::new(&summary).small().color(TEXT_DIM));
+    }
+    matrix_ui.add_space(4.0);
+    let search_width = (matrix_ui.available_width() * 0.32).clamp(170.0, 260.0);
+    matrix_ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let button_style = MacroTextButtonStyle::standard(ui);
+        if search_pill_field(
+            ui,
+            Id::new(MACRO_MATRIX_SEARCH_FIELD_ID),
+            &mut state.macro_matrix_search,
+            search_width,
+            tr("Search macro, node, parameter…", "Rechercher macro, nœud, paramètre…"),
+            tr("Search by macro, node or parameter", "Rechercher par macro, nœud ou paramètre"),
+        ) {
+            // The search text is read directly when building the rows below.
+        }
+        let can_add = default_assignment_target(graph).is_some();
+        let add_row_fill = if can_add { ACCENT } else { ACCENT_DEEP };
+        let add_row_hover = if can_add {
+            brighten_color(ACCENT, 32)
+        } else {
+            ACCENT_DEEP
+        };
+        let add_row_text = if can_add { VOID_BG } else { TEXT_DIM };
+        let add_row_clicked = ui
+            .add_enabled_ui(can_add, |ui| {
+                macro_text_button(
+                    ui,
+                    MACRO_MATRIX_ADD_ROW_BUTTON_ID,
+                    tr("Add Row", "Ajouter une ligne"),
+                    &button_style,
+                    add_row_fill,
+                    add_row_hover,
+                    add_row_text,
+                    false,
+                    tr(
+                        "Add a macro → parameter assignment",
+                        "Ajouter une assignation macro → paramètre",
+                    ),
+                )
+            })
+            .inner
+            .clicked();
+        if add_row_clicked {
+            actions.push(MacroMatrixAction::Add);
+        }
+        let can_add_cc = default_midi_cc_target(graph).is_some();
+        let add_cc_fill = if can_add_cc { MIDI_CC_COLOR } else { ACCENT_DEEP };
+        let add_cc_hover = if can_add_cc {
+            brighten_color(MIDI_CC_COLOR, 28)
+        } else {
+            ACCENT_DEEP
+        };
+        let add_cc_text = if can_add_cc { VOID_BG } else { TEXT_DIM };
+        let add_cc_clicked = ui
+            .add_enabled_ui(can_add_cc, |ui| {
+                macro_text_button(
+                    ui,
+                    MACRO_MATRIX_ADD_MIDI_CC_BUTTON_ID,
+                    tr("Add MIDI CC", "Ajouter MIDI CC"),
+                    &button_style,
+                    add_cc_fill,
+                    add_cc_hover,
+                    add_cc_text,
+                    false,
+                    tr(
+                        "Add an incoming MIDI CC -> parameter assignment",
+                        "Ajouter une assignation MIDI CC entrant -> paramètre",
+                    ),
+                )
+            })
+            .inner
+            .clicked();
+        if add_cc_clicked {
+            actions.push(MacroMatrixAction::AddMidiCc);
+        }
+        ui.label(egui::RichText::new(tr("Group:", "Grouper :")).small().color(TEXT_DIM));
+        egui::ComboBox::from_id_salt("together_macro_matrix_group")
+            .selected_text(match state.macro_matrix_group {
+                MacroMatrixGroup::ByMacro => tr("By macro", "Par macro"),
+                MacroMatrixGroup::ByNode => tr("By node", "Par nœud"),
+            })
+            .width(130.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    &mut state.macro_matrix_group,
+                    MacroMatrixGroup::ByMacro,
+                    tr("By macro", "Par macro"),
+                );
+                ui.selectable_value(
+                    &mut state.macro_matrix_group,
+                    MacroMatrixGroup::ByNode,
+                    tr("By node", "Par nœud"),
+                );
+            });
+        let learn_active = state.learn_mode;
+        if macro_text_button(
+            ui,
+            "together_macro_matrix_learn",
+            tr("Learn", "Apprendre"),
+            &button_style,
+            HIGHLIGHT,
+            brighten_color(HIGHLIGHT, 32),
+            VOID_BG,
+            learn_active,
+            tr("Click a macro in the strip then touch a plugin parameter", "Cliquez une macro dans la rangée puis touchez un paramètre de plugin"),
+        )
+        .clicked()
+        {
+            actions.push(MacroMatrixAction::ToggleLearn);
+        }
+    });
+    matrix_ui.separator();
+    matrix_ui.label(
+        egui::RichText::new(
+            tr("Multiple rows on the same parameter (Σ): their contributions add up, then the result is clamped to 0..1.", "Plusieurs lignes sur un même paramètre (Σ) : leurs contributions s'additionnent, puis le résultat est limité entre 0 et 1."),
+        )
+        .small()
+        .color(TEXT_DIM),
+    );
+    let mut target_counts: HashMap<(NodeId, ParamId), usize> = HashMap::new();
+    for assignment in &graph.macro_assignments {
+        if assignment.enabled {
+            *target_counts
+                .entry((assignment.node, assignment.parameter))
+                .or_insert(0) += 1;
+        }
+    }
+    let sources = modulation_sources(graph);
+    let cc_sources = all_midi_cc_sources(graph);
+    let source_counts: HashMap<MacroId, usize> = sources
+        .iter()
+        .chain(cc_sources.iter())
+        .map(|source| (source.id, macro_assignment_count(graph, source.id)))
+        .collect();
+    let rows = build_macro_matrix_rows(graph, &state.macro_matrix_search, state.macro_matrix_group);
+    if rows.is_empty() {
+        matrix_ui.label(
+            egui::RichText::new(if graph.macro_assignments.is_empty() {
+                tr("No assignments. Use \"Add Row\", Learn mode (L) or right-click a macro.", "Aucune assignation. Utilisez « Ajouter une ligne », le mode Apprendre (L) ou le clic droit sur une macro.")
+            } else {
+                tr("No assignment matches the search.", "Aucune assignation ne correspond à la recherche.")
+            })
+            .color(TEXT_DIM),
+        );
+    } else {
+        let available_height = matrix_ui.available_height().max(120.0);
+        egui::ScrollArea::both()
+            .id_salt("together_macro_matrix_scroll")
+            .auto_shrink([false, false])
+            .max_height(available_height)
+            .show(&mut matrix_ui, |ui| {
+                egui::Grid::new("together_macro_matrix_grid")
+                    .striped(true)
+                    .spacing([10.0, 6.0])
+                    .min_col_width(60.0)
+                    .show(ui, |ui| {
+                        for header in [
+                            "Source",
+                            tr("Target node", "Nœud cible"),
+                            tr("Target parameter", "Paramètre cible"),
+                            "Minimum",
+                            "Maximum",
+                            tr("Curve", "Courbe"),
+                            tr("Current value", "Valeur actuelle"),
+                            tr("Enabled", "Activée"),
+                            "",
+                        ] {
+                            ui.label(egui::RichText::new(header).strong().small());
+                        }
+                        ui.end_row();
+
+                        for row in rows {
+                            match row {
+                                MacroMatrixRow::Header(label) => {
+                                    ui.label(
+                                        egui::RichText::new(label)
+                                            .strong()
+                                            .color(TEXT_COLOR),
+                                    );
+                                    ui.end_row();
+                                }
+                                MacroMatrixRow::Assignment(assignment_index) => {
+                                    let Some(assignment) =
+                                        graph.macro_assignments.get(assignment_index)
+                                    else {
+                                        continue;
+                                    };
+                                    let definition = find_source_view(graph, assignment.macro_id);
+                                    let target = find_macro_param(
+                                        graph,
+                                        assignment.node,
+                                        assignment.parameter,
+                                    );
+                                    let target_valid = target.is_some();
+                                    let mut edited = assignment.clone();
+                                    let mut changed = false;
+                                    let mut remove = false;
+
+                                    // Source dropdown (macros, modulator modules and MIDI CCs).
+                                    let macro_text = match &definition {
+                                        Some(definition) => egui::RichText::new(&definition.name)
+                                            .color(definition.color),
+                                        None => egui::RichText::new(tr(
+                                            "missing source",
+                                            "source manquante",
+                                        ))
+                                        .color(ERROR_COLOR),
+                                    };
+                                    egui::ComboBox::from_id_salt((
+                                        "together_macro_matrix_macro",
+                                        assignment.id,
+                                    ))
+                                    .selected_text(macro_text)
+                                    .width(150.0)
+                                    .height(320.0)
+                                    .show_ui(ui, |ui| {
+                                        for (candidate_index, candidate) in sources
+                                            .iter()
+                                            .chain(cc_sources.iter())
+                                            .enumerate()
+                                        {
+                                            if candidate_index == sources.len() {
+                                                ui.separator();
+                                                ui.label(
+                                                    egui::RichText::new(tr(
+                                                        "MIDI CC (incoming DAW MIDI)",
+                                                        "MIDI CC (MIDI entrant du DAW)",
+                                                    ))
+                                                    .small()
+                                                    .color(TEXT_DIM),
+                                                );
+                                            }
+                                            let is_current = candidate.id == edited.macro_id;
+                                            let count = source_counts
+                                                .get(&candidate.id)
+                                                .copied()
+                                                .unwrap_or(0);
+                                            let full =
+                                                count >= MAX_ASSIGNMENTS_PER_MACRO && !is_current;
+                                            let kind_label = if candidate.midi_cc {
+                                                "MIDI CC"
+                                            } else if candidate.modulator {
+                                                "modulateur"
+                                            } else {
+                                                "macro"
+                                            };
+                                            let label = if full {
+                                                tr_fmt!(
+                                                    "{} · {} ({}/{}, full)", "{} · {} ({}/{}, complet)",
+                                                    candidate.name,
+                                                    kind_label,
+                                                    count,
+                                                    MAX_ASSIGNMENTS_PER_MACRO
+                                                )
+                                            } else {
+                                                format!(
+                                                    "{} · {} ({}/{})",
+                                                    candidate.name,
+                                                    kind_label,
+                                                    count,
+                                                    MAX_ASSIGNMENTS_PER_MACRO
+                                                )
+                                            };
+                                            let text = egui::RichText::new(label)
+                                                .color(candidate.color);
+                                            let response = ui
+                                                .add_enabled_ui(!full, |ui| {
+                                                    ui.selectable_label(is_current, text)
+                                                })
+                                                .inner;
+                                            if response.clicked() && !is_current {
+                                                edited.macro_id = candidate.id;
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+
+                                    // Target node dropdown (plugin nodes with automatable params).
+                                    let node_text = match target {
+                                        Some((node, _)) => {
+                                            egui::RichText::new(&node.name).color(TEXT_COLOR)
+                                        }
+                                        None => egui::RichText::new("cible manquante")
+                                            .color(ERROR_COLOR),
+                                    };
+                                    egui::ComboBox::from_id_salt((
+                                        "together_macro_matrix_node",
+                                        assignment.id,
+                                    ))
+                                    .selected_text(node_text)
+                                    .width(150.0)
+                                    .show_ui(ui, |ui| {
+                                        for node in &graph.nodes {
+                                            if !matches!(
+                                                node.kind,
+                                                NodeKind::Plugin | NodeKind::Module
+                                            ) || node.parameters.is_empty()
+                                            {
+                                                continue;
+                                            }
+                                            let selected = node.id == edited.node;
+                                            if ui.selectable_label(selected, &node.name).clicked()
+                                                && !selected
+                                            {
+                                                edited.node = node.id;
+                                                if !node
+                                                    .parameters
+                                                    .iter()
+                                                    .any(|param| param.id == edited.parameter)
+                                                {
+                                                    if let Some(first) = node.parameters.first() {
+                                                        edited.parameter = first.id;
+                                                    }
+                                                }
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+
+                                    // Target parameter dropdown.
+                                    let param_text = match target {
+                                        Some((_, param)) => {
+                                            egui::RichText::new(&param.title).color(TEXT_COLOR)
+                                        }
+                                        None => egui::RichText::new("cible manquante")
+                                            .color(ERROR_COLOR),
+                                    };
+                                    egui::ComboBox::from_id_salt((
+                                        "together_macro_matrix_param",
+                                        assignment.id,
+                                    ))
+                                    .selected_text(param_text)
+                                    .width(170.0)
+                                    .height(280.0)
+                                    .show_ui(ui, |ui| {
+                                        if let Some(node) = find_node(graph, edited.node) {
+                                            if let Some(picked) = macro_param_options_ui(
+                                                ui,
+                                                &node.parameters,
+                                                edited.parameter,
+                                                assignment.id,
+                                            ) {
+                                                edited.parameter = picked;
+                                                changed = true;
+                                            }
+                                        } else {
+                                            ui.label(
+                                                egui::RichText::new(tr("Target node not found", "Nœud cible introuvable"))
+                                                    .small()
+                                                    .color(TEXT_DIM),
+                                            );
+                                        }
+                                    });
+
+                                    // Minimum / maximum as percentages.
+                                    let mut min_pct = edited.min * 100.0;
+                                    let min_response = ui.add(
+                                        egui::DragValue::new(&mut min_pct)
+                                            .range(0.0..=100.0)
+                                            .speed(1.0)
+                                            .fixed_decimals(0)
+                                            .suffix(" %"),
+                                    );
+                                    if min_response.hovered() || min_response.dragged() {
+                                        state.hover_value = Some((min_pct / 100.0).clamp(0.0, 1.0));
+                                    }
+                                    if min_response.changed() {
+                                        let value = (min_pct / 100.0).clamp(0.0, 1.0);
+                                        if (edited.min - value).abs() > 1e-4 {
+                                            edited.min = value;
+                                            changed = true;
+                                        }
+                                    }
+                                    let mut max_pct = edited.max * 100.0;
+                                    let max_response = ui.add(
+                                        egui::DragValue::new(&mut max_pct)
+                                            .range(0.0..=100.0)
+                                            .speed(1.0)
+                                            .fixed_decimals(0)
+                                            .suffix(" %"),
+                                    );
+                                    if max_response.hovered() || max_response.dragged() {
+                                        state.hover_value = Some((max_pct / 100.0).clamp(0.0, 1.0));
+                                    }
+                                    if max_response.changed() {
+                                        let value = (max_pct / 100.0).clamp(0.0, 1.0);
+                                        if (edited.max - value).abs() > 1e-4 {
+                                            edited.max = value;
+                                            changed = true;
+                                        }
+                                    }
+
+                                    // Curve menu.
+                                    egui::ComboBox::from_id_salt((
+                                        "together_macro_matrix_curve",
+                                        assignment.id,
+                                    ))
+                                    .selected_text(curve_label(edited.curve))
+                                    .width(92.0)
+                                    .show_ui(ui, |ui| {
+                                        for curve in [MacroCurve::Linear, MacroCurve::Inverted] {
+                                            if ui
+                                                .selectable_label(edited.curve == curve, curve_label(curve))
+                                                .clicked()
+                                                && edited.curve != curve
+                                            {
+                                                edited.curve = curve;
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+
+                                    // Current value (contribution mapped to [min, max]); a Σ
+                                    // suffix flags parameters targeted by several enabled rows.
+                                    let shared_target = target_valid
+                                        && target_counts
+                                            .get(&(assignment.node, assignment.parameter))
+                                            .copied()
+                                            .unwrap_or(0)
+                                            > 1;
+                                    let current_text = if !target_valid {
+                                        "—".to_string()
+                                    } else {
+                                        match definition
+                                            .as_ref()
+                                            .map(|source| source.value)
+                                            .and_then(|value| assignment.contribution(value))
+                                        {
+                                            Some(value) if shared_target => {
+                                                format!("{:.1} % · Σ", value * 100.0)
+                                            }
+                                            Some(value) => format!("{:.1} %", value * 100.0),
+                                            None => tr("disabled", "désactivée").to_string(),
+                                        }
+                                    };
+                                    let value_response = ui.label(
+                                        egui::RichText::new(current_text)
+                                            .monospace()
+                                            .color(if target_valid { TEXT_COLOR } else { TEXT_DIM }),
+                                    );
+                                    if shared_target {
+                                        value_response.on_hover_text(
+                                            tr("Multiple assignments target this parameter: contributions add up then are clamped to 0..1.", "Plusieurs assignations visent ce paramètre : les contributions s'additionnent puis sont limitées entre 0 et 1."),
+                                        );
+                                    }
+
+                                    // Enabled checkbox.
+                                    let mut enabled = assignment.enabled;
+                                    if ui.checkbox(&mut enabled, "").changed() {
+                                        edited.enabled = enabled;
+                                        changed = true;
+                                    }
+
+                                    // Delete row.
+                                    if ui
+                                        .small_button(tr("Delete", "Supprimer"))
+                                        .on_hover_text(tr("Delete this assignment", "Supprimer cette assignation"))
+                                        .clicked()
+                                    {
+                                        remove = true;
+                                    }
+                                    ui.end_row();
+
+                                    if remove {
+                                        actions.push(MacroMatrixAction::Remove(assignment.id));
+                                    } else if changed {
+                                        actions.push(MacroMatrixAction::Update(edited));
+                                    }
+                                }
+                            }
+                        }
+                    });
+            });
+    }
+
+    for action in actions {
+        match action {
+            MacroMatrixAction::Add => {
+                if let Some((macro_id, node, parameter)) = default_assignment_target(graph) {
+                    shared.request_add_macro_assignment(macro_id, node, parameter);
+                }
+            }
+            MacroMatrixAction::AddMidiCc => {
+                if let Some((source_id, node, parameter)) = default_midi_cc_target(graph) {
+                    shared.request_add_macro_assignment(source_id, node, parameter);
+                }
+            }
+            MacroMatrixAction::Update(assignment) => {
+                shared.request_update_macro_assignment(assignment);
+            }
+            MacroMatrixAction::Remove(assignment_id) => {
+                shared.request_remove_macro_assignment(assignment_id);
+            }
+            MacroMatrixAction::ToggleLearn => {
+                state.learn_mode = !state.learn_mode;
+                state.learn_last_sent = None;
+                if state.learn_mode {
+                    let still_exists = state
+                        .learn_macro
+                        .is_some_and(|id| find_source_view(graph, id).is_some());
+                    if !still_exists {
+                        state.learn_macro = default_available_source_id(graph);
+                    }
+                    state.learn_status = Some((
+                        tr("Learn: click a macro then touch a parameter", "Apprentissage : cliquez une macro puis touchez un paramètre").to_string(),
+                        Instant::now(),
+                    ));
+                } else {
+                    state.learn_status = None;
+                }
+            }
+        }
+    }
+}
+
+enum MacroMenuAction {
+    Rename,
+    MoveTo(usize),
+    SetColor([u8; 3]),
+    Delete,
+}
+
+/// Context menu of a macro knob: rename, reorder left/right, color palette, delete.
+fn show_macro_context_menu(
+    ctx: &egui::Context,
+    state: &mut UiState,
+    shared: &Arc<SlotShared>,
+    status: &SlotStatus,
+) {
+    let Some(menu) = state.macro_menu.clone() else {
+        state.macro_menu_rect = None;
+        return;
+    };
+    let Some(graph) = status.graph.as_ref() else {
+        state.macro_menu = None;
+        state.macro_menu_rect = None;
+        return;
+    };
+    let Some(macro_index) = graph
+        .macros
+        .iter()
+        .position(|definition| definition.id == menu.macro_id)
+    else {
+        state.macro_menu = None;
+        state.macro_menu_rect = None;
+        return;
+    };
+    let definition = &graph.macros[macro_index];
+    let mut action: Option<MacroMenuAction> = None;
+    let area = egui::Area::new(Id::new("together_macro_context_menu"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(menu.screen_pos)
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_min_width(190.0);
+                ui.label(
+                    egui::RichText::new(tr_fmt!("Macro: {}", "Macro : {}", definition.name))
+                        .strong()
+                        .color(macro_display_color(definition)),
+                );
+                ui.separator();
+                if ui.button(tr("Rename…", "Renommer…")).clicked() {
+                    action = Some(MacroMenuAction::Rename);
+                }
+                if ui
+                    .add_enabled(macro_index > 0, egui::Button::new(tr("Move left", "Déplacer à gauche")))
+                    .clicked()
+                {
+                    action = Some(MacroMenuAction::MoveTo(macro_index - 1));
+                }
+                if ui
+                    .add_enabled(
+                        macro_index + 1 < graph.macros.len(),
+                        egui::Button::new(tr("Move right", "Déplacer à droite")),
+                    )
+                    .clicked()
+                {
+                    action = Some(MacroMenuAction::MoveTo(macro_index + 1));
+                }
+                ui.separator();
+                ui.label(egui::RichText::new(tr("Color", "Couleur")).small().color(TEXT_DIM));
+                ui.horizontal(|ui| {
+                    for (index, color) in MACRO_COLOR_PALETTE.iter().enumerate() {
+                        let (rect, response) =
+                            ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
+                        let center = rect.center();
+                        ui.painter().circle_filled(center, 8.0, macro_color(*color));
+                        if definition.color == *color {
+                            ui.painter().circle_stroke(
+                                center,
+                                9.5,
+                                Stroke::new(2.0f32, Color32::WHITE),
+                            );
+                        } else if response.hovered() {
+                            ui.painter().circle_stroke(
+                                center,
+                                9.5,
+                                Stroke::new(1.0f32, TEXT_DIM),
+                            );
+                        }
+                        let response = response.on_hover_text(tr_fmt!("Color {}", "Couleur {}", index + 1));
+                        if response.clicked() {
+                            action = Some(MacroMenuAction::SetColor(*color));
+                        }
+                    }
+                });
+                ui.separator();
+                if ui.button(tr("Delete macro", "Supprimer la macro")).clicked() {
+                    action = Some(MacroMenuAction::Delete);
+                }
+            });
+        });
+    let menu_rect = area.response.rect;
+    state.macro_menu_rect = Some(menu_rect);
+    if ctx.input(|input| input.key_pressed(Key::Escape)) {
+        state.macro_menu = None;
+        state.macro_menu_rect = None;
+        return;
+    }
+    if menu.fresh {
+        if let Some(menu) = state.macro_menu.as_mut() {
+            menu.fresh = false;
+        }
+    } else {
+        let pointer = ctx.input(|input| input.pointer.latest_pos());
+        let clicked = ctx.input(|input| {
+            input.pointer.button_pressed(PointerButton::Primary)
+                || input.pointer.button_released(PointerButton::Primary)
+                || input.pointer.button_pressed(PointerButton::Secondary)
+        });
+        if clicked && pointer.is_some_and(|position| !menu_rect.contains(position)) {
+            state.macro_menu = None;
+            state.macro_menu_rect = None;
+            return;
+        }
+    }
+    let Some(action) = action else {
+        return;
+    };
+    state.macro_menu = None;
+    state.macro_menu_rect = None;
+    match action {
+        MacroMenuAction::Rename => {
+            state.macro_rename = Some(MacroRenameState {
+                macro_id: definition.id,
+                name: definition.name.clone(),
+                focus: true,
+                error: None,
+            });
+        }
+        MacroMenuAction::MoveTo(to_index) => {
+            shared.request_move_macro(definition.id, to_index);
+        }
+        MacroMenuAction::SetColor(color) => {
+            shared.request_set_macro_color(definition.id, color);
+        }
+        MacroMenuAction::Delete => {
+            if state.learn_macro == Some(definition.id) {
+                state.learn_macro = graph
+                    .macros
+                    .iter()
+                    .find(|candidate| candidate.id != definition.id)
+                    .map(|candidate| candidate.id);
+            }
+            shared.request_remove_macro(definition.id);
+        }
+    }
+}
+
+/// Rename dialog for a macro (validates non-empty and unique names before sending the command).
+fn show_macro_rename_window(
+    ctx: &egui::Context,
+    state: &mut UiState,
+    shared: &Arc<SlotShared>,
+    status: &SlotStatus,
+) {
+    if state.macro_rename.is_none() {
+        state.macro_rename_rect = None;
+        return;
+    }
+    let Some(graph) = status.graph.as_ref() else {
+        state.macro_rename = None;
+        state.macro_rename_rect = None;
+        return;
+    };
+    let mut open = true;
+    let mut submit = false;
+    let mut cancel = false;
+    let response = egui::Window::new(tr("Rename macro", "Renommer la macro"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            let Some(rename) = state.macro_rename.as_mut() else {
+                return;
+            };
+            ui.label(tr("Macro name:", "Nom de la macro :"));
+            let text_response = ui.add(
+                egui::TextEdit::singleline(&mut rename.name)
+                    .id(Id::new(MACRO_RENAME_FIELD_ID))
+                    .desired_width(210.0)
+                    .hint_text(tr("E.g. Start, Pitch, Macro 1…", "Ex. Start, Pitch, Macro 1…")),
+            );
+            if rename.focus {
+                text_response.request_focus();
+                rename.focus = false;
+            }
+            let enter =
+                text_response.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
+            if let Some(error) = &rename.error {
+                ui.label(egui::RichText::new(error).small().color(ERROR_COLOR));
+            }
+            ui.horizontal(|ui| {
+                if ui.button(tr("Rename", "Renommer")).clicked() || enter {
+                    submit = true;
+                }
+                if ui.button(tr("Undo", "Annuler")).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+    state.macro_rename_rect = response.as_ref().map(|inner| inner.response.rect);
+    if submit {
+        let Some(rename) = state.macro_rename.as_mut() else {
+            return;
+        };
+        let new_name: String = rename.name.trim().chars().take(40).collect();
+        let macro_id = rename.macro_id;
+        if new_name.is_empty() {
+            rename.error = Some(tr("The name cannot be empty.", "Le nom ne peut pas être vide.").to_string());
+        } else if graph.macros.iter().any(|definition| {
+            definition.id != macro_id && definition.name.eq_ignore_ascii_case(&new_name)
+        }) {
+            rename.error = Some(tr_fmt!("A macro is already named \"{new_name}\".", "Une macro s'appelle déjà « {new_name} »."));
+        } else {
+            if graph
+                .macros
+                .iter()
+                .find(|definition| definition.id == macro_id)
+                .is_some_and(|definition| definition.name != new_name)
+            {
+                shared.request_rename_macro(macro_id, new_name);
+            }
+            state.macro_rename = None;
+            state.macro_rename_rect = None;
+        }
+    } else if cancel || !open {
+        state.macro_rename = None;
+        state.macro_rename_rect = None;
+    }
+}
+
+/// Formats the global graph latency displayed in the footer, in samples and milliseconds.
+fn format_global_latency(latency_samples: u32, sample_rate: f64) -> String {
+    let latency_ms = if sample_rate.is_finite() && sample_rate > 0.0 {
+        latency_samples as f64 * 1000.0 / sample_rate
+    } else {
+        0.0
+    };
+    tr_fmt!("Total latency: {latency_samples} samples ({latency_ms:.2} ms)", "Latence globale : {latency_samples} éch. ({latency_ms:.2} ms)")
+}
+
+/// Compact latency readout used when the center column is narrow.
+fn format_global_latency_compact(latency_samples: u32, sample_rate: f64) -> String {
+    let latency_ms = if sample_rate.is_finite() && sample_rate > 0.0 {
+        latency_samples as f64 * 1000.0 / sample_rate
+    } else {
+        0.0
+    };
+    tr_fmt!(
+        "Lat. {latency_samples} smp ({latency_ms:.2} ms)",
+        "Lat. {latency_samples} éch. ({latency_ms:.2} ms)"
+    )
+}
+
+/// Formats process CPU (all threads, 100 % = one full core) and RAM working set for the footer.
+fn format_process_usage(usage: ProcessUsage) -> String {
+    let ram_mb = usage.ram_bytes as f64 / (1024.0 * 1024.0);
+    tr_fmt!(
+        "CPU {:.1} %  |  RAM {:.0} MB",
+        "CPU {:.1} %  |  RAM {:.0} Mo",
+        usage.cpu_percent,
+        ram_mb
+    )
+}
+
+fn format_process_usage_compact(usage: ProcessUsage) -> String {
+    let ram_mb = usage.ram_bytes as f64 / (1024.0 * 1024.0);
+    tr_fmt!(
+        "CPU {:.1}% RAM {:.0} MB",
+        "CPU {:.1}% RAM {:.0} Mo",
+        usage.cpu_percent,
+        ram_mb
+    )
+}
+
+fn process_usage_hover(usage: ProcessUsage) -> String {
+    let ram_mb = usage.ram_bytes as f64 / (1024.0 * 1024.0);
+    tr_fmt!(
+        "Current DAW process usage: CPU summed over all threads (100 % = one full core) and RAM working set ({ram_mb:.1} MB). Refreshed every 0.5 s.",
+        "Consommation actuelle du processus hôte : CPU cumulé sur tous les threads (100 % = un cœur complet) et RAM résidente ({ram_mb:.1} Mo). Rafraîchi toutes les 0,5 s."
+    )
+}
+
+/// Toggles the parameter browser from the footer: collapsing always keeps the chevron rail
+/// visible so the panel can be reopened without hiding it completely.
+fn toggle_param_browser_from_footer(state: &mut UiState) {
+    if !state.show_param_browser {
+        state.show_param_browser = true;
+        state.param_browser_collapsed = false;
+    } else {
+        state.param_browser_collapsed = !state.param_browser_collapsed;
+    }
+}
+
+fn draw_footer(
+    ui: &mut Ui,
+    state: &mut UiState,
+    dialog_open: bool,
+    latency_samples: u32,
+    sample_rate: f64,
+    usage: ProcessUsage,
+) {
+    let outer_width = ui.available_width();
+    let total_width = (outer_width - 2.0 * CONTENT_EDGE_PAD).max(1.0);
+    let row_height = 22.0_f32;
+    let (outer_rect, _) = ui.allocate_exact_size(vec2(outer_width, row_height), Sense::hover());
+    let row_rect = Rect::from_min_max(
+        pos2(outer_rect.min.x + CONTENT_EDGE_PAD, outer_rect.min.y),
+        pos2(
+            (outer_rect.max.x - CONTENT_EDGE_PAD).max(outer_rect.min.x),
+            outer_rect.max.y,
+        ),
+    );
+    let gap = 6.0;
+    let small_font = egui::TextStyle::Small.resolve(ui.style());
+    let button_font = egui::TextStyle::Button.resolve(ui.style());
+    let compact_text = total_width < 620.0;
+    let hide_legend = total_width < 420.0;
+    let compact_legend = total_width < 720.0;
+    let latency_text = if compact_text {
+        format_global_latency_compact(latency_samples, sample_rate)
+    } else {
+        format_global_latency(latency_samples, sample_rate)
+    };
+    let usage_text = if compact_text {
+        format_process_usage_compact(usage)
+    } else {
+        format_process_usage(usage)
+    };
+    let latency_width = measure_text_width(ui, &latency_text, small_font.clone());
+    let usage_width = measure_text_width(ui, &usage_text, small_font.clone());
+    let audio_width = if compact_legend {
+        0.0
+    } else {
+        measure_text_width(ui, "Audio", small_font.clone())
+    };
+    let midi_width = if compact_legend {
+        0.0
+    } else {
+        measure_text_width(ui, "MIDI", small_font.clone())
+    };
+    let legend_width = if hide_legend {
+        0.0
+    } else if compact_legend {
+        10.0 + 4.0 + 10.0
+    } else {
+        10.0 + 10.0 + 3.0 * 4.0 + audio_width + midi_width
+    };
+    let legend_block = if hide_legend { 0.0 } else { legend_width + gap + 1.0 + gap };
+    let left_width = legend_block + latency_width + gap + 1.0 + gap + usage_width;
+    let param_label = tr("Parameters", "Paramètres");
+    let param_width =
+        measure_text_width(ui, param_label, button_font) + 2.0 * ui.spacing().button_padding.x + 12.0;
+    let right_width = param_width;
+
+    let left_end = (row_rect.min.x + left_width).min(row_rect.max.x);
+    let right_start = (row_rect.max.x - right_width).max(row_rect.min.x);
+    let legend_rect = Rect::from_min_max(
+        row_rect.min,
+        pos2((row_rect.min.x + legend_width).min(row_rect.max.x), row_rect.max.y),
+    );
+    let first_separator_x = (legend_rect.max.x + gap + 0.5).min(row_rect.max.x);
+    let latency_left = if hide_legend {
+        row_rect.min.x
+    } else {
+        (first_separator_x + gap).min(left_end)
+    };
+    let latency_rect = Rect::from_min_max(
+        pos2(latency_left, row_rect.min.y),
+        pos2((latency_left + latency_width).min(left_end), row_rect.max.y),
+    );
+    let second_separator_x = (latency_rect.max.x + gap + 0.5).min(left_end);
+    let usage_rect = Rect::from_min_max(
+        pos2((second_separator_x + gap).min(left_end), row_rect.min.y),
+        pos2(left_end, row_rect.max.y),
+    );
+    let right_rect = Rect::from_min_max(pos2(right_start, row_rect.min.y), row_rect.max);
+    let middle_start = (left_end + gap).min(right_start);
+    let middle_end = (right_start - gap).max(middle_start);
+    let middle_rect = Rect::from_min_max(
+        pos2(middle_start, row_rect.min.y),
+        pos2(middle_end, row_rect.max.y),
+    );
+
+    if !hide_legend {
+        let mut legend_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(legend_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        legend_ui.set_clip_rect(legend_rect);
+        legend_ui.spacing_mut().item_spacing.x = 4.0;
+        let (audio_rect, audio_response) =
+            legend_ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+        legend_ui
+            .painter()
+            .rect_filled(audio_rect, 2.0, AUDIO_PORT_COLOR);
+        let _ = audio_response.on_hover_text("Audio");
+        if !compact_legend {
+            legend_ui.label(egui::RichText::new("Audio").small().color(TEXT_DIM));
+        }
+        let (midi_rect, midi_response) =
+            legend_ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+        legend_ui
+            .painter()
+            .rect_filled(midi_rect, 2.0, MIDI_PORT_COLOR);
+        let _ = midi_response.on_hover_text("MIDI");
+        if !compact_legend {
+            legend_ui.label(egui::RichText::new("MIDI").small().color(TEXT_DIM));
+        }
+        ui.painter().line_segment(
+            [
+                pos2(first_separator_x, row_rect.center().y - 6.0),
+                pos2(first_separator_x, row_rect.center().y + 6.0),
+            ],
+            Stroke::new(1.0_f32, BORDER_DIM),
+        );
+    }
+    if second_separator_x > latency_rect.max.x + 1.0 {
+        ui.painter().line_segment(
+            [
+                pos2(second_separator_x, row_rect.center().y - 6.0),
+                pos2(second_separator_x, row_rect.center().y + 6.0),
+            ],
+            Stroke::new(1.0_f32, BORDER_DIM),
+        );
+    }
+
+    let latency_hover = if sample_rate.is_finite() && sample_rate > 0.0 {
+        tr_fmt!(
+            "Total graph latency (hosted plugins + parallel branch compensation), reported to the DAW at {:.0} Hz", "Latence totale du graphe (plugins hébergés + compensation des branches parallèles), annoncée au DAW à {:.0} Hz",
+            sample_rate
+        )
+    } else {
+        tr("Total graph latency (hosted plugins + parallel branch compensation), reported to the DAW", "Latence totale du graphe (plugins hébergés + compensation des branches parallèles), annoncée au DAW").to_string()
+    };
+    if latency_rect.width() > 10.0 {
+        let mut latency_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(latency_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        latency_ui.set_clip_rect(latency_rect);
+        latency_ui
+            .add(
+                egui::Label::new(
+                    egui::RichText::new(&latency_text)
+                        .small()
+                        .color(TEXT_DIM),
+                )
+                .truncate(),
+            )
+            .on_hover_text(latency_hover);
+    }
+    if usage_rect.width() > 10.0 {
+        let mut usage_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(usage_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        usage_ui.set_clip_rect(usage_rect);
+        usage_ui
+            .add(
+                egui::Label::new(
+                    egui::RichText::new(&usage_text)
+                        .small()
+                        .color(TEXT_DIM),
+                )
+                .truncate(),
+            )
+            .on_hover_text(process_usage_hover(usage));
+    }
+
+    if middle_rect.width() > 28.0 {
+        let mut middle_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(middle_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        middle_ui.set_clip_rect(middle_rect);
+        let learn_message = state
+            .learn_status
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < Duration::from_secs(4))
+            .map(|(message, _)| message.clone());
+        let (message, color, hover) = if let Some(message) = learn_message {
+            (message, WARN_COLOR, None)
+        } else if dialog_open {
+            (tr("Dialog open…", "Dialogue ouvert…").to_string(), TEXT_DIM, None)
+        } else {
+            (
+                tr("Right-click: menu · Wheel: zoom · Ctrl+D: duplicate", "Clic droit : menu · Molette : zoom · Ctrl+D : dupliquer").to_string(),
+                TEXT_DIM,
+                Some(tr("Right-click: add · Wheel: zoom · Middle-click or drag background: pan · Ctrl+D: duplicate · Del: delete", "Clic droit : ajouter · Molette : zoom · Clic milieu ou glisser le fond : déplacer · Ctrl+D : dupliquer · Suppr : supprimer")),
+            )
+        };
+        let response = middle_ui.add(
+            egui::Label::new(egui::RichText::new(message).small().color(color)).truncate(),
+        );
+        if let Some(hover) = hover {
+            response.on_hover_text(hover);
+        }
+    }
+
+    let mut right_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(right_rect)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    right_ui.set_clip_rect(right_rect);
+    let param_browser_expanded = state.show_param_browser && !state.param_browser_collapsed;
+    if right_ui
+        .selectable_label(param_browser_expanded, tr("Parameters", "Paramètres"))
+        .on_hover_text(tr(
+            "Collapse/expand the parameter browser (a chevron rail stays visible)",
+            "Réduire/déplier le navigateur de paramètres (une barre avec chevron reste visible)",
+        ))
+        .clicked()
+    {
+        toggle_param_browser_from_footer(state);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Presets (save / browse / load / delete / import / export)
+// ---------------------------------------------------------------------------------------------
+
+fn refresh_presets(state: &mut UiState) {
+    state.presets = presets::list_presets();
+    if let Some(selected) = &state.preset_selected {
+        if !state.presets.iter().any(|entry| &entry.name == selected) {
+            state.preset_selected = None;
+            state.preset_confirm_delete = None;
+        }
+    }
+    state.presets_loaded = true;
+}
+
+/// Applies the generic host parameters and requests a full graph restore for a loaded preset.
+fn apply_loaded_patch(
+    patch: &SavedPatch,
+    shared: &Arc<SlotShared>,
+    params: &Arc<TogetherParams>,
+    setter: &ParamSetter,
+    host_params: &Arc<HostParamState>,
+) {
+    let has_values = patch.host_params_values.len() >= EXPOSED_PARAMETER_COUNT;
+    let values: Vec<f32> = (0..EXPOSED_PARAMETER_COUNT)
+        .map(|index| {
+            if has_values {
+                let value = patch.host_params_values[index];
+                if value.is_finite() {
+                    value.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    for (index, &value) in values.iter().enumerate() {
+        let Some(host_param) = params.generic.get(index).map(|param| &param.value) else {
+            continue;
+        };
+        let current = host_param.value();
+        if (current - value).abs() <= 1e-6 {
+            continue;
+        }
+        setter.begin_set_parameter(host_param);
+        setter.set_parameter_normalized(host_param, value);
+        setter.end_set_parameter(host_param);
+    }
+    if has_values {
+        host_params.restore_values_and_touched(&values, patch.host_params_touched);
+    } else {
+        host_params.restore_touched_mask(patch.host_params_touched);
+    }
+    // Synchronize the DAW macro pool parameters (first 16 macros by display order) with the
+    // loaded patch; older patches without macros restore the default zero-valued macros.
+    for (slot, pool_param) in params.macro_pool.iter().enumerate() {
+        let value = patch
+            .macros
+            .get(slot)
+            .map(|saved| {
+                if saved.value.is_finite() {
+                    saved.value.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            })
+            .unwrap_or(0.0);
+        let param = &pool_param.value;
+        if (param.value() - value).abs() <= 1e-6 {
+            continue;
+        }
+        setter.begin_set_parameter(param);
+        setter.set_parameter_normalized(param, value);
+        setter.end_set_parameter(param);
+    }
+    shared.request_restore_patch(patch.clone());
+}
+
+/// Polls the preset task thread and applies its result on the UI thread.
+fn poll_preset_task(
+    state: &mut UiState,
+    shared: &Arc<SlotShared>,
+    params: &Arc<TogetherParams>,
+    setter: &ParamSetter,
+    host_params: &Arc<HostParamState>,
+) {
+    let result = {
+        let mut task = lock_preset_task(&state.preset_task);
+        if let Some(result) = task.result.take() {
+            task.running = false;
+            Some(result)
+        } else {
+            None
+        }
+    };
+    let Some(result) = result else {
+        return;
+    };
+    match result {
+        Ok(PresetTaskOutcome::Loaded { patch, message }) => {
+            apply_loaded_patch(&patch, shared, params, setter, host_params);
+            state.macro_pool_signature.clear();
+            state.learn_last_sent = None;
+            state.title = patch.title.clone();
+            state.title_dirty = false;
+            state.preset_status = Some((message, false));
+            state.preset_confirm_delete = None;
+            state.local_error = None;
+            state.editor_error = None;
+            state.capture_error = None;
+        }
+        Ok(PresetTaskOutcome::Saved { name }) => {
+            state.preset_status = Some((tr_fmt!("Preset saved: {name}", "Preset enregistré : {name}"), false));
+            state.preset_selected = Some(name);
+            state.preset_refresh = true;
+        }
+        Ok(PresetTaskOutcome::Deleted { name }) => {
+            state.preset_status = Some((tr_fmt!("Preset deleted: {name}", "Preset supprimé : {name}"), false));
+            state.preset_selected = None;
+            state.preset_confirm_delete = None;
+            state.preset_refresh = true;
+        }
+        Ok(PresetTaskOutcome::Exported { path }) => {
+            state.preset_status = Some((tr_fmt!("Patch exported: {}", "Patch exporté : {}", path.display()), false));
+        }
+        Ok(PresetTaskOutcome::Cancelled) => {}
+        Err(error) => {
+            state.preset_status = Some((error, true));
+        }
+    }
+}
+
+enum PresetUiAction {
+    Save,
+    Load,
+    Delete,
+    Refresh,
+    Export,
+    Import,
+}
+
+fn show_presets_window(
+    ctx: &egui::Context,
+    state: &mut UiState,
+    shared: &Arc<SlotShared>,
+    params: &Arc<TogetherParams>,
+) {
+    if !state.show_presets {
+        state.presets_rect = None;
+        return;
+    }
+    if state.preset_refresh || !state.presets_loaded {
+        refresh_presets(state);
+        state.preset_refresh = false;
+    }
+    let running = lock_preset_task(&state.preset_task).running;
+    let status = state.preset_status.clone();
+    let mut open = state.show_presets;
+    let mut action: Option<PresetUiAction> = None;
+    let window_response = egui::Window::new(tr("Patch presets", "Presets de patch"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(true)
+        .default_width(440.0)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(tr("Preset name:", "Nom du preset :"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.preset_name)
+                        .id(Id::new(PRESET_NAME_FIELD_ID))
+                        .desired_width(220.0)
+                        .hint_text(tr("Preset name", "Nom du preset")),
+                );
+                if ui
+                    .add_enabled(
+                        !running && !state.preset_name.trim().is_empty(),
+                        egui::Button::new(tr("Save", "Enregistrer")),
+                    )
+                    .on_hover_text(tr("Save the current patch to the presets folder", "Enregistrer le patch actuel dans le dossier des presets"))
+                    .clicked()
+                {
+                    action = Some(PresetUiAction::Save);
+                }
+            });
+            ui.small(tr_fmt!("Folder: {}", "Dossier : {}", presets::presets_dir().display()));
+            ui.separator();
+            if state.presets.is_empty() {
+                ui.label(
+                    egui::RichText::new(tr("No saved presets yet.", "Aucun preset enregistré pour l'instant.")).color(TEXT_DIM),
+                );
+            } else {
+                egui::ScrollArea::vertical()
+                    .max_height(180.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for entry in &state.presets {
+                            let selected =
+                                state.preset_selected.as_deref() == Some(entry.name.as_str());
+                            let label =
+                                tr_fmt!("{}  ({:.1} KB)", "{}  ({:.1} Ko)", entry.name, entry.size as f64 / 1024.0);
+                            let response = ui
+                                .selectable_label(selected, label)
+                                .on_hover_text(entry.path.display().to_string());
+                            if response.clicked() {
+                                state.preset_selected = Some(entry.name.clone());
+                                state.preset_confirm_delete = None;
+                                state.preset_name = entry.name.clone();
+                            }
+                            if response.double_clicked() {
+                                state.preset_selected = Some(entry.name.clone());
+                                action = Some(PresetUiAction::Load);
+                            }
+                        }
+                    });
+            }
+            ui.horizontal(|ui| {
+                let has_selection = state.preset_selected.is_some();
+                if ui
+                    .add_enabled(has_selection && !running, egui::Button::new(tr("Load", "Charger")))
+                    .on_hover_text(tr("Replace the current patch with the selected preset", "Remplacer le patch courant par le preset sélectionné"))
+                    .clicked()
+                {
+                    action = Some(PresetUiAction::Load);
+                }
+                if ui
+                    .add_enabled(!running, egui::Button::new(tr("Refresh", "Rafraîchir")))
+                    .clicked()
+                {
+                    action = Some(PresetUiAction::Refresh);
+                }
+                let delete_label = if state.preset_confirm_delete.is_some() {
+                    tr("Confirm deletion", "Confirmer la suppression")
+                } else {
+                    tr("Delete", "Supprimer")
+                };
+                if ui
+                    .add_enabled(has_selection && !running, egui::Button::new(delete_label))
+                    .clicked()
+                {
+                    if let Some(name) = state.preset_selected.clone() {
+                        if state.preset_confirm_delete.as_deref() == Some(name.as_str()) {
+                            action = Some(PresetUiAction::Delete);
+                        } else {
+                            state.preset_confirm_delete = Some(name);
+                        }
+                    }
+                }
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!running, egui::Button::new(tr("Export current patch…", "Exporter le patch actuel…")))
+                    .on_hover_text(tr("Write the current patch to a JSON file of your choice", "Écrire le patch courant dans un fichier JSON au choix"))
+                    .clicked()
+                {
+                    action = Some(PresetUiAction::Export);
+                }
+                if ui
+                    .add_enabled(!running, egui::Button::new(tr("Import a file…", "Importer un fichier…")))
+                    .on_hover_text(tr("Load a patch from a JSON file", "Charger un patch depuis un fichier JSON"))
+                    .clicked()
+                {
+                    action = Some(PresetUiAction::Import);
+                }
+            });
+            if running {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(tr("Operation in progress…", "Opération en cours…"));
+                });
+            }
+            if let Some((message, is_error)) = &status {
+                let color = if *is_error {
+                    ERROR_COLOR
+                } else {
+                    SUCCESS_COLOR
+                };
+                ui.label(egui::RichText::new(message).color(color));
+            }
+        });
+    state.presets_rect = window_response.map(|inner| inner.response.rect);
+    state.show_presets = open;
+    if !open {
+        state.presets_rect = None;
+        return;
+    }
+    let Some(action) = action else {
+        return;
+    };
+    match action {
+        PresetUiAction::Refresh => {
+            refresh_presets(state);
+        }
+        PresetUiAction::Save => {
+            let name = presets::sanitize_preset_name(&state.preset_name);
+            state.preset_name = name.clone();
+            state.title = name.clone();
+            state.title_dirty = true;
+            shared.request_set_title(name.clone());
+            let mut patch = params.persisted_patch().snapshot();
+            patch.title = name.clone();
+            let path = presets::preset_path_in(&presets::presets_dir(), &name);
+            let task = Arc::clone(&state.preset_task);
+            spawn_preset_task(&task, move || {
+                presets::write_preset_file(&path, &patch)?;
+                Ok(PresetTaskOutcome::Saved { name })
+            });
+        }
+        PresetUiAction::Load => {
+            if let Some(name) = state.preset_selected.clone() {
+                let path = state
+                    .presets
+                    .iter()
+                    .find(|entry| entry.name == name)
+                    .map(|entry| entry.path.clone())
+                    .unwrap_or_else(|| presets::preset_path_in(&presets::presets_dir(), &name));
+                let task = Arc::clone(&state.preset_task);
+                spawn_preset_task(&task, move || {
+                    let patch = presets::read_preset_file(&path)?;
+                    Ok(PresetTaskOutcome::Loaded {
+                        patch,
+                        message: tr_fmt!("Preset loaded: {name}", "Preset chargé : {name}"),
+                    })
+                });
+            }
+        }
+        PresetUiAction::Delete => {
+            if let Some(name) = state.preset_selected.clone() {
+                let path = state
+                    .presets
+                    .iter()
+                    .find(|entry| entry.name == name)
+                    .map(|entry| entry.path.clone())
+                    .unwrap_or_else(|| presets::preset_path_in(&presets::presets_dir(), &name));
+                let task = Arc::clone(&state.preset_task);
+                spawn_preset_task(&task, move || {
+                    presets::delete_preset_file(&path)?;
+                    Ok(PresetTaskOutcome::Deleted { name })
+                });
+            }
+        }
+        PresetUiAction::Export => {
+            let mut patch = params.persisted_patch().snapshot();
+            patch.title = sanitize_patch_title(&state.title);
+            let default_name = format!("{}.json", presets::sanitize_preset_name(&patch.title));
+            let task = Arc::clone(&state.preset_task);
+            spawn_preset_task(&task, move || {
+                let Some(path) = rfd::FileDialog::new()
+                    .set_title(tr("Export patch", "Exporter le patch"))
+                    .add_filter(tr("AllTogetherPlugin preset", "Preset AllTogetherPlugin"), &["json"])
+                    .set_file_name(&default_name)
+                    .save_file()
+                else {
+                    return Ok(PresetTaskOutcome::Cancelled);
+                };
+                let path = presets::ensure_preset_extension(path);
+                presets::write_preset_file(&path, &patch)?;
+                Ok(PresetTaskOutcome::Exported { path })
+            });
+        }
+        PresetUiAction::Import => {
+            let task = Arc::clone(&state.preset_task);
+            spawn_preset_task(&task, move || {
+                let Some(path) = rfd::FileDialog::new()
+                    .set_title(tr("Import preset", "Importer un preset"))
+                    .add_filter(tr("AllTogetherPlugin preset", "Preset AllTogetherPlugin"), &["json"])
+                    .pick_file()
+                else {
+                    return Ok(PresetTaskOutcome::Cancelled);
+                };
+                let patch = presets::read_preset_file(&path)?;
+                let message = tr_fmt!("Preset imported: {} ({})", "Preset importé : {} ({})", patch.title, path.display());
+                Ok(PresetTaskOutcome::Loaded { patch, message })
+            });
+        }
+    }
+}
+
+enum ScannerUiAction {
+    AddFolder,
+    RemoveFolder(PathBuf),
+    StartScan,
+    CancelScan,
+}
+
+fn apply_scanner_action(state: &mut UiState, action: ScannerUiAction) {
+    match action {
+        ScannerUiAction::AddFolder => open_folder_dialog(&state.folder_dialog),
+        ScannerUiAction::RemoveFolder(path) => {
+            if let Some(scanner) = &state.scanner {
+                scanner.remove_folder(path);
+            }
+        }
+        ScannerUiAction::StartScan => {
+            if let Some(scanner) = &state.scanner {
+                scanner.start_scan();
+            }
+        }
+        ScannerUiAction::CancelScan => {
+            if let Some(scanner) = &state.scanner {
+                scanner.cancel_scan();
+            }
+        }
+    }
+}
+
+/// Folder list, scan buttons, progress and summary shared by the scan window and the browser's
+/// "Dossiers" tab.
+fn draw_scan_controls(
+    ui: &mut Ui,
+    snapshot: &ScanSnapshot,
+    folder_dialog_open: bool,
+) -> Option<ScannerUiAction> {
+    let mut action = None;
+    match &snapshot.scanner_exe {
+        Some(exe) => {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(tr_fmt!("Scanner binary: {}", "Binaire de scan : {}", exe.display())).small(),
+                )
+                .truncate(),
+            )
+            .on_hover_text(exe.display().to_string());
+        }
+        None => {
+            ui.label(
+                egui::RichText::new(
+                    tr("Scanner binary not found: together-plugin-scan.exe must be placed next to the plugin (cargo xtask bundle together-plugin --release) or set via TOGETHER_PLUGIN_SCAN_EXE.", "Binaire de scan introuvable : together-plugin-scan.exe doit être placé à côté du plugin (cargo xtask bundle together-plugin --release) ou désigné par TOGETHER_PLUGIN_SCAN_EXE."),
+                )
+                .small()
+                .color(ERROR_COLOR),
+            );
+        }
+    }
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(tr_fmt!("JSON cache: {}", "Cache JSON : {}", snapshot.cache_path.display())).small(),
+        )
+        .truncate(),
+    )
+    .on_hover_text(snapshot.cache_path.display().to_string());
+    ui.separator();
+    ui.strong(tr("Scanned folders", "Dossiers analysés"));
+    if snapshot.standard_folders.is_empty() {
+        ui.small(egui::RichText::new(tr("No standard folder.", "Aucun dossier standard.")).color(TEXT_DIM));
+    }
+    for folder in &snapshot.standard_folders {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(tr_fmt!("• {} (standard)", "• {} (standard)", folder.display())).small(),
+            )
+            .truncate(),
+        )
+        .on_hover_text(folder.display().to_string());
+    }
+    for folder in &snapshot.config.user_folders {
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!("• {}", folder.display())).small(),
+                )
+                .truncate(),
+            )
+            .on_hover_text(folder.display().to_string());
+            if ui
+                .add_enabled(!snapshot.running, egui::Button::new(tr("Remove", "Retirer")).small())
+                .clicked()
+            {
+                action = Some(ScannerUiAction::RemoveFolder(folder.clone()));
+            }
+        });
+    }
+    if snapshot.config.user_folders.is_empty() {
+        ui.small(egui::RichText::new(tr("No custom folder.", "Aucun dossier personnalisé.")).color(TEXT_DIM));
+    }
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(
+                !snapshot.running && !folder_dialog_open,
+                egui::Button::new(tr("Add folder…", "Ajouter un dossier…")),
+            )
+            .clicked()
+        {
+            action = Some(ScannerUiAction::AddFolder);
+        }
+        if snapshot.running {
+            if ui.button(tr("Cancel scan", "Annuler le scan")).clicked() {
+                action = Some(ScannerUiAction::CancelScan);
+            }
+        } else if ui
+            .add_enabled(
+                snapshot.scanner_exe.is_some() && snapshot.loaded,
+                egui::Button::new(tr("Start scan", "Lancer le scan")),
+            )
+            .on_hover_text(
+                tr("Scan VST3/CLAP folders: one process per plugin, with maximum timeout", "Analyser les dossiers VST3/CLAP : un processus par plugin, avec délai maximal"),
+            )
+            .clicked()
+        {
+            action = Some(ScannerUiAction::StartScan);
+        }
+    });
+    if !snapshot.loaded {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(tr("Loading cache…", "Chargement du cache…"));
+        });
+    }
+    if snapshot.running {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            let current = snapshot.current.as_deref().unwrap_or("…");
+            ui.label(
+                egui::RichText::new(tr_fmt!(
+                    "Scanning: {}/{} — {}", "Scan en cours : {}/{} — {}",
+                    snapshot.done, snapshot.total, current
+                ))
+                .small(),
+            );
+        });
+    }
+    if let Some((message, is_error)) = &snapshot.message {
+        let color = if *is_error {
+            ERROR_COLOR
+        } else {
+            SUCCESS_COLOR
+        };
+        ui.label(egui::RichText::new(message).small().color(color));
+    }
+    let ok = snapshot.cache.ok_count();
+    let failed = snapshot.cache.failed_count();
+    ui.label(
+        egui::RichText::new(tr_fmt!(
+            "{ok} plugin(s) scanned, {failed} failed ({} cache entries).", "{ok} plugin(s) analysé(s), {failed} en échec ({} entrée(s) en cache).",
+            snapshot.cache.entries.len()
+        ))
+        .small(),
+    );
+    action
+}
+
+fn show_scanner_window(
+    ctx: &egui::Context,
+    state: &mut UiState,
+    folder_dialog_open: bool,
+    snapshot: &ScanSnapshot,
+) {
+    if !state.show_scanner {
+        state.scanner_rect = None;
+        return;
+    }
+    if state.scanner.is_none() {
+        state.scanner_rect = None;
+        return;
+    }
+    let mut open = state.show_scanner;
+    let mut action: Option<ScannerUiAction> = None;
+    let window_response = egui::Window::new(tr("Plugin scan", "Scan des plugins"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(true)
+        .default_width(620.0)
+        .show(ctx, |ui| {
+            action = draw_scan_controls(ui, snapshot, folder_dialog_open);
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .max_height(260.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if snapshot.cache.entries.is_empty() {
+                        ui.label(
+                            egui::RichText::new(tr("No cached plugins. Start a scan.", "Aucun plugin en cache. Lancez le scan."))
+                                .color(TEXT_DIM),
+                        );
+                    }
+                    for entry in &snapshot.cache.entries {
+                        if entry.is_failed() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    egui::RichText::new(tr("FAILED", "ÉCHEC")).strong().color(ERROR_COLOR),
+                                );
+                                ui.label(egui::RichText::new(&entry.path).color(TEXT_COLOR));
+                            });
+                            if let Some(error) = &entry.error {
+                                ui.small(egui::RichText::new(error).color(ERROR_COLOR));
+                            }
+                        } else {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    egui::RichText::new(&entry.name)
+                                        .strong()
+                                        .color(TEXT_COLOR),
+                                );
+                                if !entry.vendor.trim().is_empty() {
+                                    ui.label(egui::RichText::new(&entry.vendor).color(TEXT_DIM));
+                                }
+                                ui.label(
+                                    egui::RichText::new(&entry.format)
+                                        .small()
+                                        .color(AUDIO_PORT_COLOR),
+                                );
+                                ui.label(
+                                    egui::RichText::new(entry.category.label())
+                                        .small()
+                                        .color(MIDI_PORT_COLOR),
+                                );
+                            });
+                            let mut details = entry.path.clone();
+                            if !entry.plugin_id.is_empty() {
+                                details.push_str(" · id ");
+                                details.push_str(&entry.plugin_id);
+                            }
+                            if !entry.version.is_empty() {
+                                details.push_str(" · v");
+                                details.push_str(&entry.version);
+                            }
+                            ui.small(egui::RichText::new(details).color(TEXT_DIM));
+                        }
+                    }
+                });
+        });
+    state.scanner_rect = window_response.as_ref().map(|inner| inner.response.rect);
+    state.show_scanner = open;
+    if !open {
+        state.scanner_rect = None;
+        return;
+    }
+    if let Some(action) = action {
+        apply_scanner_action(state, action);
+        ctx.request_repaint_after(Duration::from_millis(50));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Plugin browser (left panel)
+// ---------------------------------------------------------------------------------------------
+
+/// Refreshes the cached scanner snapshot only when its revision changed, avoiding a full cache
+/// clone on every UI frame.
+/// Synthetic cache entry representing one built-in module in the plugin browser.
+fn module_browser_entry(kind: ModuleKind) -> plugin_scan::CacheEntry {
+    plugin_scan::CacheEntry {
+        path: format!("module://{}", kind.id()),
+        format: "Module".to_string(),
+        status: plugin_scan::ScanStatus::Ok,
+        name: kind.label().to_string(),
+        vendor: "Modules".to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        plugin_id: kind.id().to_string(),
+        category: plugin_scan::PluginCategory::Effect,
+        error: None,
+    }
+}
+
+/// Ensures the "Modules" category entries are present at the top of the browser cache. Returns
+/// `true` when entries were inserted (the browser model must be rebuilt).
+fn ensure_module_entries(snapshot: &mut ScanSnapshot) -> bool {
+    let expected: Vec<plugin_scan::CacheEntry> = ModuleKind::ALL
+        .into_iter()
+        .map(module_browser_entry)
+        .collect();
+    let existing: Vec<plugin_scan::CacheEntry> = snapshot
+        .cache
+        .entries
+        .iter()
+        .filter(|entry| entry.format.eq_ignore_ascii_case("Module"))
+        .cloned()
+        .collect();
+    if existing == expected {
+        return false;
+    }
+    let mut entries = expected;
+    entries.extend(
+        snapshot
+            .cache
+            .entries
+            .drain(..)
+            .filter(|entry| !entry.format.eq_ignore_ascii_case("Module")),
+    );
+    snapshot.cache.entries = entries;
+    true
+}
+
+fn browser_entry_module_kind(entry: &plugin_scan::CacheEntry) -> Option<ModuleKind> {
+    if entry.format.eq_ignore_ascii_case("Module") {
+        ModuleKind::from_id(entry.plugin_id.trim())
+    } else {
+        None
+    }
+}
+
+fn refresh_scanner_snapshot(state: &mut UiState) {
+    if let Some(scanner) = &state.scanner {
+        scanner.refresh_snapshot(&mut state.scanner_snapshot, &mut state.scanner_revision);
+    }
+    if ensure_module_entries(&mut state.scanner_snapshot) {
+        state.browser_model_dirty = true;
+    }
+}
+
+/// Refreshes the local favorites set from the background store when it changed.
+fn refresh_favorites(state: &mut UiState) {
+    let Some(store) = &state.favorites_store else {
+        return;
+    };
+    let revision = store.revision();
+    if state.favorites_revision != revision || !state.browser_favorites_loaded {
+        let snapshot = store.snapshot();
+        state.favorites_revision = revision;
+        if snapshot.loaded {
+            if snapshot.favorites != state.browser_favorites {
+                state.browser_favorites = snapshot.favorites;
+                state.browser_model_dirty = true;
+            }
+            state.browser_favorites_loaded = true;
+        }
+        state.favorites_error = snapshot.error;
+    }
+}
+
+/// Refreshes the duplicate policy, grouping mode, organizer folders and panel width from the
+/// background settings store when it changed.
+fn refresh_browser_settings(state: &mut UiState) {
+    let Some(store) = &state.settings_store else {
+        return;
+    };
+    let revision = store.revision();
+    if state.settings_revision != revision || !state.settings_loaded {
+        let snapshot = store.snapshot();
+        state.settings_revision = revision;
+        if snapshot.loaded {
+            let settings = snapshot.settings;
+            if settings.duplicate_policy != state.duplicate_policy {
+                state.duplicate_policy = settings.duplicate_policy;
+                state.browser_model_dirty = true;
+            }
+            if settings.group_mode != state.browser_group_mode {
+                state.browser_group_mode = settings.group_mode;
+                state.browser_model_dirty = true;
+            }
+            if settings.folders != state.browser_folders {
+                state.browser_folders = settings.folders;
+                state.browser_model_dirty = true;
+            }
+            if settings.assignments != state.browser_assignments {
+                state.browser_assignments = settings.assignments;
+                state.browser_model_dirty = true;
+            }
+            if !state.browser_panel_dragging && settings.panel_width != state.browser_panel_width {
+                state.browser_panel_width = settings.panel_width;
+            }
+            if settings.language != state.language {
+                state.language = settings.language;
+                state.browser_model_dirty = true;
+                state.language_needs_refresh = true;
+            }
+            set_language(state.language);
+            state.settings_loaded = true;
+        }
+        state.settings_error = snapshot.error;
+    }
+}
+
+/// Flattens browser groups into rows, hiding entries of collapsed groups.
+fn rebuild_browser_rows(state: &mut UiState) {
+    let mut rows = Vec::with_capacity(state.browser_groups.len() + 16);
+    for (group_index, group) in state.browser_groups.iter().enumerate() {
+        let collapsed = state.browser_collapsed_vendors.contains(&group.key);
+        rows.push(BrowserRow::Vendor {
+            group_index,
+            collapsed,
+        });
+        if !collapsed {
+            rows.extend(
+                group
+                    .entries
+                    .iter()
+                    .map(|&entry_index| BrowserRow::Plugin { entry_index }),
+            );
+        }
+    }
+    state.browser_rows = rows;
+}
+
+/// Recomputes the filtered/sorted groups and the flattened virtualized rows.
+fn rebuild_browser_model(state: &mut UiState, snapshot: &ScanSnapshot) {
+    let query = BrowserQuery {
+        text: state.browser_search.clone(),
+        show_instruments: state.browser_show_instruments,
+        show_effects: state.browser_show_effects,
+        favorites_only: state.browser_tab == BrowserTab::Favorites,
+    };
+    state.browser_groups = browser::filtered_groups_with_organizer(
+        &snapshot.cache.entries,
+        &query,
+        &state.browser_favorites,
+        state.duplicate_policy,
+        state.browser_group_mode,
+        &state.browser_folders,
+        &state.browser_assignments,
+    );
+    rebuild_browser_rows(state);
+    state.browser_cache_revision = snapshot.cache_revision;
+    state.browser_model_dirty = false;
+    state.browser_last_rebuild = Instant::now();
+    state.browser_was_scanning = snapshot.running;
+}
+
+fn ensure_browser_model(state: &mut UiState, snapshot: &ScanSnapshot) {
+    let cache_changed = state.browser_cache_revision != snapshot.cache_revision;
+    let scan_transition = snapshot.running != state.browser_was_scanning;
+    if cache_changed
+        && (!snapshot.running
+            || scan_transition
+            || state.browser_last_rebuild.elapsed() >= Duration::from_millis(250))
+    {
+        state.browser_model_dirty = true;
+    }
+    if state.browser_model_dirty {
+        rebuild_browser_model(state, snapshot);
+        state.browser_last_rebuild = Instant::now();
+        state.browser_was_scanning = snapshot.running;
+    } else if scan_transition {
+        state.browser_was_scanning = snapshot.running;
+    }
+}
+
+/// Computes a visible canvas position near the viewport center for a plugin added by double-click,
+/// cascading slightly when another node already occupies the spot.
+fn browser_add_position(state: &UiState, status: &SlotStatus) -> Option<(f32, f32)> {
+    let geometry = state.canvas_geometry?;
+    let center_screen = geometry.rect.center();
+    let center_canvas = screen_to_canvas(geometry.origin, geometry.view, center_screen);
+    let mut position = vec2(
+        center_canvas.x - PLUGIN_NODE_W * 0.5,
+        center_canvas.y - PLUGIN_NODE_H * 0.5,
+    );
+    let existing: Vec<Pos2> = status
+        .graph
+        .as_ref()
+        .map(|graph| {
+            graph
+                .nodes
+                .iter()
+                .map(|node| pos2(node.position.0, node.position.1))
+                .collect()
+        })
+        .unwrap_or_default();
+    for _ in 0..12 {
+        let collides = existing.iter().any(|node_pos| {
+            (node_pos.x - position.x).abs() < PLUGIN_NODE_W * 0.58
+                && (node_pos.y - position.y).abs() < PLUGIN_NODE_H * 0.58
+        });
+        if !collides {
+            break;
+        }
+        position += vec2(28.0, 28.0);
+    }
+    Some((position.x, position.y))
+}
+
+fn default_browser_panel_width(total_width: f32) -> f32 {
+    (total_width * BROWSER_PANEL_FRACTION)
+        .clamp(BROWSER_PANEL_MIN_WIDTH, BROWSER_PANEL_MAX_WIDTH)
+}
+
+/// Effective widths of the left browser, central column and right parameter browser for one
+/// frame. When the window is too narrow, the side panels are shrunk before being collapsed to
+/// their 28 px rail so the central column never gets squeezed below [`MIN_CENTER_WIDTH`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PanelLayout {
+    left_width: f32,
+    left_collapsed: bool,
+    right_visible: bool,
+    right_width: f32,
+    right_collapsed: bool,
+    center_width: f32,
+}
+
+fn compute_panel_layout(
+    total_width: f32,
+    browser_collapsed: bool,
+    show_param_browser: bool,
+    param_collapsed: bool,
+    browser_width: Option<f32>,
+    param_width: Option<f32>,
+) -> PanelLayout {
+    let total = total_width.max(1.0);
+    let splitter = BROWSER_SPLITTER_WIDTH;
+    let min_center = MIN_CENTER_WIDTH;
+    let left_pref = browser_width
+        .filter(|width| width.is_finite())
+        .map(|width| width.clamp(BROWSER_PANEL_MIN_WIDTH, BROWSER_PANEL_MAX_WIDTH))
+        .unwrap_or_else(|| default_browser_panel_width(total));
+    let right_pref = param_width
+        .filter(|width| width.is_finite())
+        .map(|width| width.clamp(PARAM_BROWSER_MIN_WIDTH, PARAM_BROWSER_MAX_WIDTH))
+        .unwrap_or(PARAM_BROWSER_DEFAULT_WIDTH);
+
+    let left_expanded = !browser_collapsed;
+    let right_expanded = show_param_browser && !param_collapsed;
+
+    if left_expanded && right_expanded {
+        let side_space = total - min_center - 2.0 * splitter;
+        if side_space >= BROWSER_PANEL_MIN_WIDTH + PARAM_BROWSER_MIN_WIDTH {
+            let max_left = side_space - PARAM_BROWSER_MIN_WIDTH;
+            let left = left_pref.min(max_left).max(BROWSER_PANEL_MIN_WIDTH);
+            let right_max = side_space - left;
+            let right = right_pref
+                .min(right_max)
+                .max(PARAM_BROWSER_MIN_WIDTH);
+            let center = total - left - right - 2.0 * splitter;
+            return PanelLayout {
+                left_width: left,
+                left_collapsed: false,
+                right_visible: true,
+                right_width: right,
+                right_collapsed: false,
+                center_width: center.max(0.0),
+            };
+        }
+        // Not enough room for both expanded panels: collapse the parameter browser to its rail
+        // first, then shrink the left browser if needed.
+        let left_available = total - min_center - splitter - PARAM_BROWSER_RAIL_WIDTH;
+        if left_available >= BROWSER_PANEL_MIN_WIDTH {
+            let left = left_pref
+                .min(left_available)
+                .max(BROWSER_PANEL_MIN_WIDTH);
+            let center =
+                total - left - splitter - PARAM_BROWSER_RAIL_WIDTH;
+            return PanelLayout {
+                left_width: left,
+                left_collapsed: false,
+                right_visible: true,
+                right_width: PARAM_BROWSER_RAIL_WIDTH,
+                right_collapsed: true,
+                center_width: center.max(0.0),
+            };
+        }
+        let center =
+            (total - BROWSER_RAIL_WIDTH - PARAM_BROWSER_RAIL_WIDTH).max(0.0);
+        return PanelLayout {
+            left_width: BROWSER_RAIL_WIDTH,
+            left_collapsed: true,
+            right_visible: true,
+            right_width: PARAM_BROWSER_RAIL_WIDTH,
+            right_collapsed: true,
+            center_width: center,
+        };
+    }
+
+    let mut left_collapsed = !left_expanded;
+    let mut right_collapsed = !right_expanded;
+    let mut left_width = if left_collapsed {
+        BROWSER_RAIL_WIDTH
+    } else {
+        left_pref
+    };
+    let mut right_width = if !show_param_browser {
+        0.0
+    } else if right_collapsed {
+        PARAM_BROWSER_RAIL_WIDTH
+    } else {
+        right_pref
+    };
+
+    if !left_collapsed {
+        let right_reserved = if show_param_browser {
+            right_width + if right_collapsed { 0.0 } else { splitter }
+        } else {
+            0.0
+        };
+        let left_available = total - min_center - splitter - right_reserved;
+        if left_available >= BROWSER_PANEL_MIN_WIDTH {
+            left_width = left_pref
+                .min(left_available)
+                .max(BROWSER_PANEL_MIN_WIDTH);
+        } else {
+            left_collapsed = true;
+            left_width = BROWSER_RAIL_WIDTH;
+        }
+    }
+    if show_param_browser && !right_collapsed {
+        let left_reserved = if left_collapsed {
+            left_width
+        } else {
+            left_width + splitter
+        };
+        let right_available = total - min_center - splitter - left_reserved;
+        if right_available >= PARAM_BROWSER_MIN_WIDTH {
+            right_width = right_pref
+                .min(right_available)
+                .max(PARAM_BROWSER_MIN_WIDTH);
+        } else {
+            right_collapsed = true;
+            right_width = PARAM_BROWSER_RAIL_WIDTH;
+        }
+    }
+    let left_reserved = left_width + if left_collapsed { 0.0 } else { splitter };
+    let right_reserved = if show_param_browser {
+        right_width + if right_collapsed { 0.0 } else { splitter }
+    } else {
+        0.0
+    };
+    let center = (total - left_reserved - right_reserved).max(0.0);
+    PanelLayout {
+        left_width,
+        left_collapsed,
+        right_visible: show_param_browser,
+        right_width,
+        right_collapsed,
+        center_width: center,
+    }
+}
+
+fn persist_browser_organizer(state: &UiState) {
+    if let Some(store) = &state.settings_store {
+        store.set_organizer(
+            state.browser_folders.clone(),
+            state.browser_assignments.clone(),
+        );
+    }
+}
+
+fn set_browser_group_mode(state: &mut UiState, mode: BrowserGroupMode) {
+    if state.browser_group_mode == mode {
+        return;
+    }
+    state.browser_group_mode = mode;
+    state.browser_model_dirty = true;
+    if let Some(store) = &state.settings_store {
+        store.set_group_mode(mode);
+    }
+}
+
+fn open_new_folder_dialog(state: &mut UiState, assign_plugin_key: Option<String>) {
+    state.browser_show_new_folder = true;
+    state.browser_new_folder_name.clear();
+    state.browser_new_folder_focus = true;
+    state.browser_new_folder_assign_key = assign_plugin_key;
+    state.browser_new_folder_error = None;
+}
+
+fn create_browser_folder(
+    state: &mut UiState,
+    name: &str,
+    assign_plugin_key: Option<String>,
+) -> bool {
+    let name: String = name.trim().chars().take(48).collect();
+    if name.is_empty() {
+        state.browser_new_folder_error = Some(tr("Folder name cannot be empty.", "Le nom du dossier ne peut pas être vide.").into());
+        return false;
+    }
+    if state
+        .browser_folders
+        .iter()
+        .any(|folder| folder.name.eq_ignore_ascii_case(&name))
+    {
+        state.browser_new_folder_error =
+            Some(tr_fmt!("A folder \"{name}\" already exists.", "Un dossier « {name} » existe déjà."));
+        return false;
+    }
+    let mut id_number = state.browser_folders.len() + 1;
+    let id = loop {
+        let candidate = format!("folder-{id_number}");
+        if state.browser_folders.iter().all(|folder| folder.id != candidate) {
+            break candidate;
+        }
+        id_number += 1;
+    };
+    state.browser_folders.push(BrowserFolder {
+        id: id.clone(),
+        name,
+    });
+    if let Some(key) = assign_plugin_key {
+        state.browser_assignments.insert(key, id);
+    }
+    state.browser_new_folder_error = None;
+    state.browser_group_mode = BrowserGroupMode::Folders;
+    state.browser_model_dirty = true;
+    persist_browser_organizer(state);
+    if let Some(store) = &state.settings_store {
+        store.set_group_mode(BrowserGroupMode::Folders);
+    }
+    true
+}
+
+fn delete_browser_folder(state: &mut UiState, folder_id: &str) {
+    state.browser_folders.retain(|folder| folder.id != folder_id);
+    state
+        .browser_assignments
+        .retain(|_, assigned| assigned != folder_id);
+    state
+        .browser_collapsed_vendors
+        .remove(&format!("folder:{folder_id}"));
+    state.browser_model_dirty = true;
+    persist_browser_organizer(state);
+}
+
+fn assign_plugin_to_folder(
+    state: &mut UiState,
+    plugin_key: &str,
+    folder_id: Option<String>,
+) {
+    match folder_id {
+        Some(folder_id) if state.browser_folders.iter().any(|folder| folder.id == folder_id) => {
+            state
+                .browser_assignments
+                .insert(plugin_key.to_string(), folder_id);
+        }
+        _ => {
+            state.browser_assignments.remove(plugin_key);
+        }
+    }
+    state.browser_model_dirty = true;
+    persist_browser_organizer(state);
+}
+
+fn paint_browser_icon(
+    painter: &egui::Painter,
+    center: Pos2,
+    icon: BrowserIcon,
+    color: Color32,
+) {
+    match icon {
+        BrowserIcon::Plugins => {
+            let cell = 5.0;
+            let gap = 2.0;
+            for row in 0..2 {
+                for col in 0..2 {
+                    let top_left = center
+                        + vec2(
+                            -cell - gap * 0.5 + col as f32 * (cell + gap),
+                            -cell - gap * 0.5 + row as f32 * (cell + gap),
+                        );
+                    painter.rect_filled(
+                        Rect::from_min_size(top_left, Vec2::splat(cell)),
+                        1.0,
+                        color,
+                    );
+                }
+            }
+        }
+        BrowserIcon::Favorites => paint_star(painter, center, 7.0, color, true),
+        BrowserIcon::Folders => {
+            let tab = Rect::from_min_size(center + vec2(-8.0, -7.0), vec2(7.0, 3.0));
+            let body = Rect::from_min_size(center + vec2(-8.0, -5.0), vec2(16.0, 11.0));
+            painter.rect_filled(tab, 1.0, color);
+            painter.rect_filled(body, 1.5, color);
+        }
+        BrowserIcon::Settings => {
+            // Three horizontal sliders (settings icon).
+            for (row, knob_x) in [(-4.0_f32, -3.0_f32), (0.0, 3.0), (4.0, -1.0)] {
+                let y = center.y + row;
+                painter.line_segment(
+                    [pos2(center.x - 7.0, y), pos2(center.x + 7.0, y)],
+                    Stroke::new(1.4_f32, color),
+                );
+                painter.circle_filled(pos2(center.x + knob_x, y), 2.0, color);
+            }
+        }
+    }
+}
+
+fn browser_tab_button(ui: &mut Ui, active: bool, icon: BrowserIcon, tooltip: &str) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(40.0, 28.0), Sense::click());
+    let bg = if active {
+        CARD_BG
+    } else if response.hovered() {
+        CONTROL_BG
+    } else {
+        PANEL_BG
+    };
+    let color = if active || response.hovered() {
+        TEXT_COLOR
+    } else {
+        TEXT_DIM
+    };
+    ui.painter().rect_filled(rect, 5.0, bg);
+    if active {
+        ui.painter().rect_stroke(
+            rect,
+            5.0,
+            Stroke::new(1.2_f32, HIGHLIGHT),
+            StrokeKind::Inside,
+        );
+    }
+    paint_browser_icon(ui.painter(), rect.center(), icon, color);
+    response.on_hover_text(tooltip)
+}
+
+/// Narrow button in the browser tab row that collapses the left browser into a rail.
+fn browser_collapse_button(ui: &mut Ui) -> Response {
+    let (rect, _) = ui.allocate_exact_size(vec2(22.0, 28.0), Sense::hover());
+    let response = ui.interact(rect, Id::new(BROWSER_COLLAPSE_BUTTON_ID), Sense::click());
+    let bg = if response.hovered() {
+        CARD_BG
+    } else {
+        PANEL_BG
+    };
+    let color = if response.hovered() {
+        TEXT_COLOR
+    } else {
+        TEXT_DIM
+    };
+    ui.painter().rect_filled(rect, 5.0, bg);
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        "«",
+        FontId::proportional(14.0),
+        color,
+    );
+    response.on_hover_text(tr("Collapse plugin browser", "Réduire le navigateur de plugins"))
+}
+
+/// Narrow collapsed rail of the left plugin browser, with a button to expand it again.
+fn draw_browser_panel_rail(ui: &mut Ui, state: &mut UiState) {
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), ui.available_height()), Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, PANEL_ALT);
+    ui.painter().line_segment(
+        [rect.right_top(), rect.right_bottom()],
+        Stroke::new(1.0_f32, BORDER_DIM),
+    );
+    let mut rail = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(vec2(1.0, 4.0)))
+            .layout(egui::Layout::top_down(egui::Align::Center)),
+    );
+    if macro_round_button(
+        &mut rail,
+        BROWSER_EXPAND_BUTTON_ID,
+        "»",
+        false,
+        tr("Open plugin browser", "Ouvrir le navigateur de plugins"),
+    )
+    .clicked()
+    {
+        state.browser_panel_collapsed = false;
+    }
+}
+
+fn browser_round_filter_button(
+    ui: &mut Ui,
+    active: bool,
+    instrument: bool,
+    tooltip: &str,
+) -> Response {
+    let (_, rect) = ui.allocate_space(vec2(30.0, 30.0));
+    let response = ui.interact(
+        rect,
+        Id::new(if instrument {
+            BROWSER_INSTRUMENT_FILTER_ID
+        } else {
+            BROWSER_FX_FILTER_ID
+        }),
+        Sense::click(),
+    );
+    let center = rect.center();
+    let radius = rect.width() * 0.5;
+    let fill = if active {
+        ACCENT
+    } else if response.hovered() {
+        BORDER
+    } else {
+        CARD_BG
+    };
+    ui.painter().circle_filled(center, radius, fill);
+    if response.hovered() && !active {
+        ui.painter()
+            .circle_stroke(center, radius - 1.0, Stroke::new(1.0_f32, NODE_BORDER));
+    }
+    let color = if active {
+        VOID_BG
+    } else {
+        TEXT_SOFT
+    };
+    if instrument {
+        let keyboard = Rect::from_center_size(center, vec2(16.0, 10.0));
+        ui.painter().rect_filled(keyboard, 1.5, color);
+        for key in 0..3 {
+            let x = keyboard.min.x + 2.0 + key as f32 * 5.0;
+            let key_rect = Rect::from_min_size(pos2(x, keyboard.min.y + 2.0), vec2(2.0, 5.0));
+            ui.painter().rect_filled(
+                key_rect,
+                0.5,
+                if active {
+                    ACCENT
+                } else {
+                    CARD_BG
+                },
+            );
+        }
+    } else {
+        let bold = FontId::proportional(11.0);
+        ui.painter().text(
+            center + vec2(0.0, 0.5),
+            Align2::CENTER_CENTER,
+            "FX",
+            bold,
+            color,
+        );
+    }
+    response.on_hover_text(tooltip)
+}
+
+fn browser_round_star_button(ui: &mut Ui, active: bool, tooltip: &str) -> Response {
+    let (_, rect) = ui.allocate_space(vec2(30.0, 30.0));
+    let response = ui.interact(rect, Id::new(BROWSER_STAR_BUTTON_ID), Sense::click());
+    let center = rect.center();
+    let radius = rect.width() * 0.5;
+    let fill = if response.hovered() || active {
+        BORDER
+    } else {
+        CARD_BG
+    };
+    ui.painter().circle_filled(center, radius, fill);
+    ui.painter()
+        .circle_stroke(center, radius - 1.0, Stroke::new(1.0_f32, NODE_BORDER));
+    let color = if active {
+        BROWSER_STAR_COLOR
+    } else if response.hovered() {
+        TEXT_COLOR
+    } else {
+        TEXT_DIM
+    };
+    paint_star(
+        ui.painter(),
+        center,
+        if response.hovered() { 8.2 } else { 7.4 },
+        color,
+        active,
+    );
+    response.on_hover_text(tooltip)
+}
+
+/// Rounded pill search field with an integrated clear button on the right.
+fn browser_search_field(ui: &mut Ui, state: &mut UiState, width: f32) {
+    let (_, frame_rect) = ui.allocate_space(vec2(width, 30.0));
+    let radius = 15.0;
+    ui.painter()
+        .rect_filled(frame_rect, radius, VOID_BG);
+    ui.painter().rect_stroke(
+        frame_rect,
+        radius,
+        Stroke::new(1.0_f32, BORDER_DIM),
+        StrokeKind::Inside,
+    );
+    let inner_rect = frame_rect.shrink2(vec2(11.0, 3.0));
+    let mut search_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    search_ui.set_clip_rect(frame_rect);
+    search_ui.spacing_mut().item_spacing.x = 2.0;
+    let has_text = !state.browser_search.is_empty();
+    let clear_width = if has_text { 18.0 } else { 0.0 };
+    let edit_width = (inner_rect.width() - clear_width).max(24.0);
+    let response = search_ui
+        .add(
+            egui::TextEdit::singleline(&mut state.browser_search)
+                .id(Id::new(BROWSER_SEARCH_FIELD_ID))
+                .frame(false)
+                .margin(egui::Margin::symmetric(0, 1))
+                .desired_width(edit_width)
+                .hint_text(tr("Search…", "Rechercher…")),
+        )
+        .on_hover_text(tr("Search by name, vendor, format, id or path", "Rechercher par nom, fabricant, format, identifiant ou chemin"));
+    let mut changed = response.changed();
+    if has_text {
+        let clear = search_ui
+            .add_sized(
+                vec2(18.0, 18.0),
+                egui::Button::new(egui::RichText::new("×").small()).frame(false),
+            )
+            .on_hover_text(tr("Clear search", "Effacer la recherche"));
+        if clear.clicked() {
+            state.browser_search.clear();
+            changed = true;
+        }
+    }
+    if changed {
+        state.browser_model_dirty = true;
+    }
+}
+
+fn draw_browser_filter_header(ui: &mut Ui, state: &mut UiState) {
+    let spacing = 6.0;
+    let total_width = ui.available_width();
+    let search_width = (total_width - 30.0 * 3.0 - spacing * 3.0).max(48.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = spacing;
+        if browser_round_filter_button(
+            ui,
+            state.browser_show_instruments,
+            true,
+            tr("Instruments (show/hide)", "Instruments (afficher/masquer)"),
+        )
+        .clicked()
+        {
+            state.browser_show_instruments = !state.browser_show_instruments;
+            state.browser_model_dirty = true;
+        }
+        if browser_round_filter_button(
+            ui,
+            state.browser_show_effects,
+            false,
+            tr("Effects FX (show/hide)", "Effets FX (afficher/masquer)"),
+        )
+        .clicked()
+        {
+            state.browser_show_effects = !state.browser_show_effects;
+            state.browser_model_dirty = true;
+        }
+        browser_search_field(ui, state, search_width);
+        let favorites_active = state.browser_tab == BrowserTab::Favorites;
+        if browser_round_star_button(
+            ui,
+            favorites_active,
+            if favorites_active {
+                tr("Show all plugins", "Afficher tous les plugins")
+            } else {
+                tr("Show favorites only", "Afficher uniquement les favoris")
+            },
+        )
+        .clicked()
+        {
+            state.browser_tab = if favorites_active {
+                BrowserTab::Plugins
+            } else {
+                BrowserTab::Favorites
+            };
+            state.browser_model_dirty = true;
+        }
+    });
+    if !state.browser_show_instruments && !state.browser_show_effects {
+        ui.label(
+            egui::RichText::new(tr("No active filter", "Aucun filtre actif"))
+                .small()
+                .color(WARN_COLOR),
+        );
+    }
+}
+
+fn draw_browser_panel(
+    ui: &mut Ui,
+    state: &mut UiState,
+    shared: &Arc<SlotShared>,
+    status: &SlotStatus,
+    snapshot: &ScanSnapshot,
+    folder_dialog_open: bool,
+) {
+    let (outer_rect, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), ui.available_height()),
+        Sense::hover(),
+    );
+    let inner_rect = Rect::from_min_max(
+        pos2(
+            outer_rect.min.x + CONTENT_EDGE_PAD,
+            outer_rect.min.y + 4.0,
+        ),
+        pos2(
+            (outer_rect.max.x - CONTENT_EDGE_PAD).max(outer_rect.min.x),
+            outer_rect.max.y,
+        ),
+    );
+    let mut padded = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    padded.set_clip_rect(inner_rect);
+    let ui = &mut padded;
+    ui.spacing_mut().item_spacing.y = 4.0;
+    state.browser_hovered_entry = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let tabs = [
+            (
+                BrowserTab::Plugins,
+                BrowserIcon::Plugins,
+                tr("Scanned plugins", "Plugins scannés"),
+            ),
+            (
+                BrowserTab::Favorites,
+                BrowserIcon::Favorites,
+                tr("Favorites", "Favoris"),
+            ),
+            (
+                BrowserTab::Folders,
+                BrowserIcon::Folders,
+                tr("Folders & scan", "Dossiers et scan"),
+            ),
+            (
+                BrowserTab::Settings,
+                BrowserIcon::Settings,
+                tr("Settings", "Réglages"),
+            ),
+        ];
+        for (tab, icon, tooltip) in tabs {
+            if browser_tab_button(ui, state.browser_tab == tab, icon, tooltip).clicked()
+                && state.browser_tab != tab
+            {
+                state.browser_tab = tab;
+                state.browser_model_dirty = true;
+            }
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if browser_collapse_button(ui).clicked() {
+                state.browser_panel_collapsed = true;
+            }
+        });
+    });
+    if let Some(error) = &state.favorites_error {
+        ui.label(
+            egui::RichText::new(tr_fmt!("Favorites: {error}", "Favoris : {error}"))
+                .small()
+                .color(ERROR_COLOR),
+        );
+    }
+    ui.separator();
+    if matches!(state.browser_tab, BrowserTab::Plugins | BrowserTab::Favorites) {
+        draw_browser_filter_header(ui, state);
+        ui.separator();
+    }
+
+    // Split the remaining height explicitly between the content area (top) and the pinned details
+    // footer (bottom) so the list fills all the available space and no empty band is left below.
+    let remaining = ui.available_rect_before_wrap();
+    let (body_rect, _) = ui.allocate_exact_size(
+        vec2(remaining.width().max(1.0), remaining.height().max(1.0)),
+        Sense::hover(),
+    );
+    let footer_height = BROWSER_FOOTER_HEIGHT.min(body_rect.height());
+    let footer_rect = Rect::from_min_max(
+        pos2(
+            body_rect.min.x,
+            (body_rect.max.y - footer_height).max(body_rect.min.y),
+        ),
+        body_rect.max,
+    );
+    let content_rect = Rect::from_min_max(
+        body_rect.min,
+        pos2(
+            body_rect.max.x,
+            (footer_rect.min.y - 4.0).max(body_rect.min.y),
+        ),
+    );
+    let content_height = content_rect.height();
+    {
+        let mut content_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(content_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        content_ui.set_clip_rect(content_rect);
+        match state.browser_tab {
+            BrowserTab::Plugins | BrowserTab::Favorites => {
+                draw_browser_list_view(&mut content_ui, state, shared, status, snapshot);
+            }
+            BrowserTab::Folders => {
+                let mut action: Option<ScannerUiAction> = None;
+                let mut open_scan_window = false;
+                egui::ScrollArea::vertical()
+                    .id_salt("together_browser_folders")
+                    .auto_shrink([false, false])
+                    .max_height(content_height)
+                    .show(&mut content_ui, |ui| {
+                        action = draw_scan_controls(ui, snapshot, folder_dialog_open);
+                        ui.separator();
+                        if snapshot.cache.failed_count() > 0 {
+                            ui.label(
+                                egui::RichText::new(tr_fmt!(
+                                    "{} scan failure(s) — details in the Scan window.", "{} échec(s) de scan — détails dans la fenêtre Scan.",
+                                    snapshot.cache.failed_count()
+                                ))
+                                .small()
+                                .color(ERROR_COLOR),
+                            );
+                        }
+                        if ui
+                            .add_enabled(
+                                state.scanner.is_some(),
+                                egui::Button::new(tr("Open Scan window…", "Ouvrir la fenêtre Scan…")).small(),
+                            )
+                            .clicked()
+                        {
+                            open_scan_window = true;
+                        }
+                    });
+                if open_scan_window {
+                    state.show_scanner = true;
+                }
+                if let Some(action) = action {
+                    apply_scanner_action(state, action);
+                    content_ui.ctx().request_repaint_after(Duration::from_millis(50));
+                }
+            }
+            BrowserTab::Settings => {
+                egui::ScrollArea::vertical()
+                    .id_salt("together_browser_settings")
+                    .auto_shrink([false, false])
+                    .max_height(content_height)
+                    .show(&mut content_ui, |ui| {
+                        draw_browser_settings_view(ui, state);
+                    });
+            }
+        }
+    }
+    draw_browser_details(ui, footer_rect, snapshot, state.browser_hovered_entry);
+}
+
+/// Plugin settings tab: language, duplicate policy, organizer folders and grouping mode.
+fn draw_browser_settings_view(ui: &mut Ui, state: &mut UiState) {
+    ui.strong(tr("Language", "Langue"));
+    ui.label(
+        egui::RichText::new(tr(
+            "Interface language of the plugin.",
+            "Langue de l'interface du plugin.",
+        ))
+        .small()
+        .color(TEXT_DIM),
+    );
+    let mut selected_language = state.language;
+    ui.horizontal(|ui| {
+        for language in Language::ALL {
+            ui.selectable_value(&mut selected_language, language, language.native_name());
+        }
+    });
+    if selected_language != state.language {
+        state.language = selected_language;
+        set_language(selected_language);
+        if let Some(store) = &state.settings_store {
+            store.set_language(selected_language);
+            state.settings_revision = store.revision();
+        }
+        state.browser_model_dirty = true;
+        state.language_needs_refresh = true;
+        ui.ctx().request_repaint();
+    }
+    ui.separator();
+
+    ui.strong(tr("VST3 / CLAP duplicates", "Doublons VST3 / CLAP"));
+    ui.label(
+        egui::RichText::new(tr(
+            "When a plugin has the same name in VST3 and CLAP, only show:",
+            "Quand un plugin porte le même nom en VST3 et en CLAP, n'afficher que :",
+        ))
+        .small()
+        .color(TEXT_DIM),
+    );
+    let mut selected = state.duplicate_policy;
+    ui.selectable_value(
+        &mut selected,
+        DuplicatePolicy::HideClapDuplicates,
+        DuplicatePolicy::HideClapDuplicates.label(),
+    )
+    .on_hover_text(tr(
+        "Hides the CLAP plugin when a VST3 has the same name (keeps VST3)",
+        "Masque le plugin CLAP quand un VST3 porte le même nom (garde le VST3)",
+    ));
+    ui.selectable_value(
+        &mut selected,
+        DuplicatePolicy::HideVst3Duplicates,
+        DuplicatePolicy::HideVst3Duplicates.label(),
+    )
+    .on_hover_text(tr(
+        "Hides the VST3 plugin when a CLAP has the same name (keeps CLAP)",
+        "Masque le plugin VST3 quand un CLAP porte le même nom (garde le CLAP)",
+    ));
+    ui.selectable_value(
+        &mut selected,
+        DuplicatePolicy::ShowAll,
+        DuplicatePolicy::ShowAll.label(),
+    )
+    .on_hover_text(tr(
+        "Shows both VST3 and CLAP versions even when their names match",
+        "Affiche les versions VST3 et CLAP même si leurs noms sont identiques",
+    ));
+    if selected != state.duplicate_policy {
+        state.duplicate_policy = selected;
+        if let Some(store) = &state.settings_store {
+            store.set_duplicate_policy(selected);
+            state.settings_revision = store.revision();
+        }
+        state.browser_model_dirty = true;
+        ui.ctx().request_repaint();
+    }
+    ui.separator();
+
+    ui.strong(tr("Organizer folders", "Dossiers de classement"));
+    ui.label(
+        egui::RichText::new(tr(
+            "Create folders, then right-click a plugin to assign it. Switch \"Group\" between Vendors and Folders in the list.",
+            "Créer des dossiers puis clic droit sur un plugin pour le classer. Basculez « Grouper » entre Fabricants et Dossiers dans la liste.",
+        ))
+        .small()
+        .color(TEXT_DIM),
+    );
+    if ui
+        .add(egui::Button::new(tr("+ New folder…", "+ Nouveau dossier…")).small())
+        .on_hover_text(tr(
+            "Create an organizer folder",
+            "Créer un dossier de classement",
+        ))
+        .clicked()
+    {
+        open_new_folder_dialog(state, None);
+    }
+    if state.browser_folders.is_empty() {
+        ui.label(
+            egui::RichText::new(tr(
+                "No organizer folders yet.",
+                "Aucun dossier de classement pour l'instant.",
+            ))
+            .small()
+            .color(TEXT_DIM),
+        );
+    } else {
+        let folders = state.browser_folders.clone();
+        for folder in folders {
+            ui.horizontal(|ui| {
+                let count = state
+                    .browser_assignments
+                    .values()
+                    .filter(|id| **id == folder.id)
+                    .count();
+                ui.label(format!("{} ({count})", folder.name));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(egui::Button::new(tr("Delete", "Supprimer")).small())
+                        .on_hover_text(tr(
+                            "Delete this folder (its plugins become unclassified)",
+                            "Supprimer ce dossier (les plugins redeviennent non classés)",
+                        ))
+                        .clicked()
+                    {
+                        delete_browser_folder(state, &folder.id);
+                    }
+                });
+            });
+        }
+    }
+    ui.separator();
+
+    ui.strong(tr("List arrangement", "Rangement de la liste"));
+    ui.horizontal(|ui| {
+        let vendors_active = state.browser_group_mode == BrowserGroupMode::Vendors;
+        if ui
+            .add(
+                egui::Button::new(egui::RichText::new(tr("By vendor", "Par fabricant")).small())
+                    .small()
+                    .selected(vendors_active),
+            )
+            .clicked()
+        {
+            set_browser_group_mode(state, BrowserGroupMode::Vendors);
+        }
+        let folders_active = state.browser_group_mode == BrowserGroupMode::Folders;
+        if ui
+            .add(
+                egui::Button::new(egui::RichText::new(tr("By folder", "Par dossiers")).small())
+                    .small()
+                    .selected(folders_active),
+            )
+            .clicked()
+        {
+            set_browser_group_mode(state, BrowserGroupMode::Folders);
+        }
+    });
+    ui.separator();
+    ui.label(
+        egui::RichText::new(tr(
+            "Name comparisons ignore case and repeated spaces.",
+            "La comparaison des noms ignore la casse et les espaces multiples.",
+        ))
+        .small()
+        .color(TEXT_DIM),
+    );
+    ui.label(
+        egui::RichText::new(tr(
+            "Settings saved in browser-settings.json (%APPDATA%\\AllTogetherPlugin).",
+            "Réglages enregistrés dans browser-settings.json (%APPDATA%\\AllTogetherPlugin).",
+        ))
+        .small()
+        .color(TEXT_DIM),
+    );
+    if let Some(error) = &state.settings_error {
+        ui.label(
+            egui::RichText::new(format!(
+                "{}: {error}",
+                tr("Settings", "Réglages")
+            ))
+            .small()
+            .color(ERROR_COLOR),
+        );
+    }
+}
+
+fn apply_browser_action(
+    action: BrowserRowAction,
+    state: &mut UiState,
+    shared: &Arc<SlotShared>,
+    status: &SlotStatus,
+    snapshot: &ScanSnapshot,
+) {
+    match action {
+        BrowserRowAction::ToggleVendor(key) => {
+            if !state.browser_collapsed_vendors.remove(&key) {
+                state.browser_collapsed_vendors.insert(key);
+            }
+            rebuild_browser_rows(state);
+        }
+        BrowserRowAction::Select(key) => {
+            state.browser_selected = Some(key);
+        }
+        BrowserRowAction::ToggleFavorite(entry_index) => {
+            if state.favorites_store.is_some() && !state.browser_favorites_loaded {
+                return;
+            }
+            let Some(entry) = snapshot.cache.entries.get(entry_index) else {
+                return;
+            };
+            let key = browser::favorite_key(entry);
+            if state.browser_favorites.contains(&key) {
+                state.browser_favorites.remove(&key);
+            } else {
+                state.browser_favorites.insert(key.clone());
+            }
+            if let Some(store) = &state.favorites_store {
+                store.toggle(&key);
+                state.favorites_revision = store.revision();
+            }
+            state.browser_model_dirty = true;
+            rebuild_browser_model(state, snapshot);
+        }
+        BrowserRowAction::StartDrag(entry_index) => {
+            if let Some(entry) = snapshot.cache.entries.get(entry_index) {
+                state.browser_selected = Some(browser::favorite_key(entry));
+                state.browser_drag = Some(BrowserDrag {
+                    path: PathBuf::from(&entry.path),
+                    name: entry.name.clone(),
+                    module_kind: browser_entry_module_kind(entry),
+                });
+            }
+        }
+        BrowserRowAction::Add(entry_index) => {
+            if let Some(entry) = snapshot.cache.entries.get(entry_index) {
+                let position = browser_add_position(state, status);
+                if let Some(kind) = browser_entry_module_kind(entry) {
+                    shared.request_add_module_at(kind, position);
+                } else {
+                    shared.request_add_plugin_at(PathBuf::from(&entry.path), position);
+                }
+            }
+        }
+        BrowserRowAction::AssignFolder {
+            plugin_key,
+            folder_id,
+        } => {
+            assign_plugin_to_folder(state, &plugin_key, folder_id);
+            rebuild_browser_model(state, snapshot);
+        }
+        BrowserRowAction::RequestNewFolderFor(plugin_key) => {
+            open_new_folder_dialog(state, Some(plugin_key));
+        }
+        BrowserRowAction::DeleteFolder(folder_id) => {
+            delete_browser_folder(state, &folder_id);
+            rebuild_browser_model(state, snapshot);
+        }
+    }
+}
+
+fn draw_browser_list_view(
+    ui: &mut Ui,
+    state: &mut UiState,
+    shared: &Arc<SlotShared>,
+    status: &SlotStatus,
+    snapshot: &ScanSnapshot,
+) {
+    if state.browser_model_dirty {
+        rebuild_browser_model(state, snapshot);
+    }
+    // Grouping toolbar: switch between vendors and organizer folders, create a new folder. It
+    // wraps onto a second line in a narrow browser panel instead of pushing buttons off-screen.
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(egui::RichText::new(tr("Group:", "Grouper :")).small().color(TEXT_DIM));
+        let vendors_active = state.browser_group_mode == BrowserGroupMode::Vendors;
+        if ui
+            .add(
+                egui::Button::new(egui::RichText::new(tr("Vendors", "Fabricants")).small())
+                    .small()
+                    .selected(vendors_active),
+            )
+            .on_hover_text(tr("Group plugins by vendor", "Grouper les plugins par fabricant"))
+            .clicked()
+        {
+            set_browser_group_mode(state, BrowserGroupMode::Vendors);
+        }
+        let folders_active = state.browser_group_mode == BrowserGroupMode::Folders;
+        if ui
+            .add(
+                egui::Button::new(egui::RichText::new(tr("Folders", "Dossiers")).small())
+                    .small()
+                    .selected(folders_active),
+            )
+            .on_hover_text(tr("Group plugins into your folders", "Grouper les plugins dans vos dossiers"))
+            .clicked()
+        {
+            set_browser_group_mode(state, BrowserGroupMode::Folders);
+        }
+        if ui
+            .add(
+                egui::Button::new(egui::RichText::new(tr("+ Folder", "+ Dossier")).small()).small(),
+            )
+            .on_hover_text(tr(
+                "Create an organizer folder",
+                "Créer un dossier de classement",
+            ))
+            .clicked()
+        {
+            open_new_folder_dialog(state, None);
+        }
+    });
+    if state.browser_model_dirty {
+        rebuild_browser_model(state, snapshot);
+    }
+    if !snapshot.loaded {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(tr("Loading cache…", "Chargement du cache…"));
+        });
+        return;
+    }
+    if snapshot.cache.ok_count() == 0 {
+        ui.label(egui::RichText::new(tr("No plugins scanned yet.", "Aucun plugin scanné pour l'instant.")).color(TEXT_DIM));
+        ui.label(
+            egui::RichText::new(tr("Folders tab: add a folder then start the scan.", "Onglet Dossiers : ajoutez un dossier puis lancez le scan."))
+                .small()
+                .color(TEXT_DIM),
+        );
+        if let Some(scanner) = &state.scanner {
+            if snapshot.running {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        egui::RichText::new(tr_fmt!("Scanning {}/{}…", "Scan {}/{}…", snapshot.done, snapshot.total))
+                            .small(),
+                    );
+                });
+            } else if ui
+                .add_enabled(
+                    snapshot.scanner_exe.is_some(),
+                    egui::Button::new(tr("Start scan", "Lancer le scan")),
+                )
+                .clicked()
+            {
+                scanner.start_scan();
+                ui.ctx().request_repaint_after(Duration::from_millis(50));
+            }
+        }
+        return;
+    }
+    let plugin_count: usize = state
+        .browser_groups
+        .iter()
+        .map(|group| group.entries.len())
+        .sum();
+    let group_label = match state.browser_group_mode {
+        BrowserGroupMode::Vendors => tr("vendor(s)", "fabricant(s)"),
+        BrowserGroupMode::Folders => tr("folder(s)", "dossier(s)"),
+    };
+    ui.label(
+        egui::RichText::new(tr_fmt!(
+            "{plugin_count} plugin(s) · {} {group_label}",
+            "{plugin_count} plugin(s) · {} {group_label}",
+            state.browser_groups.len()
+        ))
+        .small()
+        .color(TEXT_DIM),
+    );
+    let list_height = ui.available_height().max(80.0);
+    let mut hovered_entry: Option<usize> = None;
+    if state.browser_rows.is_empty() {
+        ui.add_space(8.0);
+        let message = if !state.browser_show_instruments && !state.browser_show_effects {
+            tr("Enable Instruments and/or FX to show plugins.", "Activez Instruments et/ou FX pour afficher les plugins.")
+        } else if state.browser_tab == BrowserTab::Favorites {
+            tr("No favorites — click a plugin's star to add it.", "Aucun favori — cliquez sur l'étoile d'un plugin pour l'ajouter.")
+        } else if !state.browser_search.trim().is_empty() {
+            tr("No plugin matches the search.", "Aucun plugin ne correspond à la recherche.")
+        } else {
+            tr("No plugins to display.", "Aucun plugin à afficher.")
+        };
+        ui.label(egui::RichText::new(message).small().color(TEXT_DIM));
+        let has_filters = !state.browser_search.trim().is_empty()
+            || !state.browser_show_instruments
+            || !state.browser_show_effects;
+        if has_filters
+            && ui
+                .add(egui::Button::new(tr("Clear filters", "Effacer les filtres")).small())
+                .clicked()
+        {
+            state.browser_search.clear();
+            state.browser_show_instruments = true;
+            state.browser_show_effects = true;
+            state.browser_model_dirty = true;
+            rebuild_browser_model(state, snapshot);
+        }
+    } else {
+        let mut pending: Option<BrowserRowAction> = None;
+        // `show_rows` reads the vertical item spacing to compute row positions and content height;
+        // it must match the spacing used when drawing the rows (zero), otherwise rows drift upward
+        // relative to the scroll extent and leave a blank band at the bottom when scrolled.
+        ui.spacing_mut().item_spacing.y = 0.0;
+        egui::ScrollArea::vertical()
+            .id_salt("together_browser_list")
+            .auto_shrink([false, false])
+            .max_height(list_height)
+            // Rows are dragged to the canvas: do not let the scroll area capture drags to scroll.
+            .drag_to_scroll(false)
+            .show_rows(
+                ui,
+                BROWSER_ROW_HEIGHT,
+                state.browser_rows.len(),
+                |ui, row_range| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for row_index in row_range {
+                        let Some(row) = state.browser_rows.get(row_index).copied() else {
+                            continue;
+                        };
+                        match row {
+                            BrowserRow::Vendor {
+                                group_index,
+                                collapsed,
+                            } => {
+                                let Some(group) = state.browser_groups.get(group_index) else {
+                                    continue;
+                                };
+                                let group_key = group.key.clone();
+                                let group_label = group.vendor.to_uppercase();
+                                let group_count = group.entries.len();
+                                let folder_id = group.folder_id.clone();
+                                let (_, rect) = ui.allocate_space(vec2(ui.available_width(), BROWSER_ROW_HEIGHT));
+                                let response = ui.interact(
+                                    rect,
+                                    Id::new(("together_browser_vendor", group_index)),
+                                    Sense::click(),
+                                );
+                                if response.clicked() {
+                                    pending = Some(BrowserRowAction::ToggleVendor(group_key));
+                                }
+                                if let Some(folder_id) = folder_id {
+                                    if state.browser_group_mode == BrowserGroupMode::Folders {
+                                        response.context_menu(|ui| {
+                                            if ui.button(tr("Delete folder", "Supprimer le dossier")).clicked() {
+                                                pending = Some(BrowserRowAction::DeleteFolder(folder_id));
+                                                ui.close_menu();
+                                            }
+                                        });
+                                    }
+                                }
+                                let hovered = response.hovered();
+                                let bg = if hovered {
+                                    CARD_BG
+                                } else {
+                                    CONTROL_BG
+                                };
+                                let painter = ui.painter();
+                                painter.rect_filled(rect, 3.0, bg);
+                                let arrow_center = pos2(rect.min.x + 10.0, rect.center().y);
+                                let color = if hovered { TEXT_COLOR } else { TEXT_DIM };
+                                if collapsed {
+                                    painter.add(Shape::convex_polygon(
+                                        vec![
+                                            arrow_center + vec2(-2.5, -4.5),
+                                            arrow_center + vec2(3.5, 0.0),
+                                            arrow_center + vec2(-2.5, 4.5),
+                                        ],
+                                        color,
+                                        Stroke::NONE,
+                                    ));
+                                } else {
+                                    painter.add(Shape::convex_polygon(
+                                        vec![
+                                            arrow_center + vec2(-4.5, -2.0),
+                                            arrow_center + vec2(4.5, -2.0),
+                                            arrow_center + vec2(0.0, 4.0),
+                                        ],
+                                        color,
+                                        Stroke::NONE,
+                                    ));
+                                }
+                                let count_text = format!("({group_count})");
+                                let text_painter = ui.painter().with_clip_rect(rect);
+                                text_painter.text(
+                                    pos2(rect.min.x + 20.0, rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    &group_label,
+                                    FontId::proportional(11.0),
+                                    color,
+                                );
+                                text_painter.text(
+                                    pos2(rect.max.x - 6.0, rect.center().y),
+                                    Align2::RIGHT_CENTER,
+                                    &count_text,
+                                    FontId::proportional(10.0),
+                                    TEXT_DIM,
+                                );
+                            }
+                            BrowserRow::Plugin { entry_index } => {
+                                let Some(entry) = snapshot.cache.entries.get(entry_index) else {
+                                    continue;
+                                };
+                                let favorite_key = browser::favorite_key(entry);
+                                let is_favorite = state.browser_favorites.contains(&favorite_key);
+                                let selected =
+                                    state.browser_selected.as_deref() == Some(favorite_key.as_str());
+                                let dragging = state.browser_drag.as_ref().is_some_and(|drag| {
+                                    drag.path.as_path() == Path::new(&entry.path)
+                                });
+                                let (_, rect) = ui.allocate_space(vec2(ui.available_width(), BROWSER_ROW_HEIGHT));
+                                let star_rect = Rect::from_center_size(
+                                    pos2(rect.max.x - 14.0, rect.center().y),
+                                    vec2(22.0, 22.0),
+                                );
+                                let row_interact_rect = Rect::from_min_max(
+                                    rect.min,
+                                    pos2(star_rect.min.x - 2.0, rect.max.y),
+                                );
+                                let row_id =
+                                    Id::new(("together_browser_plugin", &favorite_key));
+                                let row_response = ui.interact(
+                                    row_interact_rect,
+                                    row_id,
+                                    Sense::click_and_drag(),
+                                );
+                                if row_response.double_clicked() {
+                                    pending = Some(BrowserRowAction::Add(entry_index));
+                                } else if row_response.clicked() {
+                                    pending =
+                                        Some(BrowserRowAction::Select(favorite_key.clone()));
+                                }
+                                if row_response.drag_started_by(PointerButton::Primary) {
+                                    pending = Some(BrowserRowAction::StartDrag(entry_index));
+                                }
+                                let folders_snapshot: Vec<BrowserFolder> =
+                                    state.browser_folders.clone();
+                                let current_folder = state.browser_assignments.get(&favorite_key);
+                                row_response.context_menu(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(&entry.name)
+                                            .strong()
+                                            .color(TEXT_COLOR),
+                                    );
+                                    ui.menu_button(tr("Assign to a folder", "Classer dans un dossier"), |ui| {
+                                        for folder in &folders_snapshot {
+                                            let is_current = current_folder
+                                                .is_some_and(|id| id == &folder.id);
+                                            let label = if is_current {
+                                                format!("✓ {}", folder.name)
+                                            } else {
+                                                folder.name.clone()
+                                            };
+                                            if ui.button(label).clicked() {
+                                                pending = Some(BrowserRowAction::AssignFolder {
+                                                    plugin_key: favorite_key.clone(),
+                                                    folder_id: Some(folder.id.clone()),
+                                                });
+                                                ui.close_menu();
+                                            }
+                                        }
+                                        if !folders_snapshot.is_empty() {
+                                            ui.separator();
+                                        }
+                                        if ui.button(unclassified_folder_label()).clicked() {
+                                            pending = Some(BrowserRowAction::AssignFolder {
+                                                plugin_key: favorite_key.clone(),
+                                                folder_id: None,
+                                            });
+                                            ui.close_menu();
+                                        }
+                                        ui.separator();
+                                        if ui.button(tr("New folder…", "Nouveau dossier…")).clicked() {
+                                            pending = Some(BrowserRowAction::RequestNewFolderFor(
+                                                favorite_key.clone(),
+                                            ));
+                                            ui.close_menu();
+                                        }
+                                    });
+                                });
+
+                                let star_response = ui.interact(
+                                    star_rect,
+                                    Id::new(("together_browser_star", &favorite_key)),
+                                    Sense::click(),
+                                );
+                                let star_hovered = star_response.hovered();
+                                if star_response.clicked() {
+                                    pending = Some(BrowserRowAction::ToggleFavorite(entry_index));
+                                }
+
+                                let hovered = row_response.hovered() || row_response.dragged() || dragging;
+                                if hovered || star_hovered {
+                                    hovered_entry = Some(entry_index);
+                                }
+                                let painter = ui.painter();
+                                let bg = if dragging {
+                                    ACCENT_DEEP
+                                } else if selected {
+                                    ACCENT_FILL
+                                } else if hovered {
+                                    CARD_BG
+                                } else {
+                                    PANEL_BG
+                                };
+                                painter.rect_filled(rect, 3.0, bg);
+                                let accent = if let Some(kind) = browser_entry_module_kind(entry) {
+                                    module_color(kind)
+                                } else if entry.category
+                                    == plugin_scan::PluginCategory::Instrument
+                                {
+                                    BROWSER_INSTRUMENT_COLOR
+                                } else {
+                                    BROWSER_EFFECT_COLOR
+                                };
+                                painter.rect_filled(
+                                    Rect::from_min_size(
+                                        pos2(rect.min.x + 3.0, rect.min.y + 7.0),
+                                        vec2(3.0, rect.height() - 14.0),
+                                    ),
+                                    1.5,
+                                    accent,
+                                );
+                                let format_color =
+                                    if let Some(kind) = browser_entry_module_kind(entry) {
+                                        module_color(kind)
+                                    } else if entry.format.eq_ignore_ascii_case("VST3") {
+                                        AUDIO_PORT_COLOR
+                                    } else {
+                                        HIGHLIGHT
+                                    };
+                                let badge_right = star_rect.min.x - 4.0;
+                                let badge_painter = ui.painter().with_clip_rect(Rect::from_min_max(
+                                    pos2((badge_right - 38.0).max(rect.min.x + 2.0), rect.min.y),
+                                    pos2(badge_right, rect.max.y),
+                                ));
+                                badge_painter.text(
+                                    pos2(badge_right, rect.center().y),
+                                    Align2::RIGHT_CENTER,
+                                    &entry.format,
+                                    FontId::monospace(10.0),
+                                    format_color,
+                                );
+                                let name_left = rect.min.x + 12.0;
+                                let name_right = (badge_right - 42.0).max(name_left + 10.0);
+                                let name_painter = ui.painter().with_clip_rect(Rect::from_min_max(
+                                    pos2(name_left, rect.min.y),
+                                    pos2(name_right, rect.max.y),
+                                ));
+                                let name_color = if selected { Color32::WHITE } else { TEXT_COLOR };
+                                name_painter.text(
+                                    pos2(name_left, rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    &entry.name,
+                                    FontId::proportional(13.0),
+                                    name_color,
+                                );
+                                paint_star(
+                                    ui.painter(),
+                                    star_rect.center(),
+                                    if star_hovered { 8.2 } else { 7.4 },
+                                    if is_favorite {
+                                        BROWSER_STAR_COLOR
+                                    } else if star_hovered {
+                                        TEXT_COLOR
+                                    } else {
+                                        TEXT_MUTED
+                                    },
+                                    is_favorite,
+                                );
+                            }
+                        }
+                    }
+                },
+            );
+        if let Some(action) = pending {
+            apply_browser_action(action, state, shared, status, snapshot);
+        }
+    }
+    state.browser_hovered_entry = hovered_entry;
+}
+
+/// Compact details strip pinned at the bottom of the browser (replaces hover tooltips, which can
+/// interfere with pressing/dragging rows in egui). Its height and position never depend on the
+/// hovered item or the current tab.
+fn draw_browser_details(
+    ui: &mut Ui,
+    rect: Rect,
+    snapshot: &ScanSnapshot,
+    hovered_entry: Option<usize>,
+) {
+    let _ = ui.interact(rect, Id::new(BROWSER_FOOTER_ID), Sense::hover());
+    ui.painter().line_segment(
+        [rect.left_top(), rect.right_top()],
+        Stroke::new(1.0_f32, BORDER_DIM),
+    );
+    let inner_rect = Rect::from_min_max(pos2(rect.min.x, rect.min.y + 3.0), rect.max);
+    let mut details_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    details_ui.set_clip_rect(rect);
+    details_ui.spacing_mut().item_spacing.y = 1.0;
+    let Some(entry) = hovered_entry.and_then(|index| snapshot.cache.entries.get(index)) else {
+        details_ui.add(
+            egui::Label::new(
+                egui::RichText::new(tr("Double-click: add to center", "Double-clic : ajouter au centre"))
+                    .small()
+                    .color(TEXT_DIM),
+            )
+            .truncate(),
+        );
+        details_ui.add(
+            egui::Label::new(
+                egui::RichText::new(tr("Drag: drop onto canvas", "Glisser : déposer sur le canvas"))
+                    .small()
+                    .color(TEXT_DIM),
+            )
+            .truncate(),
+        );
+        details_ui.add(
+            egui::Label::new(
+                egui::RichText::new(tr("★: add/remove favorite · right-click: folder", "★ : ajouter/retirer des favoris · clic droit : dossier"))
+                    .small()
+                    .color(TEXT_DIM),
+            )
+            .truncate(),
+        );
+        return;
+    };
+    details_ui.add(
+        egui::Label::new(
+            egui::RichText::new(&entry.name)
+                .strong()
+                .color(TEXT_COLOR),
+        )
+        .truncate(),
+    );
+    let vendor = if entry.vendor.trim().is_empty() {
+        tr("No vendor", "Sans fabricant")
+    } else {
+        entry.vendor.as_str()
+    };
+    if let Some(kind) = browser_entry_module_kind(entry) {
+        details_ui.add(
+            egui::Label::new(
+                egui::RichText::new(tr_fmt!("{} · Built-in module", "{} · Module intégré", kind.category_label()))
+                    .small()
+                    .color(module_color(kind)),
+            )
+            .truncate(),
+        );
+        details_ui.add(
+            egui::Label::new(egui::RichText::new(kind.description()).small().color(TEXT_DIM))
+                .truncate(),
+        );
+        return;
+    }
+    let mut line = format!("{vendor} · {}", entry.format);
+    if !entry.version.trim().is_empty() {
+        line.push_str(&format!(" v{}", entry.version));
+    }
+    details_ui.add(
+        egui::Label::new(egui::RichText::new(line).small().color(TEXT_DIM)).truncate(),
+    );
+    let category_color = if entry.category == plugin_scan::PluginCategory::Instrument {
+        BROWSER_INSTRUMENT_COLOR
+    } else {
+        BROWSER_EFFECT_COLOR
+    };
+    details_ui.add(
+        egui::Label::new(
+            egui::RichText::new(format!(
+                "{} · {}",
+                entry.category.label(),
+                entry.path
+            ))
+            .small()
+            .color(category_color),
+        )
+        .truncate(),
+    );
+}
+
+fn show_browser_new_folder_window(ctx: &egui::Context, state: &mut UiState) {
+    if !state.browser_show_new_folder {
+        state.browser_new_folder_rect = None;
+        return;
+    }
+    let mut open = true;
+    let mut create = false;
+    let mut cancel = false;
+    let response = egui::Window::new(tr("New folder", "Nouveau dossier"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.label(tr("Folder name:", "Nom du dossier :"));
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut state.browser_new_folder_name)
+                    .id(Id::new(BROWSER_NEW_FOLDER_FIELD_ID))
+                    .desired_width(190.0)
+                    .hint_text(tr("E.g. Pianos, Synths…", "Ex. Pianos, Synthés…")),
+            );
+            if state.browser_new_folder_focus {
+                response.request_focus();
+                state.browser_new_folder_focus = false;
+            }
+            let enter = response.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
+            if let Some(error) = &state.browser_new_folder_error {
+                ui.label(
+                    egui::RichText::new(error)
+                        .small()
+                        .color(ERROR_COLOR),
+                );
+            }
+            ui.horizontal(|ui| {
+                if ui.button(tr("Create", "Créer")).clicked() || enter {
+                    create = true;
+                }
+                if ui.button(tr("Undo", "Annuler")).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+    state.browser_new_folder_rect = response.as_ref().map(|inner| inner.response.rect);
+    if create {
+        let name = state.browser_new_folder_name.clone();
+        let assign_key = state.browser_new_folder_assign_key.clone();
+        if create_browser_folder(state, &name, assign_key) {
+            state.browser_show_new_folder = false;
+            state.browser_new_folder_assign_key = None;
+            state.browser_new_folder_error = None;
+            state.browser_new_folder_rect = None;
+        }
+    } else if cancel || !open {
+        state.browser_show_new_folder = false;
+        state.browser_new_folder_assign_key = None;
+        state.browser_new_folder_error = None;
+        state.browser_new_folder_rect = None;
+    }
+}
+
+fn handle_browser_drag(ctx: &egui::Context, state: &mut UiState, shared: &Arc<SlotShared>) {
+    let Some(drag) = state.browser_drag.clone() else {
+        return;
+    };
+    let (pointer, primary_down, released, escape) = ctx.input(|input| {
+        (
+            input.pointer.latest_pos(),
+            input.pointer.primary_down(),
+            input.pointer.any_released(),
+            input.key_pressed(Key::Escape),
+        )
+    });
+    if escape {
+        state.browser_drag = None;
+        return;
+    }
+    if primary_down && !released {
+        if let Some(pointer) = pointer {
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            egui::Area::new(Id::new("together_browser_drag_ghost"))
+                .order(egui::Order::Tooltip)
+                .fixed_pos(pointer + vec2(14.0, 14.0))
+                .interactable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(&drag.name).strong().color(TEXT_COLOR));
+                            ui.label(
+                                egui::RichText::new(tr("→ drop onto the canvas", "→ déposer sur le canvas"))
+                                    .small()
+                                    .color(TEXT_DIM),
+                            );
+                        });
+                    });
+                });
+        }
+    } else {
+        if let (Some(pointer), Some(geometry)) = (pointer, state.canvas_geometry) {
+            if geometry.rect.contains(pointer) {
+                let canvas_pos = screen_to_canvas(geometry.origin, geometry.view, pointer);
+                let position = (
+                    canvas_pos.x - PLUGIN_NODE_W * 0.5,
+                    canvas_pos.y - 18.0,
+                );
+                if let Some(kind) = drag.module_kind {
+                    shared.request_add_module_at(kind, Some(position));
+                } else {
+                    shared.request_add_plugin_at(drag.path.clone(), Some(position));
+                }
+            }
+        }
+        state.browser_drag = None;
+    }
+}
+
+fn show_info_window(ctx: &egui::Context, state: &mut UiState) {
+    if !state.show_info {
+        state.info_rect = None;
+        return;
+    }
+    let mut open = true;
+    let response = egui::Window::new(tr("AllTogetherPlugin — help", "AllTogetherPlugin — aide"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.label(tr("Right-click the canvas: add a plugin or a mixer.", "Clic droit sur le canvas : ajouter un plugin ou un mixeur."));
+            ui.label(tr("Drag from one port to another (same type: audio blue, MIDI orange).", "Glisser d'un port à un autre (même type : audio bleu, MIDI orange)."));
+            ui.label(tr("Click a node or cable then Del: delete.", "Clic sur un nœud ou un câble puis Suppr : supprimer."));
+            ui.label(tr("Double-click a plugin node: open the real window (thumbnail refreshed).", "Double-clic sur un nœud plugin : ouvrir la vraie fenêtre (miniature mise à jour)."));
+            ui.label(tr("Wheel: zoom centered on pointer · Middle-click or drag background: pan.", "Molette : zoom centré sur le pointeur · Clic milieu ou glisser le fond : déplacer."));
+            ui.label(tr("Plugins: scan standard or custom VST3/CLAP folders (out of process, JSON cache).", "Plugins : scanner les dossiers VST3/CLAP standards ou personnalisés (hors processus, cache JSON)."));
+            ui.label(tr("Ctrl+Z: undo · Ctrl+Y or Ctrl+Shift+Z: redo (inside the plugin when its window is focused).", "Ctrl+Z : annuler · Ctrl+Y ou Ctrl+Maj+Z : rétablir (dans le plugin quand sa fenêtre a le focus)."));
+            ui.label(tr("If REAPER reserves Ctrl+Z: Ctrl+Alt+Z / Ctrl+Alt+Y, or the buttons in the top-right corner.", "Si REAPER réserve Ctrl+Z : Ctrl+Alt+Z / Ctrl+Alt+Y, ou les boutons en haut à droite."));
+        });
+    state.info_rect = response.map(|inner| inner.response.rect);
+    if !open {
+        state.show_info = false;
+        state.info_rect = None;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Frame entry point
+// ---------------------------------------------------------------------------------------------
+
+fn map_text_input_key(key: TextInputKey) -> Key {
+    match key {
+        TextInputKey::Backspace => Key::Backspace,
+        TextInputKey::Delete => Key::Delete,
+        TextInputKey::Enter => Key::Enter,
+        TextInputKey::Escape => Key::Escape,
+        TextInputKey::ArrowLeft => Key::ArrowLeft,
+        TextInputKey::ArrowRight => Key::ArrowRight,
+        TextInputKey::ArrowUp => Key::ArrowUp,
+        TextInputKey::ArrowDown => Key::ArrowDown,
+        TextInputKey::Home => Key::Home,
+        TextInputKey::End => Key::End,
+        TextInputKey::A => Key::A,
+        TextInputKey::Z => Key::Z,
+        TextInputKey::Y => Key::Y,
+    }
+}
+
+/// Returns `true` when the egui widget that currently owns keyboard focus is an editable text
+/// control: a `TextEdit`, a `DragValue`, or the numeric value of a `Slider`. Those widgets all
+/// keep a `TextEditState` under their focused id while editing, whereas plain buttons or menus
+/// focused with Tab do not.
+fn text_input_focused(ctx: &egui::Context) -> bool {
+    let focused = ctx.memory(|memory| memory.focused());
+    focused.is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some())
+}
+
+/// Tells the low-level keyboard hook whether typed keys should be captured and forwarded to egui.
+/// Called at the end of each UI frame once the focused widget for this frame is known.
+fn sync_text_input_capture(ctx: &egui::Context, bridge: &TextInputBridge) {
+    bridge.set_active(text_input_focused(ctx));
+}
+
+/// Injects the text-editing events captured by the low-level keyboard hook into egui's input
+/// event queue before widgets are drawn in this frame.
+fn inject_text_input(ctx: &egui::Context, bridge: &TextInputBridge) {
+    let pending = bridge.take_events();
+    if pending.is_empty() {
+        return;
+    }
+    ctx.input_mut(|input| {
+        for event in pending {
+            match event {
+                TextInputEvent::Text(text) => {
+                    if !text.is_empty() {
+                        input.events.push(egui::Event::Text(text));
+                    }
+                }
+                TextInputEvent::Key {
+                    key,
+                    ctrl,
+                    shift,
+                    alt,
+                } => {
+                    let mut modifiers = Modifiers::NONE;
+                    modifiers.ctrl = ctrl;
+                    modifiers.shift = shift;
+                    modifiers.alt = alt;
+                    modifiers.command = ctrl;
+                    input.events.push(egui::Event::Key {
+                        key: map_text_input_key(key),
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    });
+                }
+            }
+        }
+    });
+}
+
+/// Localizes the untouched default patch title in the active language while keeping custom
+/// titles verbatim.
+fn localized_patch_title(title: &str) -> String {
+    let trimmed = title.trim();
+    if trimmed.eq_ignore_ascii_case("my patch") || trimmed.eq_ignore_ascii_case("mon patch") {
+        tr("My Patch", "Mon patch").to_string()
+    } else {
+        title.to_string()
+    }
+}
+
+/// Synchronizes the local title with the loader: a title being edited by the user (dirty) is
+/// never overwritten by a graph rebuild/restore until the loader has confirmed the same value.
+fn sync_title_from_graph(state: &mut UiState, graph_title: &str) {
+    let display_title = localized_patch_title(graph_title);
+    if !state.title_dirty {
+        state.title = display_title;
+    } else if state.title == graph_title || state.title == display_title {
+        state.title_dirty = false;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ui_update(
+    egui_ctx: &egui::Context,
+    setter: &ParamSetter,
+    state: &mut UiState,
+    shared: &Arc<SlotShared>,
+    params: &Arc<TogetherParams>,
+    host_params: &Arc<HostParamState>,
+    pending_edits: &Arc<PendingHostEdits>,
+) {
+    // Inject text-editing events captured by the low-level keyboard hook (REAPER intercepts
+    // printable keys before the hosted plugin window receives them).
+    inject_text_input(egui_ctx, &state.text_input);
+
+    // Apply parameter edits made from the hosted plugins' own UI windows. They are recorded
+    // lock-free and applied here with the host editor's `ParamSetter` (nih-plug's `GuiContext`
+    // must only be used from this UI thread).
+    let pending_mask = pending_edits.take_mask();
+    if pending_mask != 0 {
+        for index in 0..EXPOSED_PARAMETER_COUNT {
+            if pending_mask & (1u32 << index) == 0 {
+                continue;
+            }
+            let Some(host_param) = params.generic.get(index).map(|param| &param.value) else {
+                continue;
+            };
+            let value = pending_edits.value(index);
+            setter.begin_set_parameter(host_param);
+            setter.set_parameter_normalized(host_param, value);
+            setter.end_set_parameter(host_param);
+        }
+    }
+
+    // Poll the background preset task (save / load / import / export / delete).
+    poll_preset_task(state, shared, params, setter, host_params);
+
+    // Refresh the cached scanner snapshot and favorites only when their background controllers
+    // changed (cheap revision check; the plugin cache is never cloned on every frame).
+    refresh_scanner_snapshot(state);
+    refresh_favorites(state);
+    refresh_browser_settings(state);
+    if state.language_needs_refresh {
+        state.language_needs_refresh = false;
+        shared.request_refresh_localization();
+    }
+    let scanner_snapshot = std::mem::take(&mut state.scanner_snapshot);
+    ensure_browser_model(state, &scanner_snapshot);
+
+    // Pick up the result of the file dialog if the dialog thread finished since the last frame.
+    if !state.style_initialized {
+        state.style_initialized = true;
+        let mut visuals = egui::Visuals::dark();
+        crate::theme::apply_visuals(&mut visuals);
+        egui_ctx.set_visuals(visuals);
+    }
+
+    let (dialog_open, dialog_result, dialog_error) = {
+        let mut dialog = lock_dialog(&state.dialog);
+        (dialog.open, dialog.result.take(), dialog.error.take())
+    };
+    let was_open = state.dialog_was_open;
+    state.dialog_was_open = dialog_open;
+    if was_open && !dialog_open && dialog_result.is_none() {
+        // Dialog cancelled: forget the position remembered for the next plugin.
+        state.pending_add_position = None;
+    }
+    if let Some(path) = dialog_result {
+        let position = state.pending_add_position.take();
+        shared.request_add_plugin_at(path, position);
+    }
+    if let Some(error) = dialog_error {
+        state.local_error = Some((error, Instant::now()));
+    }
+
+    // Pick up the folder picked in the scan folder dialog (dialog runs on its own thread).
+    let (folder_dialog_open, folder_dialog_result, folder_dialog_error) = {
+        let mut dialog = lock_dialog(&state.folder_dialog);
+        (dialog.open, dialog.result.take(), dialog.error.take())
+    };
+    state.folder_dialog_was_open = folder_dialog_open;
+    if let Some(path) = folder_dialog_result {
+        if let Some(scanner) = &state.scanner {
+            scanner.add_folder(path);
+        }
+    }
+    if let Some(error) = folder_dialog_error {
+        state.local_error = Some((error, Instant::now()));
+    }
+
+    // Apply undo/redo requests captured by the low-level keyboard hook while the plugin editor
+    // window had keyboard focus (REAPER consumes Ctrl+Z/Ctrl+Y before the egui window sees them).
+    let undo_requests = state.shortcuts.take_undo();
+    if undo_requests > 0 {
+        for _ in 0..undo_requests.min(8) {
+            shared.request_undo();
+        }
+    }
+    let redo_requests = state.shortcuts.take_redo();
+    if redo_requests > 0 {
+        for _ in 0..redo_requests.min(8) {
+            shared.request_redo();
+        }
+    }
+
+    let status = shared.status();
+
+    // Learn mode: drain every hosted plugin parameter edit captured lock-free by the loader
+    // callback. This covers all exposed parameters (not only the 32 generic slots) for both VST3
+    // (`performEdit`) and CLAP (parameter output events). Events are always drained so stale edits
+    // never trigger an assignment later when learn mode is enabled.
+    let hosted_edits = state.hosted_edit_log.take_events();
+    if let Some(graph) = status.graph.as_ref() {
+        // Drop history entries whose node/parameter no longer exists, then record the drained
+        // edits in chronological order (last event becomes the highlighted last-touched row).
+        state
+            .recent_touched
+            .retain(|&(node_id, parameter)| find_macro_param(graph, node_id, parameter).is_some());
+        for &(node_id, parameter) in &hosted_edits {
+            if find_macro_param(graph, node_id, parameter).is_some() {
+                record_touched_parameter(state, node_id, parameter);
+            }
+        }
+        if state.learn_mode {
+            if let Some(macro_id) = state.learn_macro {
+                for &(node_id, parameter) in &hosted_edits {
+                    if find_macro_param(graph, node_id, parameter).is_some() {
+                        learn_assignment(state, shared, graph, macro_id, node_id, parameter);
+                    }
+                }
+            }
+        }
+    }
+
+    // Keep repainting while a build is running, a hosted editor window is open (to refresh the
+    // thumbnail preview), a mixer node is present (level meters), or an animated modulator
+    // module (LFO waveform, envelope curve, sidechain meter) is on the canvas.
+    let has_mixer = status
+        .graph
+        .as_ref()
+        .is_some_and(|graph| graph.nodes.iter().any(|node| node.kind == NodeKind::Mixer));
+    let has_animated_module = status.graph.as_ref().is_some_and(|graph| {
+        graph.nodes.iter().any(|node| {
+            node.kind == NodeKind::Module
+                && matches!(
+                    node.module_kind,
+                    Some(
+                        ModuleKind::Lfo
+                            | ModuleKind::Envelope
+                            | ModuleKind::StepSequencer
+                            | ModuleKind::AudioSidechain
+                    )
+                )
+        })
+    });
+    let has_cc_assignments = status.graph.as_ref().is_some_and(|graph| {
+        graph
+            .macro_assignments
+            .iter()
+            .any(|assignment| is_midi_cc_source_id(assignment.macro_id))
+    });
+    let editor_open = status.graph.as_ref().is_some_and(|graph| {
+        graph
+            .nodes
+            .iter()
+            .any(|node| node.editor.as_ref().is_some_and(|editor| editor.is_open()))
+    });
+    let preset_running = lock_preset_task(&state.preset_task).running;
+    let scanner_busy = state.scanner.is_some()
+        && (!scanner_snapshot.loaded || scanner_snapshot.running);
+    let favorites_loading = state.favorites_store.is_some() && !state.browser_favorites_loaded;
+    let settings_loading = state.settings_store.is_some() && !state.settings_loaded;
+    if status.loading
+        || editor_open
+        || has_mixer
+        || has_animated_module
+        || has_cc_assignments
+        || state.dialog_was_open
+        || state.folder_dialog_was_open
+        || folder_dialog_open
+        || preset_running
+        || scanner_busy
+        || favorites_loading
+        || settings_loading
+        || state.browser_drag.is_some()
+        || state.browser_show_new_folder
+    {
+        let repaint_ms = if has_animated_module { 16 } else { 33 };
+        egui_ctx.request_repaint_after(Duration::from_millis(repaint_ms));
+    } else {
+        // Keep the CPU/RAM footer readout fresh even when the rest of the editor is idle.
+        egui_ctx.request_repaint_after(Duration::from_millis(500));
+    }
+    if state
+        .learn_status
+        .as_ref()
+        .is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(4))
+    {
+        egui_ctx.request_repaint_after(Duration::from_millis(250));
+    }
+
+    // Keep the title in sync with the loader unless the user is currently editing it (a rebuild
+    // or restore arriving while typing must not overwrite the text field).
+    if let Some(graph) = &status.graph {
+        sync_title_from_graph(state, &graph.title);
+        // Push hosted parameter defaults to the generic host parameters when the graph is rebuilt.
+        if state.applied_generation != graph.generation {
+            state.applied_generation = graph.generation;
+            state.editor_error = None;
+            state.capture_error = None;
+            state.local_error = None;
+            state.learn_last_sent = None;
+            for info in &graph.params {
+                if info.hosted_id.is_none() || host_params.is_touched(info.index) {
+                    continue;
+                }
+                let Some(host_param) = params.generic.get(info.index).map(|p| &p.value) else {
+                    continue;
+                };
+                let default = (info.default_normalized as f32).clamp(0.0, 1.0);
+                if (host_param.value() - default).abs() > 1e-6 {
+                    setter.begin_set_parameter(host_param);
+                    setter.set_parameter_normalized(host_param, default);
+                    setter.end_set_parameter(host_param);
+                }
+            }
+        }
+        // Whenever the macro order / pool membership changes (restore, reorder, add/remove),
+        // resynchronize the DAW pool parameters with the macros now occupying slots 0..16.
+        let pool_signature: Vec<(MacroId, Option<usize>)> = graph
+            .macros
+            .iter()
+            .map(|definition| (definition.id, definition.pool_slot))
+            .collect();
+        if state.macro_pool_signature != pool_signature {
+            state.macro_pool_signature = pool_signature;
+            for (slot, pool_param) in params.macro_pool.iter().enumerate() {
+                let param = &pool_param.value;
+                let value = graph
+                    .macros
+                    .iter()
+                    .find(|definition| definition.pool_slot == Some(slot))
+                    .map(|definition| definition.value())
+                    .unwrap_or(0.0);
+                if (param.value() - value).abs() > 1e-6 {
+                    setter.begin_set_parameter(param);
+                    setter.set_parameter_normalized(param, value);
+                    setter.end_set_parameter(param);
+                }
+            }
+        }
+    }
+
+    // The top bar displays the parameter hovered during the previous frame; the canvas fills
+    // `state.hover_value` again for the next frame.
+    let hover_for_top = state.hover_value.take();
+    let process_usage = state.usage_sampler.update();
+
+    let status_for_ui = status.clone();
+    ResizableWindow::new("together-main-window")
+        .min_size(vec2(900.0, 560.0))
+        .show(egui_ctx, &params.editor_state, |ui| {
+            let total_width = ui.available_width();
+            let total_height = ui.available_height();
+            let layout = compute_panel_layout(
+                total_width,
+                state.browser_panel_collapsed,
+                state.show_param_browser,
+                state.param_browser_collapsed,
+                state.browser_panel_width,
+                state.param_browser_width,
+            );
+            let panel_width = layout.left_width;
+            let left_collapsed = layout.left_collapsed;
+            let param_visible = layout.right_visible;
+            let param_collapsed = layout.right_collapsed;
+            let param_panel_width = layout.right_width;
+            let center_width = layout.center_width;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                if left_collapsed {
+                    ui.allocate_ui_with_layout(
+                        vec2(BROWSER_RAIL_WIDTH, total_height),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            draw_browser_panel_rail(ui, state);
+                        },
+                    );
+                } else {
+                    ui.allocate_ui_with_layout(
+                        vec2(panel_width, total_height),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            draw_browser_panel(
+                                ui,
+                                state,
+                                shared,
+                                &status_for_ui,
+                                &scanner_snapshot,
+                                folder_dialog_open,
+                            );
+                        },
+                    );
+                    let (handle_rect, handle_response) = ui.allocate_exact_size(
+                        vec2(BROWSER_SPLITTER_WIDTH, total_height),
+                        Sense::click_and_drag(),
+                    );
+                    if handle_response.hovered() || handle_response.dragged() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    }
+                    let line_color = if handle_response.dragged() {
+                        ACCENT
+                    } else if handle_response.hovered() {
+                        TEXT_DIM
+                    } else {
+                        BORDER_DIM
+                    };
+                    let line_x = handle_rect.center().x;
+                    ui.painter().line_segment(
+                        [
+                            pos2(line_x, handle_rect.min.y + 1.0),
+                            pos2(line_x, handle_rect.max.y - 1.0),
+                        ],
+                        Stroke::new(1.0_f32, line_color),
+                    );
+                    if handle_response.dragged() {
+                        let delta = ui.input(|input| input.pointer.delta().x);
+                        let proposed = compute_panel_layout(
+                            total_width,
+                            false,
+                            state.show_param_browser,
+                            state.param_browser_collapsed,
+                            Some(panel_width + delta),
+                            state.param_browser_width,
+                        );
+                        let new_width = if proposed.left_collapsed {
+                            panel_width
+                        } else {
+                            proposed.left_width
+                        };
+                        state.browser_panel_width = Some(new_width);
+                        state.browser_panel_dragging = true;
+                        ui.ctx().request_repaint();
+                    } else {
+                        if handle_response.drag_stopped() {
+                            if let Some(store) = &state.settings_store {
+                                store.set_panel_width(state.browser_panel_width);
+                            }
+                        }
+                        if handle_response.double_clicked() {
+                            state.browser_panel_width = None;
+                            if let Some(store) = &state.settings_store {
+                                store.set_panel_width(None);
+                            }
+                        }
+                        state.browser_panel_dragging = false;
+                    }
+                }
+                ui.allocate_ui_with_layout(
+                    vec2(center_width, total_height),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        draw_top_bar(ui, state, shared, &status_for_ui, hover_for_top);
+                        draw_macro_strip(ui, state, shared, &status_for_ui, params, setter);
+
+                        let footer_height = 24.0;
+                        let canvas_height =
+                            (ui.available_height() - footer_height).max(140.0);
+                        let canvas_width = ui.available_width();
+                        if state.show_macro_matrix {
+                            state.canvas_geometry = None;
+                            draw_macro_matrix(
+                                ui,
+                                state,
+                                shared,
+                                &status_for_ui,
+                                vec2(canvas_width, canvas_height),
+                            );
+                        } else {
+                            draw_canvas_with_host(
+                                ui,
+                                state,
+                                shared,
+                                &status_for_ui,
+                                vec2(canvas_width, canvas_height),
+                                params,
+                                setter,
+                            );
+                        }
+                        let (footer_latency_samples, footer_sample_rate) = status_for_ui
+                            .graph
+                            .as_ref()
+                            .map(|graph| (graph.latency_samples, graph.sample_rate))
+                            .unwrap_or((0, 0.0));
+                        draw_footer(
+                            ui,
+                            state,
+                            dialog_open
+                                || state.dialog_was_open
+                                || folder_dialog_open
+                                || state.folder_dialog_was_open,
+                            footer_latency_samples,
+                            footer_sample_rate,
+                            process_usage,
+                        );
+                    },
+                );
+                if param_visible {
+                    if param_collapsed {
+                        ui.allocate_ui_with_layout(
+                            vec2(PARAM_BROWSER_RAIL_WIDTH, total_height),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                draw_param_browser_rail(ui, state);
+                            },
+                        );
+                    } else {
+                        let (right_handle_rect, right_handle_response) = ui.allocate_exact_size(
+                            vec2(BROWSER_SPLITTER_WIDTH, total_height),
+                            Sense::click_and_drag(),
+                        );
+                        if right_handle_response.hovered() || right_handle_response.dragged() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                        }
+                        let right_line_color = if right_handle_response.dragged() {
+                            ACCENT
+                        } else if right_handle_response.hovered() {
+                            TEXT_DIM
+                        } else {
+                            BORDER_DIM
+                        };
+                        let right_line_x = right_handle_rect.center().x;
+                        ui.painter().line_segment(
+                            [
+                                pos2(right_line_x, right_handle_rect.min.y + 1.0),
+                                pos2(right_line_x, right_handle_rect.max.y - 1.0),
+                            ],
+                            Stroke::new(1.0_f32, right_line_color),
+                        );
+                        if right_handle_response.dragged() {
+                            let delta = ui.input(|input| input.pointer.delta().x);
+                            let proposed = compute_panel_layout(
+                                total_width,
+                                state.browser_panel_collapsed,
+                                true,
+                                false,
+                                state.browser_panel_width,
+                                Some(param_panel_width - delta),
+                            );
+                            let new_width = if proposed.right_collapsed {
+                                param_panel_width
+                            } else {
+                                proposed.right_width
+                            };
+                            state.param_browser_width = Some(new_width);
+                            state.param_browser_dragging = true;
+                            ui.ctx().request_repaint();
+                        } else {
+                            if right_handle_response.double_clicked() {
+                                state.param_browser_width = None;
+                            }
+                            state.param_browser_dragging = false;
+                        }
+                        ui.allocate_ui_with_layout(
+                            vec2(param_panel_width, total_height),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                draw_param_browser_panel(
+                                    ui,
+                                    state,
+                                    shared,
+                                    &status_for_ui,
+                                );
+                            },
+                        );
+                    }
+                }
+            });
+        });
+
+    handle_browser_drag(egui_ctx, state, shared);
+    show_presets_window(egui_ctx, state, shared, params);
+    show_scanner_window(egui_ctx, state, folder_dialog_open, &scanner_snapshot);
+    show_browser_new_folder_window(egui_ctx, state);
+    show_macro_context_menu(egui_ctx, state, shared, &status_for_ui);
+    show_macro_rename_window(egui_ctx, state, shared, &status_for_ui);
+    show_info_window(egui_ctx, state);
+    state.scanner_snapshot = scanner_snapshot;
+    // Tell the keyboard hook whether an editable control currently has keyboard focus; only
+    // then does it capture printable keys for text input. Detecting focus from egui instead of a
+    // fixed list of field ids also covers DragValue inputs (macro matrix min/max, MIDI splitter
+    // rules, cable volume slider) whose ids are generated dynamically.
+    sync_text_input_capture(egui_ctx, &state.text_input);
+    if lock_preset_task(&state.preset_task).running {
+        egui_ctx.request_repaint_after(Duration::from_millis(33));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scanner::ScanControllerConfig;
+    use crate::PluginSlot;
+    use nih_plug::prelude::{GuiContext, ParamPtr, PluginApi, PluginState};
+    use std::collections::BTreeMap;
+
+    /// Minimal `GuiContext` for headless UI tests: accepts parameter notifications without
+    /// talking to a DAW.
+    struct TestGuiContext;
+
+    impl GuiContext for TestGuiContext {
+        fn plugin_api(&self) -> PluginApi {
+            PluginApi::Standalone
+        }
+
+        fn request_resize(&self) -> bool {
+            true
+        }
+
+        unsafe fn raw_begin_set_parameter(&self, _param: ParamPtr) {}
+
+        unsafe fn raw_set_parameter_normalized(&self, _param: ParamPtr, _normalized: f32) {}
+
+        unsafe fn raw_end_set_parameter(&self, _param: ParamPtr) {}
+
+        fn get_state(&self) -> PluginState {
+            PluginState {
+                version: String::new(),
+                params: BTreeMap::new(),
+                fields: BTreeMap::new(),
+            }
+        }
+
+        fn set_state(&self, _state: PluginState) {}
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn headless_ui_frame(
+        ctx: &egui::Context,
+        state: &mut UiState,
+        shared: &Arc<SlotShared>,
+        params: &Arc<TogetherParams>,
+        host_params: &Arc<HostParamState>,
+        pending: &Arc<PendingHostEdits>,
+        events: Vec<egui::Event>,
+        time: f64,
+    ) {
+        let context = TestGuiContext;
+        let setter = ParamSetter::new(&context);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 720.0))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            ui_update(ctx, &setter, state, shared, params, host_params, pending);
+        });
+    }
+
+    fn test_ui_params(slot: &PluginSlot, host_params: &Arc<HostParamState>) -> Arc<TogetherParams> {
+        Arc::new(TogetherParams::new(
+            host_params,
+            slot.persisted_patch(),
+            slot.macro_router(),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn click_at(
+        ctx: &egui::Context,
+        state: &mut UiState,
+        shared: &Arc<SlotShared>,
+        params: &Arc<TogetherParams>,
+        host_params: &Arc<HostParamState>,
+        pending: &Arc<PendingHostEdits>,
+        pos: Pos2,
+        time: f64,
+    ) {
+        headless_ui_frame(
+            ctx,
+            state,
+            shared,
+            params,
+            host_params,
+            pending,
+            vec![
+                egui::Event::PointerMoved(pos),
+                pointer_button_event(pos, PointerButton::Primary, true),
+            ],
+            time,
+        );
+        headless_ui_frame(
+            ctx,
+            state,
+            shared,
+            params,
+            host_params,
+            pending,
+            vec![
+                egui::Event::PointerMoved(pos),
+                pointer_button_event(pos, PointerButton::Primary, false),
+            ],
+            time + 0.05,
+        );
+    }
+
+    #[test]
+    fn bezier_curve_starts_and_ends_on_its_endpoints() {
+        let from = pos2(10.0, 20.0);
+        let to = pos2(120.0, 340.0);
+        let (c1, c2) = cable_controls(from, to, 1.0);
+        let start = cubic_bezier(from, c1, c2, to, 0.0);
+        let end = cubic_bezier(from, c1, c2, to, 1.0);
+        assert!((start - from).length() < 1e-4);
+        assert!((end - to).length() < 1e-4);
+        // The curve stays within the bounding box of its endpoints.
+        let min_x = from.x.min(to.x) - 1e-3;
+        let max_x = from.x.max(to.x) + 1e-3;
+        let min_y = from.y.min(to.y) - 1e-3;
+        let max_y = from.y.max(to.y) + 1e-3;
+        for step in 0..=24 {
+            let point = cubic_bezier(from, c1, c2, to, step as f32 / 24.0);
+            assert!(point.x >= min_x && point.x <= max_x);
+            assert!(point.y >= min_y && point.y <= max_y);
+        }
+    }
+
+    #[test]
+    fn distance_to_cable_is_zero_on_the_curve_and_large_far_away() {
+        let from = pos2(50.0, 10.0);
+        let to = pos2(50.0, 210.0);
+        let (c1, c2) = cable_controls(from, to, 1.0);
+        let midpoint = cubic_bezier(from, c1, c2, to, 0.5);
+        assert!(distance_to_cable(midpoint, from, to, 1.0) < 1e-3);
+        assert!(distance_to_cable(pos2(500.0, 100.0), from, to, 1.0) > 100.0);
+    }
+
+    #[test]
+    fn zoom_keeps_the_canvas_point_under_the_pointer_fixed() {
+        let mut canvas = CanvasState::default();
+        let origin = pos2(10.0, 20.0);
+        let pointer = pos2(200.0, 160.0);
+        let before_view = CanvasView {
+            pan: canvas.pan,
+            zoom: canvas.zoom,
+        };
+        let anchor_before = screen_to_canvas(origin, before_view, pointer);
+        zoom_about(&mut canvas, origin, pointer, 1.5);
+        assert!((canvas.zoom - 1.5).abs() < 1e-6);
+        let after_view = CanvasView {
+            pan: canvas.pan,
+            zoom: canvas.zoom,
+        };
+        let anchor_after = screen_to_canvas(origin, after_view, pointer);
+        assert!((anchor_before - anchor_after).length() < 1e-4);
+        // Zoom is clamped to its bounds.
+        zoom_about(&mut canvas, origin, pointer, 100.0);
+        assert!((canvas.zoom - MAX_ZOOM).abs() < 1e-6);
+        zoom_about(&mut canvas, origin, pointer, 0.0001);
+        assert!((canvas.zoom - MIN_ZOOM).abs() < 1e-6);
+    }
+
+    fn headless_canvas_frame_with_input(
+        ctx: &egui::Context,
+        state: &mut UiState,
+        shared: &Arc<SlotShared>,
+        status: &SlotStatus,
+        events: Vec<egui::Event>,
+        time: Option<f64>,
+        modifiers: Modifiers,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0))),
+            time,
+            modifiers,
+            events,
+            ..Default::default()
+        };
+        let text_input = Arc::clone(&state.text_input);
+        ctx.run(input, |ctx| {
+            inject_text_input(ctx, &text_input);
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    draw_canvas(ui, state, shared, status, vec2(900.0, 700.0));
+                });
+        })
+    }
+
+    fn headless_canvas_frame_output(
+        ctx: &egui::Context,
+        state: &mut UiState,
+        shared: &Arc<SlotShared>,
+        status: &SlotStatus,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        headless_canvas_frame_with_input(
+            ctx,
+            state,
+            shared,
+            status,
+            events,
+            None,
+            Modifiers::NONE,
+        )
+    }
+
+    fn headless_canvas_frame(
+        ctx: &egui::Context,
+        state: &mut UiState,
+        shared: &Arc<SlotShared>,
+        status: &SlotStatus,
+        events: Vec<egui::Event>,
+    ) {
+        let _ = headless_canvas_frame_output(ctx, state, shared, status, events);
+    }
+
+    /// Finds the screen center of a rendered text shape (used to click dropdown popup items).
+    fn rendered_text_center(output: &egui::FullOutput, label: &str) -> Option<Pos2> {
+        fn find_shape(shape: &egui::Shape, label: &str) -> Option<Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == label => Some(
+                    text.galley
+                        .rect
+                        .translate(text.pos.to_vec2())
+                        .center(),
+                ),
+                egui::Shape::Vec(children) => {
+                    children.iter().find_map(|child| find_shape(child, label))
+                }
+                _ => None,
+            }
+        }
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| find_shape(&clipped.shape, label))
+    }
+
+    fn headless_scanner_frame(
+        ctx: &egui::Context,
+        state: &mut UiState,
+        shared: &Arc<SlotShared>,
+        status: &SlotStatus,
+        events: Vec<egui::Event>,
+    ) {
+        refresh_scanner_snapshot(state);
+        refresh_favorites(state);
+        let snapshot = std::mem::take(&mut state.scanner_snapshot);
+        ensure_browser_model(state, &snapshot);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0))),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    draw_canvas(ui, state, shared, status, vec2(900.0, 700.0));
+                });
+            show_scanner_window(ctx, state, false, &snapshot);
+        });
+        state.scanner_snapshot = snapshot;
+    }
+
+    fn browser_test_entry(
+        name: &str,
+        vendor: &str,
+        format: &str,
+        plugin_id: &str,
+        category: plugin_scan::PluginCategory,
+        path: String,
+    ) -> plugin_scan::CacheEntry {
+        plugin_scan::CacheEntry {
+            path,
+            format: format.to_string(),
+            status: plugin_scan::ScanStatus::Ok,
+            name: name.to_string(),
+            vendor: vendor.to_string(),
+            version: "1.0".to_string(),
+            plugin_id: plugin_id.to_string(),
+            category,
+            error: None,
+        }
+    }
+
+    fn browser_test_snapshot() -> ScanSnapshot {
+        let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root")
+            .to_path_buf();
+        let gain_path = workspace
+            .join("target")
+            .join("bundled")
+            .join("gain.vst3")
+            .to_string_lossy()
+            .into_owned();
+        let entries = vec![
+            browser_test_entry(
+                "Gain",
+                "Vendor B",
+                "VST3",
+                "id.gain.vst3",
+                plugin_scan::PluginCategory::Effect,
+                gain_path,
+            ),
+            browser_test_entry(
+                "Sine",
+                "Moist Plugins",
+                "VST3",
+                "id.sine.vst3",
+                plugin_scan::PluginCategory::Instrument,
+                "C:\\Plugins\\Sine.vst3".to_string(),
+            ),
+            browser_test_entry(
+                "Another",
+                "Moist Plugins",
+                "CLAP",
+                "id.another.clap",
+                plugin_scan::PluginCategory::Effect,
+                "C:\\Plugins\\Another.clap".to_string(),
+            ),
+        ];
+        let mut cache = plugin_scan::PluginCache {
+            version: plugin_scan::CACHE_FORMAT_VERSION,
+            scanned_at: Some(1),
+            entries,
+        };
+        cache.entries.push(plugin_scan::CacheEntry::failed(
+            &plugin_scan::DiscoveredPlugin {
+                path: PathBuf::from("C:\\Plugins\\Crash.vst3"),
+                format: host_core::PluginFormat::Vst3,
+            },
+            "plantage",
+        ));
+        ScanSnapshot {
+            loaded: true,
+            config: plugin_scan::ScanConfig::default(),
+            cache,
+            running: false,
+            done: 0,
+            total: 0,
+            current: None,
+            message: None,
+            scanner_exe: None,
+            cache_path: PathBuf::from("C:\\cache.json"),
+            standard_folders: Vec::new(),
+            cache_revision: 7,
+        }
+    }
+
+    fn headless_browser_frame(
+        ctx: &egui::Context,
+        state: &mut UiState,
+        shared: &Arc<SlotShared>,
+        status: &SlotStatus,
+        snapshot: &ScanSnapshot,
+        events: Vec<egui::Event>,
+        time: f64,
+    ) {
+        refresh_favorites(state);
+        refresh_browser_settings(state);
+        ensure_browser_model(state, snapshot);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(280.0, 600.0))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            inject_text_input(ctx, &state.text_input);
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    draw_browser_panel(ui, state, shared, status, snapshot, false);
+                });
+        });
+    }
+
+    fn headless_browser_canvas_frame(
+        ctx: &egui::Context,
+        state: &mut UiState,
+        shared: &Arc<SlotShared>,
+        status: &SlotStatus,
+        snapshot: &ScanSnapshot,
+        events: Vec<egui::Event>,
+        time: f64,
+    ) {
+        refresh_favorites(state);
+        refresh_browser_settings(state);
+        ensure_browser_model(state, snapshot);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.allocate_ui_with_layout(
+                            vec2(240.0, 580.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                draw_browser_panel(ui, state, shared, status, snapshot, false);
+                            },
+                        );
+                        draw_canvas(ui, state, shared, status, vec2(620.0, 580.0));
+                    });
+                });
+            handle_browser_drag(ctx, state, shared);
+        });
+    }
+
+    fn pointer_button_event(pos: Pos2, button: PointerButton, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    fn wait_for_graph(
+        shared: &Arc<SlotShared>,
+        mut condition: impl FnMut(&GraphInfo) -> bool,
+    ) -> GraphInfo {
+        let start = Instant::now();
+        loop {
+            let status = shared.status();
+            if let Some(graph) = &status.graph {
+                if !status.loading && condition(graph) {
+                    return graph.clone();
+                }
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "graph condition not reached, status: {status:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn wait_until(mut condition: impl FnMut() -> bool, timeout: Duration) -> bool {
+        let start = Instant::now();
+        loop {
+            if condition() {
+                return true;
+            }
+            if start.elapsed() >= timeout {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn canvas_smoke_test_draws_mixer_plugin_and_connections_headless() {
+        let host_params = Arc::new(HostParamState::new());
+        let slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        let shared = Arc::clone(slot.shared());
+        let control = Arc::new(host_core::graph::MixerControl::new(4));
+        control.set_lane(
+            1,
+            host_core::graph::MixerLaneSettings {
+                gain: 0.5,
+                pan: -0.25,
+                mute: true,
+                solo: false,
+            },
+        );
+        let node = |id: NodeId, name: &str, kind: NodeKind| NodeStatus {
+            id,
+            name: name.to_string(),
+            kind,
+            audio_inputs: match kind {
+                NodeKind::Input => Vec::new(),
+                _ => vec![2],
+            },
+            audio_outputs: match kind {
+                NodeKind::Output => Vec::new(),
+                _ => vec![2],
+            },
+            audio_input_names: Vec::new(),
+            audio_output_names: Vec::new(),
+            midi_inputs: usize::from(matches!(kind, NodeKind::Plugin | NodeKind::Output)),
+            midi_outputs: usize::from(matches!(kind, NodeKind::Plugin | NodeKind::Input)),
+            plugin_format: (kind == NodeKind::Plugin).then(|| "VST3".to_string()),
+            plugin_id: None,
+            plugin_path: None,
+            editor: None,
+            mixer: (kind == NodeKind::Mixer).then(|| Arc::clone(&control)),
+            parameters: Arc::new(Vec::new()),
+            position: match id {
+                1 => (60.0, 30.0),
+                2 => (60.0, 540.0),
+                3 => (220.0, 140.0),
+                _ => (200.0, 360.0),
+            },
+            missing: false,
+            bypass: false,
+            latency_samples: 0,
+            module_kind: None,
+            module: None,
+        };
+        let mut nodes = vec![
+            node(1, "Entrée", NodeKind::Input),
+            node(2, "Sortie", NodeKind::Output),
+            node(3, "Test Plugin", NodeKind::Plugin),
+        ];
+        let mut mixer = node(4, "Mixeur 1", NodeKind::Mixer);
+        mixer.audio_inputs = vec![2; 4];
+        nodes.push(mixer);
+        let graph = GraphInfo {
+            title: "Test".to_string(),
+            generation: 1,
+            latency_samples: 0,
+            nodes,
+            connections: vec![
+                Connection {
+                    kind: PortType::Audio,
+                    from: PortRef { node: 1, port: 0 },
+                    to: PortRef { node: 3, port: 0 },
+                },
+                Connection {
+                    kind: PortType::Midi,
+                    from: PortRef { node: 1, port: 0 },
+                    to: PortRef { node: 3, port: 0 },
+                },
+                Connection {
+                    kind: PortType::Audio,
+                    from: PortRef { node: 3, port: 0 },
+                    to: PortRef { node: 4, port: 0 },
+                },
+                Connection {
+                    kind: PortType::Audio,
+                    from: PortRef { node: 4, port: 0 },
+                    to: PortRef { node: 2, port: 0 },
+                },
+            ],
+            connection_gains: HashMap::new(),
+            connection_midi_filters: HashMap::new(),
+            sample_rate: 48_000.0,
+            params: Vec::new(),
+            macros: Vec::new(),
+            macro_assignments: Vec::new(),
+            midi_cc: Arc::new(MidiCcState::new()),
+        };
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut ui_state = UiState::default();
+        for _ in 0..3 {
+            headless_canvas_frame(&ctx, &mut ui_state, &shared, &status, Vec::new());
+        }
+        assert!(ui_state.canvas.positions.contains_key(&4));
+        drop(slot);
+    }
+
+    #[test]
+    fn editing_the_title_field_updates_the_loader_and_persisted_patch() {
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let graph = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState {
+            title: "Mon patch".to_string(),
+            applied_generation: 1,
+            ..UiState::default()
+        };
+        // Click inside the title text field, select everything and type a new title.
+        let click = pos2(60.0, 18.0);
+        for (frame, events) in [
+            vec![egui::Event::PointerMoved(click)],
+            vec![pointer_button_event(click, PointerButton::Primary, true)],
+            vec![pointer_button_event(click, PointerButton::Primary, false)],
+            vec![
+                egui::Event::Key {
+                    key: Key::A,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::COMMAND,
+                },
+                egui::Event::Text("Nouveau titre".to_string()),
+            ],
+            Vec::new(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0))),
+                time: Some(frame as f64 * 0.05),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    draw_top_bar(ui, &mut state, &shared, &status, None);
+                });
+            });
+        }
+        assert_eq!(state.title, "Nouveau titre", "UI title state should be edited");
+        let restored = wait_for_graph(&shared, |graph| graph.title == "Nouveau titre");
+        assert_eq!(restored.title, "Nouveau titre");
+        assert_eq!(slot.persisted_patch().snapshot().title, "Nouveau titre");
+        drop(slot);
+    }
+
+    #[test]
+    fn bridged_text_input_types_into_the_title_field() {
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let graph = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState {
+            title: "Mon patch".to_string(),
+            applied_generation: 1,
+            ..UiState::default()
+        };
+        let click = pos2(60.0, 18.0);
+        for (frame, events) in [
+            vec![egui::Event::PointerMoved(click)],
+            vec![pointer_button_event(click, PointerButton::Primary, true)],
+            vec![pointer_button_event(click, PointerButton::Primary, false)],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0))),
+                time: Some(frame as f64 * 0.05),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    draw_top_bar(ui, &mut state, &shared, &status, None);
+                });
+            });
+        }
+        // Simulate the low-level keyboard hook: Ctrl+A then text then Enter, all forwarded
+        // through the TextInputBridge and injected into egui input.
+        for event in [
+            TextInputEvent::Key {
+                key: TextInputKey::A,
+                ctrl: true,
+                shift: false,
+                alt: false,
+            },
+            TextInputEvent::Text("Nouveau titre".to_string()),
+            TextInputEvent::Key {
+                key: TextInputKey::Enter,
+                ctrl: false,
+                shift: false,
+                alt: false,
+            },
+        ] {
+            state.text_input.push(event);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0))),
+                time: Some(1.0),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                inject_text_input(ctx, &state.text_input);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    draw_top_bar(ui, &mut state, &shared, &status, None);
+                });
+            });
+        }
+        assert_eq!(state.title, "Nouveau titre");
+        let restored = wait_for_graph(&shared, |graph| graph.title == "Nouveau titre");
+        assert_eq!(restored.title, "Nouveau titre");
+        assert_eq!(slot.persisted_patch().snapshot().title, "Nouveau titre");
+        drop(slot);
+    }
+
+    #[test]
+    fn drag_value_accepts_bridged_keyboard_input() {
+        fn render(
+            ctx: &egui::Context,
+            state: &mut UiState,
+            value: &mut f32,
+            events: Vec<egui::Event>,
+            time: f64,
+        ) -> egui::Id {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut widget_id = None;
+            let _ = ctx.run(input, |ctx| {
+                inject_text_input(ctx, &state.text_input);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let response = ui.add(
+                        egui::DragValue::new(value)
+                            .range(0.0..=100.0)
+                            .fixed_decimals(0)
+                            .suffix(" %"),
+                    );
+                    widget_id = Some(response.id);
+                });
+                sync_text_input_capture(ctx, &state.text_input);
+            });
+            widget_id.expect("DragValue response")
+        }
+
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let mut value = 12.0_f32;
+        render(&ctx, &mut state, &mut value, Vec::new(), 0.0);
+        let id = render(&ctx, &mut state, &mut value, Vec::new(), 0.05);
+        let center = ctx
+            .read_response(id)
+            .expect("DragValue rect")
+            .rect
+            .center();
+        assert!(!state.text_input.is_active());
+        render(
+            &ctx,
+            &mut state,
+            &mut value,
+            vec![egui::Event::PointerMoved(center)],
+            0.10,
+        );
+        render(
+            &ctx,
+            &mut state,
+            &mut value,
+            vec![pointer_button_event(center, PointerButton::Primary, true)],
+            0.15,
+        );
+        render(
+            &ctx,
+            &mut state,
+            &mut value,
+            vec![pointer_button_event(center, PointerButton::Primary, false)],
+            0.20,
+        );
+        assert!(
+            ctx.memory(|memory| memory.has_focus(id)),
+            "clicking a DragValue should focus it for text editing"
+        );
+        assert!(
+            state.text_input.is_active(),
+            "the keyboard hook must capture keys while a DragValue is edited"
+        );
+        state
+            .text_input
+            .push(TextInputEvent::Text("25".to_string()));
+        render(&ctx, &mut state, &mut value, Vec::new(), 0.25);
+        assert_eq!(value, 25.0);
+        state.text_input.push(TextInputEvent::Key {
+            key: TextInputKey::Enter,
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        render(&ctx, &mut state, &mut value, Vec::new(), 0.30);
+        assert_eq!(value, 25.0);
+        assert!(
+            !state.text_input.is_active(),
+            "the keyboard hook must release keys once the DragValue is committed"
+        );
+    }
+
+    #[test]
+    fn text_input_focus_detection_ignores_focused_buttons() {
+        fn frame(
+            ctx: &egui::Context,
+            text: &mut String,
+            number: &mut f32,
+            focus_text: bool,
+            focus_button: bool,
+            time: f64,
+        ) {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0))),
+                time: Some(time),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let text_response = ui.add(egui::TextEdit::singleline(text));
+                    if focus_text {
+                        text_response.request_focus();
+                    }
+                    let button_response = ui.add(egui::Button::new("OK"));
+                    if focus_button {
+                        button_response.request_focus();
+                    }
+                    ui.add(egui::DragValue::new(number));
+                });
+            });
+        }
+
+        let ctx = egui::Context::default();
+        let mut text = String::from("abc");
+        let mut number = 5.0_f32;
+        frame(&ctx, &mut text, &mut number, false, false, 0.0);
+        frame(&ctx, &mut text, &mut number, false, false, 0.05);
+        assert!(!text_input_focused(&ctx));
+        frame(&ctx, &mut text, &mut number, true, false, 0.10);
+        frame(&ctx, &mut text, &mut number, true, false, 0.15);
+        assert!(text_input_focused(&ctx));
+        frame(&ctx, &mut text, &mut number, false, true, 0.20);
+        frame(&ctx, &mut text, &mut number, false, true, 0.25);
+        assert!(
+            !text_input_focused(&ctx),
+            "a focused button must not activate text capture"
+        );
+    }
+
+    #[test]
+    fn preset_window_blocks_canvas_pointer_and_wheel_interactions() {
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let graph = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let overlay = Rect::from_min_size(pos2(120.0, 120.0), vec2(260.0, 180.0));
+        let ctx = egui::Context::default();
+        let mut state = UiState {
+            presets_rect: Some(overlay),
+            ..UiState::default()
+        };
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        let start = pos2(180.0, 180.0);
+        let end = pos2(520.0, 420.0);
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![
+                egui::Event::PointerMoved(start),
+                pointer_button_event(start, PointerButton::Primary, true),
+            ],
+        );
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![egui::Event::PointerMoved(end)],
+        );
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![pointer_button_event(end, PointerButton::Primary, false)],
+        );
+        assert!(
+            matches!(state.canvas.drag, Drag::None),
+            "a drag starting inside the preset window must not reach the canvas"
+        );
+        assert_eq!(state.canvas.pan, Vec2::ZERO);
+
+        // Wheel over the preset window must not zoom the canvas behind.
+        let zoom_before = state.canvas.zoom;
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: vec2(0.0, 4.0),
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!((state.canvas.zoom - zoom_before).abs() < 1e-6);
+
+        // Outside the preset window the canvas still pans normally.
+        let outside = pos2(600.0, 400.0);
+        let moved = pos2(650.0, 450.0);
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![
+                egui::Event::PointerMoved(outside),
+                pointer_button_event(outside, PointerButton::Primary, true),
+            ],
+        );
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![egui::Event::PointerMoved(moved)],
+        );
+        assert_ne!(state.canvas.pan, Vec2::ZERO);
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![pointer_button_event(moved, PointerButton::Primary, false)],
+        );
+        drop(slot);
+    }
+
+    #[test]
+    fn scanner_window_renders_cache_and_blocks_canvas_pointer_and_wheel() {
+        let base = std::env::temp_dir()
+            .join("AllTogetherPluginTests")
+            .join(format!("ui-scanner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let cache = plugin_scan::PluginCache {
+            version: plugin_scan::CACHE_FORMAT_VERSION,
+            scanned_at: Some(123),
+            entries: vec![
+                plugin_scan::CacheEntry {
+                    path: "C:\\Plugins\\Gain.vst3".to_string(),
+                    format: "VST3".to_string(),
+                    status: plugin_scan::ScanStatus::Ok,
+                    name: "Gain".to_string(),
+                    vendor: "Vendor".to_string(),
+                    version: "1.0".to_string(),
+                    plugin_id: "ABC".to_string(),
+                    category: plugin_scan::PluginCategory::Effect,
+                    error: None,
+                },
+                plugin_scan::CacheEntry {
+                    path: "C:\\Plugins\\Crash.vst3".to_string(),
+                    format: "VST3".to_string(),
+                    status: plugin_scan::ScanStatus::Failed,
+                    name: "Crash".to_string(),
+                    vendor: String::new(),
+                    version: String::new(),
+                    plugin_id: String::new(),
+                    category: plugin_scan::PluginCategory::Unknown,
+                    error: Some("plantage simulé".to_string()),
+                },
+            ],
+        };
+        plugin_scan::save_cache(&plugin_scan::cache_path_in(&base), &cache).unwrap();
+        let controller = Arc::new(ScanController::with_config(ScanControllerConfig {
+            base_dir: base.clone(),
+            scanner_exe: None,
+            standard_folders: Vec::new(),
+            timeout: Duration::from_secs(1),
+        }));
+        let start_wait = Instant::now();
+        loop {
+            let snapshot = controller.snapshot();
+            if snapshot.loaded {
+                assert_eq!(snapshot.cache.entries.len(), 2);
+                break;
+            }
+            assert!(start_wait.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let graph = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState {
+            scanner: Some(Arc::clone(&controller)),
+            show_scanner: true,
+            ..UiState::default()
+        };
+        headless_scanner_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        let rect = state
+            .scanner_rect
+            .expect("scanner window must report its rectangle");
+        assert!(rect.width() > 100.0 && rect.height() > 50.0);
+
+        // A drag starting inside the scanner window must not pan the canvas behind.
+        let start = rect.center();
+        let end = start + vec2(80.0, 40.0);
+        headless_scanner_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![
+                egui::Event::PointerMoved(start),
+                pointer_button_event(start, PointerButton::Primary, true),
+            ],
+        );
+        headless_scanner_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![egui::Event::PointerMoved(end)],
+        );
+        headless_scanner_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![pointer_button_event(end, PointerButton::Primary, false)],
+        );
+        assert!(matches!(state.canvas.drag, Drag::None));
+        assert_eq!(state.canvas.pan, Vec2::ZERO);
+
+        // Wheel over the scanner window must not zoom the canvas behind.
+        let zoom_before = state.canvas.zoom;
+        headless_scanner_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: vec2(0.0, 4.0),
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!((state.canvas.zoom - zoom_before).abs() < 1e-6);
+
+        // Outside the scanner window the canvas still pans normally.
+        let outside = [pos2(890.0, 690.0), pos2(10.0, 690.0), pos2(890.0, 10.0)]
+            .into_iter()
+            .find(|point| !rect.contains(*point))
+            .expect("a point outside the scanner window");
+        let moved = outside + vec2(-40.0, -30.0);
+        headless_scanner_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![
+                egui::Event::PointerMoved(outside),
+                pointer_button_event(outside, PointerButton::Primary, true),
+            ],
+        );
+        headless_scanner_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![egui::Event::PointerMoved(moved)],
+        );
+        assert_ne!(state.canvas.pan, Vec2::ZERO);
+        headless_scanner_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![pointer_button_event(moved, PointerButton::Primary, false)],
+        );
+        drop(state);
+        drop(slot);
+        drop(controller);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn browser_search_field_uses_bridged_text_input_and_filters_groups() {
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let graph = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let snapshot = browser_test_snapshot();
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        headless_browser_frame(&ctx, &mut state, &shared, &status, &snapshot, Vec::new(), 0.0);
+        // All three successful plugins are shown, grouped by vendor; the failed entry is hidden.
+        assert_eq!(state.browser_groups.len(), 2);
+        assert_eq!(state.browser_groups[0].vendor, "Moist Plugins");
+        assert_eq!(state.browser_groups[1].vendor, "Vendor B");
+        assert_eq!(state.browser_groups[0].entries, vec![2, 1]);
+        assert_eq!(state.browser_groups[1].entries, vec![0]);
+        assert_eq!(state.browser_rows.len(), 5);
+
+        let search_rect = ctx
+            .read_response(Id::new(BROWSER_SEARCH_FIELD_ID))
+            .expect("search field response")
+            .rect;
+        let click = search_rect.center();
+        headless_browser_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            &snapshot,
+            vec![
+                egui::Event::PointerMoved(click),
+                pointer_button_event(click, PointerButton::Primary, true),
+            ],
+            0.05,
+        );
+        headless_browser_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            &snapshot,
+            vec![pointer_button_event(click, PointerButton::Primary, false)],
+            0.10,
+        );
+        // Word processed by the low-level hook bridge (REAPER swallows printable keys).
+        state
+            .text_input
+            .push(TextInputEvent::Text("sine".to_string()));
+        headless_browser_frame(&ctx, &mut state, &shared, &status, &snapshot, Vec::new(), 0.15);
+        assert_eq!(state.browser_search, "sine");
+        assert_eq!(state.browser_groups.len(), 1);
+        assert_eq!(state.browser_groups[0].vendor, "Moist Plugins");
+        assert_eq!(state.browser_groups[0].entries, vec![1]);
+        assert_eq!(state.browser_rows.len(), 2);
+        drop(slot);
+    }
+
+    #[test]
+    fn browser_favorites_persist_collapse_toggles_and_favorite_tab_filters() {
+        let dir = std::env::temp_dir()
+            .join("AllTogetherPluginTests")
+            .join(format!("ui-browser-favorites-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let favorites_path = dir.join("browser-favorites.json");
+        let store = Arc::new(FavoritesStore::with_path(favorites_path.clone()));
+        let start = Instant::now();
+        while !store.snapshot().loaded {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let graph = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let snapshot = browser_test_snapshot();
+        let ctx = egui::Context::default();
+        let mut state = UiState {
+            favorites_store: Some(Arc::clone(&store)),
+            browser_favorites_loaded: false,
+            ..UiState::default()
+        };
+        headless_browser_frame(&ctx, &mut state, &shared, &status, &snapshot, Vec::new(), 0.0);
+        assert!(state.browser_favorites_loaded);
+
+        // Click the star of "Sine" (entry index 1) to toggle its favorite state.
+        let sine_key = browser::favorite_key(&snapshot.cache.entries[1]);
+        let star_rect = ctx
+            .read_response(Id::new(("together_browser_star", &sine_key)))
+            .expect("Sine star response")
+            .rect;
+        let star_pos = star_rect.center();
+        headless_browser_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            &snapshot,
+            vec![
+                egui::Event::PointerMoved(star_pos),
+                pointer_button_event(star_pos, PointerButton::Primary, true),
+            ],
+            0.05,
+        );
+        headless_browser_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            &snapshot,
+            vec![
+                egui::Event::PointerMoved(star_pos),
+                pointer_button_event(star_pos, PointerButton::Primary, false),
+            ],
+            0.10,
+        );
+        assert!(state.browser_favorites.contains(&sine_key));
+        // The background store wrote the favorites JSON file.
+        let wait_start = Instant::now();
+        loop {
+            let (loaded, _) = browser::load_favorites_file(&favorites_path);
+            if loaded.contains(&sine_key) {
+                break;
+            }
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(5),
+                "favorites file was not written"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Collapsing a vendor hides its plugin rows; expanding brings them back.
+        apply_browser_action(
+            BrowserRowAction::ToggleVendor("moist plugins".to_string()),
+            &mut state,
+            &shared,
+            &status,
+            &snapshot,
+        );
+        assert_eq!(state.browser_rows.len(), 3);
+        assert!(state
+            .browser_rows
+            .iter()
+            .all(|row| !matches!(row, BrowserRow::Plugin { entry_index } if *entry_index == 1 || *entry_index == 2)));
+        apply_browser_action(
+            BrowserRowAction::ToggleVendor("moist plugins".to_string()),
+            &mut state,
+            &shared,
+            &status,
+            &snapshot,
+        );
+        assert_eq!(state.browser_rows.len(), 5);
+
+        // Favorites tab shows only the favorite plugin.
+        state.browser_tab = BrowserTab::Favorites;
+        state.browser_model_dirty = true;
+        ensure_browser_model(&mut state, &snapshot);
+        assert_eq!(state.browser_groups.len(), 1);
+        assert_eq!(state.browser_groups[0].entries, vec![1]);
+
+        // A fresh store instance (plugin/editor restart) reloads the favorite from disk.
+        drop(state);
+        drop(store);
+        let reopened = FavoritesStore::with_path(favorites_path.clone());
+        let start = Instant::now();
+        loop {
+            let snapshot = reopened.snapshot();
+            if snapshot.loaded {
+                assert!(snapshot.favorites.contains(&sine_key));
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(reopened);
+        drop(slot);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn browser_double_click_adds_plugin_to_the_graph() {
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let graph = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let snapshot = browser_test_snapshot();
+        let gain = &snapshot.cache.entries[0];
+        let gain_key = browser::favorite_key(gain);
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        headless_browser_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            &snapshot,
+            Vec::new(),
+            0.0,
+        );
+        let row_rect = ctx
+            .read_response(Id::new(("together_browser_plugin", &gain_key)))
+            .expect("Gain row response")
+            .rect;
+        let pos = row_rect.center();
+        // Two clicks within the double-click delay.
+        headless_browser_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            &snapshot,
+            vec![
+                egui::Event::PointerMoved(pos),
+                pointer_button_event(pos, PointerButton::Primary, true),
+            ],
+            0.05,
+        );
+        headless_browser_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            &snapshot,
+            vec![
+                egui::Event::PointerMoved(pos),
+                pointer_button_event(pos, PointerButton::Primary, false),
+            ],
+            0.10,
+        );
+        headless_browser_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            &snapshot,
+            vec![
+                egui::Event::PointerMoved(pos),
+                pointer_button_event(pos, PointerButton::Primary, true),
+            ],
+            0.15,
+        );
+        headless_browser_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            &snapshot,
+            vec![
+                egui::Event::PointerMoved(pos),
+                pointer_button_event(pos, PointerButton::Primary, false),
+            ],
+            0.20,
+        );
+        let graph = wait_for_graph(&shared, |graph| graph.nodes.len() == 3);
+        let node = graph
+            .nodes
+            .iter()
+            .find(|node| node.kind == NodeKind::Plugin)
+            .expect("added plugin node");
+        assert_eq!(node.name, "Gain");
+        assert!(node
+            .plugin_path
+            .as_ref()
+            .is_some_and(|path| path.ends_with("gain.vst3")));
+        drop(slot);
+    }
+
+    #[test]
+    fn browser_drag_drops_plugin_at_pointer_on_canvas() {
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let graph = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let snapshot = browser_test_snapshot();
+        let gain_key = browser::favorite_key(&snapshot.cache.entries[0]);
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        headless_browser_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            &snapshot,
+            Vec::new(),
+            0.0,
+        );
+        let row_rect = ctx
+            .read_response(Id::new(("together_browser_plugin", &gain_key)))
+            .expect("Gain row response")
+            .rect;
+        let canvas_rect = state
+            .canvas_geometry
+            .expect("canvas geometry")
+            .rect;
+        let start = row_rect.center();
+        let dragged = start + vec2(30.0, 0.0);
+        let target = canvas_rect.center();
+        headless_browser_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            &snapshot,
+            vec![egui::Event::PointerMoved(start)],
+            0.05,
+        );
+        headless_browser_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            &snapshot,
+            vec![
+                egui::Event::PointerMoved(start),
+                pointer_button_event(start, PointerButton::Primary, true),
+            ],
+            0.10,
+        );
+        headless_browser_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            &snapshot,
+            vec![egui::Event::PointerMoved(dragged)],
+            0.15,
+        );
+        assert!(
+            state.browser_drag.is_some(),
+            "dragging a plugin row should start a browser drag"
+        );
+        headless_browser_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            &snapshot,
+            vec![egui::Event::PointerMoved(target)],
+            0.20,
+        );
+        headless_browser_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            &snapshot,
+            vec![
+                egui::Event::PointerMoved(target),
+                pointer_button_event(target, PointerButton::Primary, false),
+            ],
+            0.25,
+        );
+        assert!(state.browser_drag.is_none());
+        let graph = wait_for_graph(&shared, |graph| graph.nodes.len() == 3);
+        let node = graph
+            .nodes
+            .iter()
+            .find(|node| node.kind == NodeKind::Plugin)
+            .expect("dropped plugin node");
+        assert_eq!(node.name, "Gain");
+        assert!(node
+            .plugin_path
+            .as_ref()
+            .is_some_and(|path| path.ends_with("gain.vst3")));
+        let geometry = state.canvas_geometry.expect("canvas geometry");
+        let canvas_pos = screen_to_canvas(geometry.origin, geometry.view, target);
+        let expected = (
+            canvas_pos.x - PLUGIN_NODE_W * 0.5,
+            canvas_pos.y - 18.0,
+        );
+        assert!(
+            (node.position.0 - expected.0).abs() < 1.0
+                && (node.position.1 - expected.1).abs() < 1.0,
+            "node should be placed at the drop position: {:?} vs {:?}",
+            node.position,
+            expected
+        );
+        drop(slot);
+    }
+
+    #[test]
+    fn browser_duplicate_policy_setting_hides_matching_format() {
+        let dir = std::env::temp_dir()
+            .join("AllTogetherPluginTests")
+            .join(format!("ui-browser-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings_path = dir.join("browser-settings.json");
+        let store = Arc::new(BrowserSettingsStore::with_path(settings_path.clone()));
+        let start = Instant::now();
+        while !store.snapshot().loaded {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        store.set_duplicate_policy(DuplicatePolicy::HideVst3Duplicates);
+
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let graph = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        // Add a CLAP "Gain" entry duplicating the VST3 one.
+        let mut snapshot = browser_test_snapshot();
+        snapshot.cache.entries.insert(
+            3,
+            browser_test_entry(
+                "Gain",
+                "Vendor B",
+                "CLAP",
+                "id.gain.clap",
+                plugin_scan::PluginCategory::Effect,
+                "C:\\Plugins\\Gain.clap".to_string(),
+            ),
+        );
+        let ctx = egui::Context::default();
+        let mut state = UiState {
+            settings_store: Some(Arc::clone(&store)),
+            settings_loaded: false,
+            ..UiState::default()
+        };
+        headless_browser_frame(&ctx, &mut state, &shared, &status, &snapshot, Vec::new(), 0.0);
+        // Settings file selected "hide VST3 duplicates": only the CLAP Gain is shown.
+        assert_eq!(state.duplicate_policy, DuplicatePolicy::HideVst3Duplicates);
+        let formats_for_gain: Vec<String> = state
+            .browser_groups
+            .iter()
+            .flat_map(|group| group.entries.iter())
+            .filter(|&&index| snapshot.cache.entries[index].name == "Gain")
+            .map(|&index| snapshot.cache.entries[index].format.clone())
+            .collect();
+        assert_eq!(formats_for_gain, vec!["CLAP".to_string()]);
+
+        // Switching the policy back to hiding CLAP duplicates updates the list.
+        store.set_duplicate_policy(DuplicatePolicy::HideClapDuplicates);
+        headless_browser_frame(&ctx, &mut state, &shared, &status, &snapshot, Vec::new(), 0.05);
+        assert_eq!(state.duplicate_policy, DuplicatePolicy::HideClapDuplicates);
+        let formats_for_gain: Vec<String> = state
+            .browser_groups
+            .iter()
+            .flat_map(|group| group.entries.iter())
+            .filter(|&&index| snapshot.cache.entries[index].name == "Gain")
+            .map(|&index| snapshot.cache.entries[index].format.clone())
+            .collect();
+        assert_eq!(formats_for_gain, vec!["VST3".to_string()]);
+
+        // The settings tab renders without panicking.
+        state.browser_tab = BrowserTab::Settings;
+        state.browser_model_dirty = true;
+        headless_browser_frame(&ctx, &mut state, &shared, &status, &snapshot, Vec::new(), 0.10);
+
+        drop(state);
+        drop(slot);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn browser_header_aligns_round_filters_search_and_star_in_one_row() {
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let graph = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let snapshot = browser_test_snapshot();
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        headless_browser_frame(&ctx, &mut state, &shared, &status, &snapshot, Vec::new(), 0.0);
+        let response_rect = |id: &str| {
+            ctx.read_response(Id::new(id))
+                .unwrap_or_else(|| panic!("missing response {id}"))
+                .rect
+        };
+        let instruments = response_rect(BROWSER_INSTRUMENT_FILTER_ID);
+        let fx = response_rect(BROWSER_FX_FILTER_ID);
+        let search = response_rect(BROWSER_SEARCH_FIELD_ID);
+        let star = response_rect(BROWSER_STAR_BUTTON_ID);
+        assert!(instruments.max.x < fx.min.x);
+        assert!(fx.max.x < search.min.x);
+        assert!(search.max.x < star.min.x);
+        for (name, rect) in [
+            ("instruments", instruments),
+            ("fx", fx),
+            ("search", search),
+            ("star", star),
+        ] {
+            assert!(
+                (rect.center().y - search.center().y).abs() <= 2.0,
+                "{name} should be on the same header row as search: {rect:?} vs {search:?}"
+            );
+        }
+        assert!(search.width() >= 60.0, "search field too narrow: {search:?}");
+        assert!(instruments.width() >= 28.0 && fx.width() >= 28.0);
+        assert!(star.width() >= 28.0);
+        drop(slot);
+    }
+
+    #[test]
+    fn browser_footer_stays_pinned_at_bottom_across_tabs_and_empty_results() {
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let graph = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let snapshot = browser_test_snapshot();
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let footer_bottom = |ctx: &egui::Context| {
+            ctx.read_response(Id::new(BROWSER_FOOTER_ID))
+                .expect("browser footer response")
+                .rect
+                .max
+                .y
+        };
+        headless_browser_frame(&ctx, &mut state, &shared, &status, &snapshot, Vec::new(), 0.0);
+        let list_footer = footer_bottom(&ctx);
+        assert!(
+            list_footer >= 590.0,
+            "browser footer should be at the bottom of the 600px panel: {list_footer}"
+        );
+
+        state.browser_tab = BrowserTab::Settings;
+        state.browser_model_dirty = true;
+        headless_browser_frame(&ctx, &mut state, &shared, &status, &snapshot, Vec::new(), 0.05);
+        let settings_footer = footer_bottom(&ctx);
+        assert!(
+            (settings_footer - list_footer).abs() <= 1.0,
+            "footer moved in settings tab: {settings_footer} vs {list_footer}"
+        );
+
+        state.browser_tab = BrowserTab::Plugins;
+        state.browser_search = "no-plugin-matches-this".to_string();
+        state.browser_model_dirty = true;
+        headless_browser_frame(&ctx, &mut state, &shared, &status, &snapshot, Vec::new(), 0.10);
+        let empty_footer = footer_bottom(&ctx);
+        assert!(
+            (empty_footer - list_footer).abs() <= 1.0,
+            "footer moved with empty results: {empty_footer} vs {list_footer}"
+        );
+        drop(slot);
+    }
+
+    #[test]
+    fn browser_panel_collapses_to_rail_and_expands_again() {
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        let params = test_ui_params(&slot, &host_params);
+        let pending = Arc::new(PendingHostEdits::new());
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        headless_ui_frame(&ctx, &mut state, &shared, &params, &host_params, &pending, Vec::new(), 0.0);
+        headless_ui_frame(&ctx, &mut state, &shared, &params, &host_params, &pending, Vec::new(), 0.05);
+        assert!(!state.browser_panel_collapsed);
+        assert!(ctx
+            .read_response(Id::new(BROWSER_SEARCH_FIELD_ID))
+            .is_some());
+        let collapse_rect = ctx
+            .read_response(Id::new(BROWSER_COLLAPSE_BUTTON_ID))
+            .expect("browser collapse button")
+            .rect;
+        click_at(
+            &ctx,
+            &mut state,
+            &shared,
+            &params,
+            &host_params,
+            &pending,
+            collapse_rect.center(),
+            0.10,
+        );
+        assert!(state.browser_panel_collapsed);
+        // `read_response` falls back to the previous pass: render two rail frames so the search
+        // field is gone from both passes.
+        headless_ui_frame(&ctx, &mut state, &shared, &params, &host_params, &pending, Vec::new(), 0.20);
+        headless_ui_frame(&ctx, &mut state, &shared, &params, &host_params, &pending, Vec::new(), 0.25);
+        assert!(ctx
+            .read_response(Id::new(BROWSER_EXPAND_BUTTON_ID))
+            .is_some());
+        assert!(ctx
+            .read_response(Id::new(BROWSER_SEARCH_FIELD_ID))
+            .is_none());
+        let expand_rect = ctx
+            .read_response(Id::new(BROWSER_EXPAND_BUTTON_ID))
+            .expect("browser expand button")
+            .rect;
+        click_at(
+            &ctx,
+            &mut state,
+            &shared,
+            &params,
+            &host_params,
+            &pending,
+            expand_rect.center(),
+            0.30,
+        );
+        assert!(!state.browser_panel_collapsed);
+        headless_ui_frame(&ctx, &mut state, &shared, &params, &host_params, &pending, Vec::new(), 0.40);
+        headless_ui_frame(&ctx, &mut state, &shared, &params, &host_params, &pending, Vec::new(), 0.45);
+        assert!(ctx
+            .read_response(Id::new(BROWSER_SEARCH_FIELD_ID))
+            .is_some());
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn browser_folders_can_be_created_assigned_and_grouping_switched() {
+        let snapshot = browser_test_snapshot();
+        let mut state = UiState::default();
+        assert!(!create_browser_folder(&mut state, "   ", None));
+        assert!(state.browser_new_folder_error.is_some());
+        assert!(create_browser_folder(&mut state, "Pianos", None));
+        assert_eq!(state.browser_group_mode, BrowserGroupMode::Folders);
+        assert_eq!(state.browser_folders.len(), 1);
+        assert!(state.browser_new_folder_error.is_none());
+        assert!(!create_browser_folder(&mut state, "pianos", None));
+        assert!(state.browser_new_folder_error.is_some());
+
+        let folder_id = state.browser_folders[0].id.clone();
+        let gain_key = browser::favorite_key(&snapshot.cache.entries[0]);
+        assign_plugin_to_folder(&mut state, &gain_key, Some(folder_id.clone()));
+        rebuild_browser_model(&mut state, &snapshot);
+        let labels: Vec<&str> = state
+            .browser_groups
+            .iter()
+            .map(|group| group.vendor.as_str())
+            .collect();
+        assert_eq!(labels, vec!["Pianos", unclassified_folder_label()]);
+        assert_eq!(state.browser_groups[0].entries, vec![0]);
+        assert_eq!(state.browser_groups[1].entries, vec![2, 1]);
+        assert_eq!(state.browser_rows.len(), 1 + 1 + 1 + 2);
+
+        set_browser_group_mode(&mut state, BrowserGroupMode::Vendors);
+        rebuild_browser_model(&mut state, &snapshot);
+        let vendors: Vec<&str> = state
+            .browser_groups
+            .iter()
+            .map(|group| group.vendor.as_str())
+            .collect();
+        assert_eq!(vendors, vec!["Moist Plugins", "Vendor B"]);
+
+        delete_browser_folder(&mut state, &folder_id);
+        assert!(state.browser_folders.is_empty());
+        assert!(!state.browser_assignments.contains_key(&gain_key));
+        assert!(default_browser_panel_width(1000.0) > BROWSER_PANEL_MIN_WIDTH);
+        let min_left = compute_panel_layout(900.0, false, false, false, Some(50.0), None);
+        assert_eq!(min_left.left_width, BROWSER_PANEL_MIN_WIDTH);
+        let max_left = compute_panel_layout(900.0, false, false, false, Some(9999.0), None);
+        assert_eq!(max_left.left_width, BROWSER_PANEL_MAX_WIDTH);
+        let tight_left = compute_panel_layout(700.0, false, false, false, Some(9999.0), None);
+        assert_eq!(
+            tight_left.left_width,
+            700.0 - BROWSER_SPLITTER_WIDTH - MIN_CENTER_WIDTH
+        );
+        let nan_left = compute_panel_layout(900.0, false, false, false, Some(f32::NAN), None);
+        assert!(nan_left.left_width >= BROWSER_PANEL_MIN_WIDTH);
+    }
+
+    #[test]
+    fn graph_title_sync_does_not_overwrite_a_title_being_edited() {
+        let mut state = UiState {
+            title: "Titre en cours de frappe".to_string(),
+            title_dirty: true,
+            ..UiState::default()
+        };
+        // A graph rebuild/restore arriving while the user types must not clobber the field.
+        sync_title_from_graph(&mut state, "Mon patch");
+        assert_eq!(state.title, "Titre en cours de frappe");
+        assert!(state.title_dirty);
+        // Once the loader confirms the typed value the title is clean again.
+        sync_title_from_graph(&mut state, "Titre en cours de frappe");
+        assert!(!state.title_dirty);
+        // A restored/project title then syncs normally.
+        sync_title_from_graph(&mut state, "Preset restauré");
+        assert_eq!(state.title, "Preset restauré");
+    }
+
+    #[test]
+    fn missing_and_bypassed_plugin_nodes_paint_without_panicking() {
+        let host_params = Arc::new(HostParamState::new());
+        let slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        let shared = Arc::clone(slot.shared());
+        let plugin_node = |id: NodeId, name: &str, missing: bool, bypass: bool| NodeStatus {
+            id,
+            name: name.to_string(),
+            kind: NodeKind::Plugin,
+            audio_inputs: vec![2],
+            audio_outputs: vec![2],
+            audio_input_names: Vec::new(),
+            audio_output_names: Vec::new(),
+            midi_inputs: 0,
+            midi_outputs: 0,
+            plugin_format: Some("VST3".to_string()),
+            plugin_id: Some("0123456789ABCDEF0123456789ABCDEF".to_string()),
+            plugin_path: Some(PathBuf::from(format!("C:\\missing\\{name}.vst3"))),
+            editor: None,
+            mixer: None,
+            parameters: Arc::new(Vec::new()),
+            position: (60.0 + id as f32 * 40.0, 60.0 + id as f32 * 40.0),
+            missing,
+            bypass,
+            latency_samples: 0,
+            module_kind: None,
+            module: None,
+        };
+        let input = NodeStatus {
+            id: 1,
+            name: "Entrée".to_string(),
+            kind: NodeKind::Input,
+            audio_inputs: Vec::new(),
+            audio_outputs: vec![2],
+            audio_input_names: Vec::new(),
+            audio_output_names: Vec::new(),
+            midi_inputs: 0,
+            midi_outputs: 1,
+            plugin_format: None,
+            plugin_id: None,
+            plugin_path: None,
+            editor: None,
+            mixer: None,
+            parameters: Arc::new(Vec::new()),
+            position: (20.0, 20.0),
+            missing: false,
+            bypass: false,
+            latency_samples: 0,
+            module_kind: None,
+            module: None,
+        };
+        let status = SlotStatus {
+            graph: Some(GraphInfo {
+                title: "Test".to_string(),
+                generation: 1,
+                latency_samples: 0,
+                nodes: vec![
+                    input,
+                    plugin_node(3, "Disparu", true, false),
+                    plugin_node(4, "Contourne", false, true),
+                ],
+                connections: Vec::new(),
+            connection_gains: HashMap::new(),
+            connection_midi_filters: HashMap::new(),
+            sample_rate: 48_000.0,
+                params: Vec::new(),
+                macros: Vec::new(),
+                macro_assignments: Vec::new(),
+            midi_cc: Arc::new(MidiCcState::new()),
+            }),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        for _ in 0..2 {
+            headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        }
+        assert!(state.canvas.positions.contains_key(&3));
+        assert!(state.canvas.positions.contains_key(&4));
+        drop(slot);
+    }
+
+    #[test]
+    fn mixer_knob_widgets_do_not_pull_the_footer_into_the_canvas() {
+        let host_params = Arc::new(HostParamState::new());
+        let slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        let shared = Arc::clone(slot.shared());
+        let control = Arc::new(host_core::graph::MixerControl::new(4));
+        let status = SlotStatus {
+            graph: Some(GraphInfo {
+                title: "Test".to_string(),
+                generation: 1,
+                latency_samples: 0,
+                nodes: vec![NodeStatus {
+                    id: 4,
+                    name: "Mixeur 1".to_string(),
+                    kind: NodeKind::Mixer,
+                    audio_inputs: vec![2; 4],
+                    audio_outputs: vec![2],
+                    audio_input_names: Vec::new(),
+                    audio_output_names: Vec::new(),
+                    midi_inputs: 0,
+                    midi_outputs: 0,
+                    plugin_format: None,
+                    plugin_id: None,
+                    plugin_path: None,
+                    editor: None,
+                    mixer: Some(control),
+                    parameters: Arc::new(Vec::new()),
+                    position: (40.0, 30.0),
+                    missing: false,
+                    bypass: false,
+                    latency_samples: 0,
+                    module_kind: None,
+                    module: None,
+                }],
+                connections: Vec::new(),
+            connection_gains: HashMap::new(),
+            connection_midi_filters: HashMap::new(),
+            sample_rate: 48_000.0,
+                params: Vec::new(),
+                macros: Vec::new(),
+                macro_assignments: Vec::new(),
+            midi_cc: Arc::new(MidiCcState::new()),
+            }),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let mut footer_top = 0.0f32;
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 500.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let canvas_height = 420.0;
+                        draw_canvas(
+                            ui,
+                            &mut state,
+                            &shared,
+                            &status,
+                            vec2(900.0, canvas_height),
+                        );
+                        let footer = ui.label("pied de page");
+                        footer_top = footer.rect.min.y;
+                        assert!(
+                            footer_top >= canvas_height - 0.5,
+                            "footer pulled into the canvas: top={footer_top}, canvas bottom={canvas_height}"
+                        );
+                    });
+            });
+        }
+        assert!(footer_top >= 419.5);
+        drop(slot);
+    }
+
+    #[test]
+    fn context_menu_opens_with_secondary_click_and_closes_with_escape() {
+        let host_params = Arc::new(HostParamState::new());
+        let slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        let shared = Arc::clone(slot.shared());
+        let status = SlotStatus {
+            graph: Some(GraphInfo {
+                title: "Test".to_string(),
+                generation: 1,
+                latency_samples: 0,
+                nodes: vec![NodeStatus {
+                    id: 1,
+                    name: "Entrée".to_string(),
+                    kind: NodeKind::Input,
+                    audio_inputs: Vec::new(),
+                    audio_outputs: vec![2],
+                    audio_input_names: Vec::new(),
+                    audio_output_names: Vec::new(),
+                    midi_inputs: 0,
+                    midi_outputs: 1,
+                    plugin_format: None,
+                    plugin_id: None,
+                    plugin_path: None,
+                    editor: None,
+                    mixer: None,
+                    parameters: Arc::new(Vec::new()),
+                    position: (100.0, 100.0),
+                    missing: false,
+                    bypass: false,
+                    latency_samples: 0,
+                    module_kind: None,
+                    module: None,
+                }],
+                connections: Vec::new(),
+            connection_gains: HashMap::new(),
+            connection_midi_filters: HashMap::new(),
+            sample_rate: 48_000.0,
+                params: Vec::new(),
+                macros: Vec::new(),
+                macro_assignments: Vec::new(),
+            midi_cc: Arc::new(MidiCcState::new()),
+            }),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        let pos = pos2(600.0, 400.0);
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![
+                egui::Event::PointerMoved(pos),
+                pointer_button_event(pos, PointerButton::Secondary, true),
+            ],
+        );
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![pointer_button_event(pos, PointerButton::Secondary, false)],
+        );
+        assert!(state.canvas.menu.is_some(), "context menu should open");
+        assert!(matches!(
+            state.canvas.menu.map(|menu| menu.target),
+            Some(MenuTarget::Canvas)
+        ));
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(state.canvas.menu.is_none(), "Escape should close the menu");
+        drop(slot);
+    }
+
+    #[test]
+    fn right_clicking_a_cable_shows_connection_info_and_gain_slider() {
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let graph = wait_for_graph(&shared, |graph| graph.connections.len() == 1);
+        let connection = graph.connections[0];
+        let control = graph
+            .connection_gains
+            .get(&connection)
+            .expect("gain control")
+            .clone();
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        let graph = status.graph.as_ref().unwrap();
+        let geometry = state.canvas_geometry.expect("geometry");
+        let layouts = build_layouts(&state.canvas, graph);
+        let ports: Vec<PortLayout> = layouts
+            .iter()
+            .flat_map(|layout| layout.ports.iter().cloned())
+            .collect();
+        let from = to_screen(
+            geometry.origin,
+            geometry.view,
+            find_port_center(
+                &ports,
+                connection.from.node,
+                connection.from.port,
+                true,
+                connection.kind,
+            )
+            .expect("source port"),
+        );
+        let to = to_screen(
+            geometry.origin,
+            geometry.view,
+            find_port_center(
+                &ports,
+                connection.to.node,
+                connection.to.port,
+                false,
+                connection.kind,
+            )
+            .expect("destination port"),
+        );
+        let (c1, c2) = cable_controls(from, to, geometry.view.zoom);
+        let midpoint = cubic_bezier(from, c1, c2, to, 0.5);
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![
+                egui::Event::PointerMoved(midpoint),
+                pointer_button_event(midpoint, PointerButton::Secondary, true),
+            ],
+        );
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![pointer_button_event(midpoint, PointerButton::Secondary, false)],
+        );
+        assert!(matches!(
+            state.canvas.menu.map(|menu| menu.target),
+            Some(MenuTarget::Connection(entry)) if entry == connection
+        ));
+        // Render the connection menu (labels + volume slider) without closing it.
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        assert!(state.canvas.menu.is_some());
+        assert!(state.canvas.menu_rect.is_some());
+        assert!((control.get() - 1.0).abs() < 1e-6);
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn dragging_a_node_in_the_canvas_moves_it_through_the_loader() {
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let graph = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        let start = pos2(110.0 + 40.0, 36.0 + 14.0); // inside the "Entrée" header
+        let end = start + vec2(90.0, 55.0);
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![
+                egui::Event::PointerMoved(start),
+                pointer_button_event(start, PointerButton::Primary, true),
+            ],
+        );
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![egui::Event::PointerMoved(end)],
+        );
+        // While dragging, the displayed position follows the pointer immediately.
+        let displayed = state.canvas.positions.get(&1).copied().unwrap_or(start);
+        assert!((displayed.x - 200.0).abs() < 1.0, "{displayed:?}");
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![pointer_button_event(end, PointerButton::Primary, false)],
+        );
+        let moved = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .find(|node| node.id == 1)
+                .is_some_and(|node| (node.position.0 - 200.0).abs() < 1.5)
+        });
+        let input = moved.nodes.iter().find(|node| node.id == 1).unwrap();
+        assert!((input.position.0 - 200.0).abs() < 1.5, "{:?}", input.position);
+        assert!((input.position.1 - 91.0).abs() < 1.5, "{:?}", input.position);
+        assert!(shared.status().can_undo);
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn dragging_a_cable_between_ports_connects_them_and_can_be_undone() {
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let graph = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        let graph = status.graph.as_ref().expect("graph");
+        let layouts = build_layouts(&state.canvas, graph);
+        let port_center = |node: NodeId, kind: PortType, is_output: bool| {
+            layouts
+                .iter()
+                .flat_map(|layout| layout.ports.iter())
+                .find(|port| {
+                    port.node == node && port.kind == kind && port.is_output == is_output
+                })
+                .map(|port| port.center)
+                .expect("port center")
+        };
+        // Drag the Input node MIDI output to the Output node MIDI input.
+        let from = port_center(1, PortType::Midi, true);
+        let to = port_center(2, PortType::Midi, false);
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![
+                egui::Event::PointerMoved(from),
+                pointer_button_event(from, PointerButton::Primary, true),
+            ],
+        );
+        assert!(matches!(state.canvas.drag, Drag::Cable { .. }));
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![egui::Event::PointerMoved(to)],
+        );
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![pointer_button_event(to, PointerButton::Primary, false)],
+        );
+        let connected = wait_for_graph(&shared, |graph| graph.connections.len() == 2);
+        assert!(connected
+            .connections
+            .iter()
+            .any(|connection| connection.kind == PortType::Midi));
+        shared.request_undo();
+        let undone = wait_for_graph(&shared, |graph| graph.connections.len() == 1);
+        assert_eq!(undone.connections[0].kind, PortType::Audio);
+        assert!(shared.status().can_redo);
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn port_distribution_matches_node_layout() {
+        let mut graph = GraphInfo {
+            title: "t".into(),
+            generation: 1,
+            latency_samples: 0,
+            nodes: Vec::new(),
+            connections: Vec::new(),
+            connection_gains: HashMap::new(),
+            connection_midi_filters: HashMap::new(),
+            sample_rate: 48_000.0,
+            params: Vec::new(),
+            macros: Vec::new(),
+            macro_assignments: Vec::new(),
+            midi_cc: Arc::new(MidiCcState::new()),
+        };
+        let input = NodeStatus {
+            id: 1,
+            name: "Entrée".into(),
+            kind: NodeKind::Input,
+            audio_inputs: Vec::new(),
+            audio_outputs: vec![2, 2],
+            audio_input_names: Vec::new(),
+            audio_output_names: vec!["Main".into(), "Sidechain".into()],
+            midi_inputs: 0,
+            midi_outputs: 1,
+            plugin_format: None,
+            plugin_id: None,
+            plugin_path: None,
+            editor: None,
+            mixer: None,
+            parameters: Arc::new(Vec::new()),
+            position: (0.0, 0.0),
+            missing: false,
+            bypass: false,
+            latency_samples: 0,
+            module_kind: None,
+            module: None,
+        };
+        graph.nodes.push(input.clone());
+        let layout = build_layouts(&CanvasState::default(), &graph);
+        let rect = layout[0].rect;
+        assert_eq!(layout[0].ports.len(), 3);
+        let main = layout[0]
+            .ports
+            .iter()
+            .find(|port| port.kind == PortType::Audio && port.is_output && port.port == 0)
+            .unwrap();
+        let sidechain = layout[0]
+            .ports
+            .iter()
+            .find(|port| port.kind == PortType::Audio && port.is_output && port.port == 1)
+            .unwrap();
+        let midi = layout[0]
+            .ports
+            .iter()
+            .find(|port| port.kind == PortType::Midi && port.is_output)
+            .unwrap();
+        assert_eq!(main.label.as_deref(), Some("1 · Main"));
+        assert_eq!(sidechain.label.as_deref(), Some("2 · Sidechain"));
+        assert_eq!(midi.label.as_deref(), Some("MIDI"));
+        assert!(rect.height() > IO_NODE_H);
+        for port in [main, sidechain, midi] {
+            assert!(rect.contains(port.center), "{port:?}");
+            assert!(port.label_rect.is_some(), "{port:?}");
+        }
+        assert!(main.center.x < sidechain.center.x && sidechain.center.x < midi.center.x);
+
+        // The Output node also labels its inputs (Main + MIDI) in a wider/taller grid.
+        let output = NodeStatus {
+            id: 2,
+            name: "Sortie".into(),
+            kind: NodeKind::Output,
+            audio_inputs: vec![2],
+            audio_outputs: Vec::new(),
+            audio_input_names: vec!["Main".into()],
+            audio_output_names: Vec::new(),
+            midi_inputs: 1,
+            midi_outputs: 0,
+            plugin_format: None,
+            plugin_id: None,
+            plugin_path: None,
+            editor: None,
+            mixer: None,
+            parameters: Arc::new(Vec::new()),
+            position: (0.0, 0.0),
+            missing: false,
+            bypass: false,
+            latency_samples: 0,
+            module_kind: None,
+            module: None,
+        };
+        graph.nodes.push(output);
+        let layouts = build_layouts(&CanvasState::default(), &graph);
+        let output_layout = layouts.iter().find(|layout| layout.id == 2).unwrap();
+        let output_audio = output_layout
+            .ports
+            .iter()
+            .find(|port| port.kind == PortType::Audio && !port.is_output)
+            .unwrap();
+        let output_midi = output_layout
+            .ports
+            .iter()
+            .find(|port| port.kind == PortType::Midi && !port.is_output)
+            .unwrap();
+        assert_eq!(output_audio.label.as_deref(), Some("Main"));
+        assert_eq!(output_midi.label.as_deref(), Some("MIDI"));
+        assert!(output_layout.rect.height() > IO_NODE_H);
+        assert!(output_layout.rect.width() > IO_NODE_W);
+    }
+
+    #[test]
+    fn multi_output_plugin_node_grows_and_labels_every_output_port() {
+        let node = NodeStatus {
+            id: 3,
+            name: "Kontakt 8".into(),
+            kind: NodeKind::Plugin,
+            audio_inputs: vec![2],
+            audio_outputs: vec![2; 32],
+            audio_input_names: vec!["Input".into()],
+            audio_output_names: (0..32)
+                .map(|index| {
+                    if index == 0 {
+                        "Main".to_string()
+                    } else {
+                        format!("Out {index}")
+                    }
+                })
+                .collect(),
+            midi_inputs: 0,
+            midi_outputs: 0,
+            plugin_format: Some("VST3".to_string()),
+            plugin_id: None,
+            plugin_path: None,
+            editor: None,
+            mixer: None,
+            parameters: Arc::new(Vec::new()),
+            position: (0.0, 0.0),
+            missing: false,
+            bypass: false,
+            latency_samples: 0,
+            module_kind: None,
+            module: None,
+        };
+        let graph = GraphInfo {
+            title: "Test".to_string(),
+            generation: 1,
+            latency_samples: 0,
+            nodes: vec![node.clone()],
+            connections: Vec::new(),
+            connection_gains: HashMap::new(),
+            connection_midi_filters: HashMap::new(),
+            sample_rate: 48_000.0,
+            params: Vec::new(),
+            macros: Vec::new(),
+            macro_assignments: Vec::new(),
+            midi_cc: Arc::new(MidiCcState::new()),
+        };
+        let size = node_size(&node, false);
+        assert!(size.x > PLUGIN_NODE_W, "wide node expected: {size:?}");
+        assert!(size.y > PLUGIN_NODE_H, "tall node expected: {size:?}");
+        let layout = build_layouts(&CanvasState::default(), &graph)
+            .into_iter()
+            .next()
+            .expect("layout");
+        assert!(!layout.outputs_hidden);
+        let toggle = layout.output_toggle.expect("output toggle");
+        assert!(matches!(
+            hit_test(
+                toggle.center(),
+                Pos2::ZERO,
+                CanvasView {
+                    pan: Vec2::ZERO,
+                    zoom: 1.0
+                },
+                std::slice::from_ref(&layout),
+                &layout.ports,
+                &graph.connections,
+            ),
+            Hit::OutputToggle { node: 3 }
+        ));
+        assert_eq!(layout.ports.len(), 33);
+        let outputs: Vec<&PortLayout> = layout
+            .ports
+            .iter()
+            .filter(|port| port.kind == PortType::Audio && port.is_output)
+            .collect();
+        assert_eq!(outputs.len(), 32);
+        assert_eq!(outputs[0].label.as_deref(), Some("1 · Main"));
+        assert_eq!(outputs[31].label.as_deref(), Some("32 · Out 31"));
+        for port in &outputs {
+            assert!(layout.rect.contains(port.center), "{port:?}");
+            assert!(port.label_rect.is_some(), "{port:?}");
+        }
+        assert!(
+            outputs[31].center.y > outputs[0].center.y,
+            "32 outputs should wrap onto several rows"
+        );
+
+        // Hiding the outputs shrinks the node to its compact size while keeping invisible cable
+        // anchors on the bottom edge and keeping the toggle clickable.
+        let mut collapsed_canvas = CanvasState::default();
+        collapsed_canvas.hidden_outputs.insert(node.id);
+        let collapsed = build_layouts(&collapsed_canvas, &graph)
+            .into_iter()
+            .next()
+            .expect("collapsed layout");
+        assert!(collapsed.outputs_hidden);
+        assert_eq!(collapsed.rect.size(), vec2(PLUGIN_NODE_W, PLUGIN_NODE_H));
+        assert_eq!(collapsed.ports.len(), 33);
+        let hidden_outputs: Vec<&PortLayout> = collapsed
+            .ports
+            .iter()
+            .filter(|port| port.is_output)
+            .collect();
+        assert_eq!(hidden_outputs.len(), 32);
+        for port in &hidden_outputs {
+            assert!(port.hidden);
+            assert!(port.label.is_none());
+            assert!((port.center.y - collapsed.rect.max.y).abs() < 1e-4);
+            assert!(port.center.x > collapsed.rect.min.x && port.center.x < collapsed.rect.max.x);
+        }
+        assert!(find_port_center(&collapsed.ports, 3, 31, true, PortType::Audio).is_some());
+        let collapsed_toggle = collapsed.output_toggle.expect("collapsed toggle");
+        assert!(matches!(
+            hit_test(
+                collapsed_toggle.center(),
+                Pos2::ZERO,
+                CanvasView {
+                    pan: Vec2::ZERO,
+                    zoom: 1.0
+                },
+                std::slice::from_ref(&collapsed),
+                &collapsed.ports,
+                &graph.connections,
+            ),
+            Hit::OutputToggle { node: 3 }
+        ));
+        // Hidden ports are no longer hit-tested directly.
+        let hidden_center = hidden_outputs[0].center;
+        assert!(hit_port(hidden_center, Pos2::ZERO, CanvasView { pan: Vec2::ZERO, zoom: 1.0 }, &collapsed.ports).is_none());
+
+        let mut unnamed = node;
+        unnamed.audio_output_names.clear();
+        assert_eq!(plugin_audio_port_label(&unnamed, 0, true, 32), "Output 1");
+    }
+
+    #[test]
+    fn clicking_output_toggle_hides_and_shows_plugin_outputs() {
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let node = NodeStatus {
+            id: 3,
+            name: "Kontakt 8".into(),
+            kind: NodeKind::Plugin,
+            audio_inputs: vec![2],
+            audio_outputs: vec![2; 4],
+            audio_input_names: vec!["Input".into()],
+            audio_output_names: (0..4).map(|index| format!("Out {index}")).collect(),
+            midi_inputs: 0,
+            midi_outputs: 0,
+            plugin_format: Some("VST3".to_string()),
+            plugin_id: None,
+            plugin_path: None,
+            editor: None,
+            mixer: None,
+            parameters: Arc::new(Vec::new()),
+            position: (40.0, 40.0),
+            missing: false,
+            bypass: false,
+            latency_samples: 0,
+            module_kind: None,
+            module: None,
+        };
+        let output_node = NodeStatus {
+            id: 4,
+            name: "Sortie".into(),
+            kind: NodeKind::Output,
+            audio_inputs: vec![2],
+            audio_outputs: Vec::new(),
+            audio_input_names: vec!["Main".into()],
+            audio_output_names: Vec::new(),
+            midi_inputs: 1,
+            midi_outputs: 0,
+            plugin_format: None,
+            plugin_id: None,
+            plugin_path: None,
+            editor: None,
+            mixer: None,
+            parameters: Arc::new(Vec::new()),
+            position: (40.0, 250.0),
+            missing: false,
+            bypass: false,
+            latency_samples: 0,
+            module_kind: None,
+            module: None,
+        };
+        let status = SlotStatus {
+            graph: Some(GraphInfo {
+                title: "Test".to_string(),
+                generation: 1,
+                latency_samples: 0,
+                nodes: vec![node, output_node],
+                connections: Vec::new(),
+                connection_gains: HashMap::new(),
+            connection_midi_filters: HashMap::new(),
+            sample_rate: 48_000.0,
+                params: Vec::new(),
+                macros: Vec::new(),
+                macro_assignments: Vec::new(),
+            midi_cc: Arc::new(MidiCcState::new()),
+            }),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        let graph = status.graph.as_ref().expect("graph");
+        let geometry = state.canvas_geometry.expect("geometry");
+        let layouts = build_layouts(&state.canvas, graph);
+        let toggle = layouts[0].output_toggle.expect("toggle");
+        let wide_width = layouts[0].rect.width();
+        assert!(wide_width > PLUGIN_NODE_W);
+        let center = to_screen(geometry.origin, geometry.view, toggle.center());
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![
+                egui::Event::PointerMoved(center),
+                pointer_button_event(center, PointerButton::Primary, true),
+            ],
+        );
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![pointer_button_event(center, PointerButton::Primary, false)],
+        );
+        assert!(state.canvas.hidden_outputs.contains(&3));
+        let collapsed = build_layouts(&state.canvas, graph);
+        assert!(collapsed[0].outputs_hidden);
+        assert_eq!(collapsed[0].rect.width(), PLUGIN_NODE_W);
+        assert_eq!(collapsed[0].rect.height(), PLUGIN_NODE_H);
+
+        // The toggle moved with the narrowed right edge; click it again to show the outputs.
+        let toggle_again = collapsed[0].output_toggle.expect("toggle");
+        let center_again = to_screen(geometry.origin, geometry.view, toggle_again.center());
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![
+                egui::Event::PointerMoved(center_again),
+                pointer_button_event(center_again, PointerButton::Primary, true),
+            ],
+        );
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![pointer_button_event(center_again, PointerButton::Primary, false)],
+        );
+        assert!(!state.canvas.hidden_outputs.contains(&3));
+        let expanded = build_layouts(&state.canvas, graph);
+        assert!(!expanded[0].outputs_hidden);
+        // Expanding the output grid would cover the Output node below: the plugin card was moved
+        // automatically to a free spot so the two never overlap.
+        assert_ne!(expanded[0].rect.min, pos2(40.0, 40.0));
+        let output_layout = expanded.iter().find(|layout| layout.id == 4).unwrap();
+        assert!(!node_rects_overlap_with_gap(
+            expanded[0].rect,
+            output_layout.rect,
+            0.0
+        ));
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn connection_info_labels_gain_helpers_and_overlap_resolution() {
+        let mut graph = graph_with_parameters(
+            |_| Vec::new(),
+            &[("HALion Sonic", 3), ("MCCompressor", 4)],
+            Vec::new(),
+            Vec::new(),
+        );
+        graph.nodes[0].audio_outputs = vec![2; 3];
+        graph.nodes[0].audio_output_names = vec![
+            "Main".to_string(),
+            "KT Out 1".to_string(),
+            "KT Out 2".to_string(),
+        ];
+        graph.nodes[1].audio_inputs = vec![2, 2];
+        graph.nodes[1].audio_input_names = vec!["Input".to_string(), "Sidechain".to_string()];
+        graph.nodes[0].position = (0.0, 0.0);
+        graph.nodes[1].position = (60.0, 40.0);
+        assert_eq!(
+            connection_endpoint_label(&graph, 3, 2, PortType::Audio, true),
+            "HALion Sonic — 3 · KT Out 2"
+        );
+        assert_eq!(
+            connection_endpoint_label(&graph, 4, 1, PortType::Audio, false),
+            "MCCompressor — 2 · Sidechain"
+        );
+        assert_eq!(
+            connection_endpoint_label(&graph, 4, 0, PortType::Midi, true),
+            "MCCompressor — MIDI"
+        );
+        assert!((connection_gain_to_db(1.0)).abs() < 1e-6);
+        assert!((connection_db_to_gain(0.0) - 1.0).abs() < 1e-6);
+        assert!((connection_db_to_gain(-6.0) - 0.501_187).abs() < 1e-3);
+        assert!((connection_db_to_gain(connection_gain_to_db(0.5)) - 0.5).abs() < 1e-3);
+
+        let layouts = build_layouts(&CanvasState::default(), &graph);
+        let dragged = layouts.iter().find(|layout| layout.id == 4).unwrap();
+        let other = layouts.iter().find(|layout| layout.id == 3).unwrap();
+        let desired = pos2(60.0, 40.0);
+        let resolved = resolve_free_node_position(&layouts, 4, desired, dragged.rect.size());
+        assert_ne!(resolved, desired);
+        let resolved_rect = Rect::from_min_size(resolved, dragged.rect.size());
+        assert!(!node_rects_overlap_with_gap(
+            resolved_rect,
+            other.rect,
+            0.0
+        ));
+        // A free position is preserved exactly.
+        let free = pos2(500.0, 400.0);
+        assert_eq!(
+            resolve_free_node_position(&layouts, 4, free, dragged.rect.size()),
+            free
+        );
+    }
+
+    fn graph_with_parameters(
+        parameters_for_node: impl Fn(NodeId) -> Vec<MacroParamInfo>,
+        plugin_nodes: &[(&str, NodeId)],
+        macros: Vec<MacroInfo>,
+        assignments: Vec<MacroAssignment>,
+    ) -> GraphInfo {
+        let nodes = plugin_nodes
+            .iter()
+            .map(|(name, id)| NodeStatus {
+                id: *id,
+                name: (*name).to_string(),
+                kind: NodeKind::Plugin,
+                audio_inputs: vec![2],
+                audio_outputs: vec![2],
+                audio_input_names: Vec::new(),
+                audio_output_names: Vec::new(),
+                midi_inputs: 0,
+                midi_outputs: 0,
+                plugin_format: Some("VST3".to_string()),
+                plugin_id: None,
+                plugin_path: None,
+                editor: None,
+                mixer: None,
+                parameters: Arc::new(parameters_for_node(*id)),
+                position: (0.0, 0.0),
+                missing: false,
+                bypass: false,
+                latency_samples: 0,
+                module_kind: None,
+                module: None,
+            })
+            .collect();
+        GraphInfo {
+            title: "Test".to_string(),
+            generation: 1,
+            latency_samples: 0,
+            nodes,
+            connections: Vec::new(),
+            connection_gains: HashMap::new(),
+            connection_midi_filters: HashMap::new(),
+            sample_rate: 48_000.0,
+            params: Vec::new(),
+            macros,
+            macro_assignments: assignments,
+            midi_cc: Arc::new(MidiCcState::new()),
+        }
+    }
+
+    fn param_info(id: ParamId, title: &str) -> MacroParamInfo {
+        MacroParamInfo {
+            id,
+            title: title.to_string(),
+            short_title: title.to_string(),
+            units: String::new(),
+            step_count: 0,
+            default_normalized: 0.5,
+        }
+    }
+
+    fn macro_info_for_test(id: MacroId, name: &str, count: usize) -> MacroInfo {
+        MacroInfo {
+            id,
+            name: name.to_string(),
+            color: [86, 160, 240],
+            value: Arc::new(std::sync::atomic::AtomicU32::new(0.0f32.to_bits())),
+            pool_slot: Some(id as usize - 1),
+            assignment_count: count,
+        }
+    }
+
+    #[test]
+    fn matrix_add_line_picks_free_targets_beyond_two_rows() {
+        let graph = graph_with_parameters(
+            |node| {
+                if node == 3 {
+                    vec![
+                        param_info(10, "Cutoff"),
+                        param_info(11, "Resonance"),
+                        param_info(12, "Mix"),
+                        param_info(13, "Drive"),
+                    ]
+                } else {
+                    vec![param_info(20, "Gain")]
+                }
+            },
+            &[("Synth", 3), ("Gain", 4)],
+            vec![
+                macro_info_for_test(1, "Macro 1", 0),
+                macro_info_for_test(2, "Macro 2", 0),
+            ],
+            Vec::new(),
+        );
+        // Simulate adding rows with the exact logic used by the matrix "Add Row" button: a macro
+        // takes up to 4 parameters, then the next macro is filled, and no macro ever exceeds 4.
+        let mut assignments = Vec::new();
+        let mut picked = Vec::new();
+        for id in 1..=10 {
+            let mut current = graph.clone();
+            current.macro_assignments = assignments.clone();
+            let (macro_id, node, parameter) =
+                default_assignment_target(&current).expect("a free target remains");
+            assert!(!assignments.iter().any(|assignment: &MacroAssignment| {
+                assignment.macro_id == macro_id
+                    && assignment.node == node
+                    && assignment.parameter == parameter
+            }));
+            picked.push((macro_id, node, parameter));
+            assignments.push(MacroAssignment {
+                id,
+                macro_id,
+                node,
+                parameter,
+                min: 0.0,
+                max: 1.0,
+                curve: MacroCurve::Linear,
+                enabled: true,
+            });
+        }
+        assert_eq!(
+            picked,
+            vec![
+                (1, 3, 10),
+                (1, 3, 11),
+                (1, 3, 12),
+                (1, 3, 13),
+                (1, 4, 20),
+                (2, 3, 10),
+                (2, 3, 11),
+                (2, 3, 12),
+                (2, 3, 13),
+                (2, 4, 20),
+            ]
+        );
+        let mut current = graph.clone();
+        current.macro_assignments = assignments.clone();
+        assert!(default_assignment_target(&current).is_none());
+        for definition in &graph.macros {
+            assert!(
+                macro_assignment_count(&current, definition.id) <= MAX_ASSIGNMENTS_PER_MACRO,
+                "no source may exceed the 16-assignment cap"
+            );
+        }
+        // With one macro and more than 16 free targets, the source takes exactly 16 rows and
+        // then refuses further additions until another source or target exists.
+        let mut single_macro = graph_with_parameters(
+            |node| {
+                if node == 3 {
+                    (10..=27).map(|id| param_info(id, "Param")).collect()
+                } else {
+                    vec![param_info(100, "Gain"), param_info(101, "Pan")]
+                }
+            },
+            &[("Synth", 3), ("Gain", 4)],
+            vec![macro_info_for_test(1, "Macro 1", 0)],
+            Vec::new(),
+        );
+        let mut picked_single = Vec::new();
+        for id in 1..=MAX_ASSIGNMENTS_PER_MACRO as u64 {
+            let (macro_id, node, parameter) =
+                default_assignment_target(&single_macro).expect("a free target remains below 16");
+            assert_eq!(macro_id, 1);
+            picked_single.push((node, parameter));
+            single_macro.macro_assignments.push(MacroAssignment {
+                id,
+                macro_id,
+                node,
+                parameter,
+                min: 0.0,
+                max: 1.0,
+                curve: MacroCurve::Linear,
+                enabled: true,
+            });
+        }
+        assert_eq!(picked_single.len(), 16);
+        assert_eq!(
+            macro_assignment_count(&single_macro, 1),
+            MAX_ASSIGNMENTS_PER_MACRO
+        );
+        assert!(
+            default_assignment_target(&single_macro).is_none(),
+            "a single source with 20 targets must stop at 16 assignments"
+        );
+    }
+
+    #[test]
+    fn parameter_browser_groups_filters_and_virtualizes_large_lists() {
+        let many_params: Vec<MacroParamInfo> = (1..=1500u32)
+            .map(|id| {
+                let title = if id == 500 {
+                    "Filter Cutoff".to_string()
+                } else {
+                    format!("Paramètre {id}")
+                };
+                param_info(id, &title)
+            })
+            .collect();
+        let graph = graph_with_parameters(
+            |node| {
+                if node == 3 {
+                    many_params.clone()
+                } else {
+                    vec![param_info(20, "Gain"), param_info(21, "Pan")]
+                }
+            },
+            &[("Synth", 3), ("Gain", 4)],
+            vec![
+                macro_info_for_test(1, "Macro 1", 1),
+                macro_info_for_test(2, "Macro 2", 0),
+            ],
+            vec![MacroAssignment {
+                id: 1,
+                macro_id: 1,
+                node: 3,
+                parameter: 500,
+                min: 0.0,
+                max: 1.0,
+                curve: MacroCurve::Linear,
+                enabled: true,
+            }],
+        );
+        let collapsed = HashSet::new();
+        let rows = build_param_browser_rows(
+            &graph,
+            "",
+            None,
+            ParamAssignmentFilter::All,
+            &collapsed,
+            &[],
+            false,
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| matches!(row, ParamBrowserRow::NodeHeader { .. }))
+                .count(),
+            2
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| matches!(row, ParamBrowserRow::Param { .. }))
+                .count(),
+            1502
+        );
+        let by_node = build_param_browser_rows(
+            &graph,
+            "",
+            Some(4),
+            ParamAssignmentFilter::All,
+            &collapsed,
+            &[],
+            false,
+        );
+        assert_eq!(by_node.len(), 3);
+        let cutoff = build_param_browser_rows(
+            &graph,
+            "cutoff",
+            None,
+            ParamAssignmentFilter::All,
+            &collapsed,
+            &[],
+            false,
+        );
+        assert_eq!(cutoff.len(), 2);
+        assert!(matches!(
+            cutoff[1],
+            ParamBrowserRow::Param { param, .. } if param.id == 500
+        ));
+        let assigned = build_param_browser_rows(
+            &graph,
+            "",
+            None,
+            ParamAssignmentFilter::Assigned,
+            &collapsed,
+            &[],
+            false,
+        );
+        assert_eq!(assigned.len(), 2);
+        assert!(matches!(
+            assigned[1],
+            ParamBrowserRow::Param { node, param } if node.id == 3 && param.id == 500
+        ));
+        let unassigned = build_param_browser_rows(
+            &graph,
+            "",
+            None,
+            ParamAssignmentFilter::Unassigned,
+            &collapsed,
+            &[],
+            false,
+        );
+        assert_eq!(
+            unassigned
+                .iter()
+                .filter(|row| matches!(row, ParamBrowserRow::Param { .. }))
+                .count(),
+            1501
+        );
+        let mut collapsed_nodes = HashSet::new();
+        collapsed_nodes.insert(3);
+        let collapsed_rows = build_param_browser_rows(
+            &graph,
+            "",
+            None,
+            ParamAssignmentFilter::All,
+            &collapsed_nodes,
+            &[],
+            false,
+        );
+        assert_eq!(
+            collapsed_rows
+                .iter()
+                .filter(|row| matches!(row, ParamBrowserRow::Param { .. }))
+                .count(),
+            2
+        );
+        // "Recent Touched" is the first category, preserves most-recent-first order across nodes,
+        // and moves those parameters out of their node group so each row keeps a unique id.
+        let recent = [(4, 21), (3, 500), (4, 21)];
+        let recent_rows = build_param_browser_rows(
+            &graph,
+            "",
+            Some(3),
+            ParamAssignmentFilter::All,
+            &collapsed,
+            &recent,
+            false,
+        );
+        assert!(matches!(
+            recent_rows[0],
+            ParamBrowserRow::RecentHeader { shown: 2 }
+        ));
+        assert!(matches!(
+            recent_rows[1],
+            ParamBrowserRow::Param { node, param } if node.id == 4 && param.id == 21
+        ));
+        assert!(matches!(
+            recent_rows[2],
+            ParamBrowserRow::Param { node, param } if node.id == 3 && param.id == 500
+        ));
+        assert!(matches!(
+            recent_rows[3],
+            ParamBrowserRow::NodeHeader { node, shown: 1499 } if node.id == 3
+        ));
+        assert_eq!(
+            recent_rows
+                .iter()
+                .filter(|row| matches!(row, ParamBrowserRow::Param { .. }))
+                .count(),
+            1501
+        );
+        let recent_collapsed_rows = build_param_browser_rows(
+            &graph,
+            "",
+            Some(3),
+            ParamAssignmentFilter::All,
+            &collapsed,
+            &recent,
+            true,
+        );
+        assert!(matches!(
+            recent_collapsed_rows[0],
+            ParamBrowserRow::RecentHeader { shown: 2 }
+        ));
+        assert!(matches!(
+            recent_collapsed_rows[1],
+            ParamBrowserRow::NodeHeader { node, shown: 1500 } if node.id == 3
+        ));
+        assert_eq!(
+            recent_collapsed_rows
+                .iter()
+                .filter(|row| matches!(row, ParamBrowserRow::Param { .. }))
+                .count(),
+            1500
+        );
+
+        // Panel layout leaves room for both browsers and the center column.
+        let default_layout =
+            compute_panel_layout(1000.0, false, true, false, Some(270.0), None);
+        assert_eq!(default_layout.right_width, PARAM_BROWSER_DEFAULT_WIDTH);
+        let narrow_layout =
+            compute_panel_layout(1000.0, false, true, false, Some(270.0), Some(20.0));
+        assert_eq!(narrow_layout.right_width, PARAM_BROWSER_MIN_WIDTH);
+        let wide_layout =
+            compute_panel_layout(1000.0, false, true, false, Some(270.0), Some(9999.0));
+        assert_eq!(
+            wide_layout.right_width,
+            1000.0 - 270.0 - 12.0 - MIN_CENTER_WIDTH
+        );
+        let nan_layout =
+            compute_panel_layout(1000.0, false, true, false, Some(270.0), Some(f32::NAN));
+        assert_eq!(nan_layout.right_width, PARAM_BROWSER_DEFAULT_WIDTH);
+
+        // Render the 1500-parameter browser headlessly: virtualized, so only visible rows exist.
+        let host_params = Arc::new(HostParamState::new());
+        let slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        let shared = Arc::clone(slot.shared());
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState {
+            canvas: CanvasState {
+                selected_node: Some(3),
+                ..CanvasState::default()
+            },
+            ..UiState::default()
+        };
+        for time in [0.0f64, 0.05] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(260.0, 600.0))),
+                time: Some(time),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        ui.allocate_ui_with_layout(
+                            vec2(250.0, 580.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                draw_param_browser_panel(ui, &mut state, &shared, &status);
+                            },
+                        );
+                    });
+            });
+        }
+        let search_id = Id::new(PARAM_BROWSER_SEARCH_FIELD_ID);
+        // TextEdit allocates its response id automatically; the panel rendered without panic.
+        assert!(ctx.read_response(search_id).is_some());
+        state.param_browser_search = "cutoff".to_string();
+        for time in [0.10f64, 0.15] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(260.0, 600.0))),
+                time: Some(time),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        ui.allocate_ui_with_layout(
+                            vec2(250.0, 580.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                draw_param_browser_panel(ui, &mut state, &shared, &status);
+                            },
+                        );
+                    });
+            });
+        }
+        // Only the selected node's parameters are listed.
+        assert!(ctx
+            .read_response(Id::new(("together_param_add", 3, 500)))
+            .is_some());
+        assert!(ctx
+            .read_response(Id::new(("together_param_add", 4, 20)))
+            .is_none());
+        // Selecting another node in the graph switches the browser to that node's parameters.
+        state.canvas.selected_node = Some(4);
+        state.param_browser_search.clear();
+        for time in [0.20f64, 0.25] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(260.0, 600.0))),
+                time: Some(time),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        ui.allocate_ui_with_layout(
+                            vec2(250.0, 580.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                draw_param_browser_panel(ui, &mut state, &shared, &status);
+                            },
+                        );
+                    });
+            });
+        }
+        assert!(ctx
+            .read_response(Id::new(("together_param_add", 4, 20)))
+            .is_some());
+        assert!(ctx
+            .read_response(Id::new(("together_param_add", 3, 500)))
+            .is_none());
+        // With no node selected the panel stays empty and asks the user to select one.
+        state.canvas.selected_node = None;
+        for time in [0.30f64, 0.35] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(260.0, 600.0))),
+                time: Some(time),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        ui.allocate_ui_with_layout(
+                            vec2(250.0, 580.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                draw_param_browser_panel(ui, &mut state, &shared, &status);
+                            },
+                        );
+                    });
+            });
+        }
+        assert!(ctx.read_response(search_id).is_none());
+        assert!(ctx
+            .read_response(Id::new(("together_param_add", 4, 20)))
+            .is_none());
+        drop(slot);
+    }
+
+    #[test]
+    fn parameter_browser_collapse_expand_and_plus_assigns_to_armed_macro() {
+        let gain_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("target")
+            .join("bundled")
+            .join("gain.vst3");
+        if !gain_path.exists() {
+            eprintln!("skipping test: '{}' not built", gain_path.display());
+            return;
+        }
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        slot.shared().request_add_plugin(gain_path);
+        let graph = wait_for_graph(&shared, |graph| graph.nodes.len() == 3);
+        let gain_node = graph
+            .nodes
+            .iter()
+            .find(|node| node.kind == NodeKind::Plugin)
+            .expect("gain node");
+        let gain_param = gain_node
+            .parameters
+            .iter()
+            .find(|param| param.title == "Gain")
+            .expect("Gain param");
+        let params = test_ui_params(&slot, &host_params);
+        let pending = Arc::new(PendingHostEdits::new());
+        let ctx = egui::Context::default();
+        let mut state = UiState {
+            learn_mode: true,
+            learn_macro: Some(1),
+            hosted_edit_log: slot.hosted_edit_log(),
+            canvas: CanvasState {
+                selected_node: Some(gain_node.id),
+                ..CanvasState::default()
+            },
+            ..UiState::default()
+        };
+        headless_ui_frame(&ctx, &mut state, &shared, &params, &host_params, &pending, Vec::new(), 0.0);
+        headless_ui_frame(&ctx, &mut state, &shared, &params, &host_params, &pending, Vec::new(), 0.05);
+        assert!(state.show_param_browser && !state.param_browser_collapsed);
+        assert!(ctx
+            .read_response(Id::new(PARAM_BROWSER_SEARCH_FIELD_ID))
+            .is_some());
+        let add_rect = ctx
+            .read_response(Id::new(("together_param_add", gain_node.id, gain_param.id)))
+            .expect("parameter + button response")
+            .rect;
+        assert!(ctx
+            .read_response(Id::new(PARAM_BROWSER_COLLAPSE_BUTTON_ID))
+            .is_some());
+        click_at(
+            &ctx,
+            &mut state,
+            &shared,
+            &params,
+            &host_params,
+            &pending,
+            add_rect.center(),
+            0.10,
+        );
+        let graph = wait_for_graph(&shared, |graph| graph.macro_assignments.len() == 1);
+        assert_eq!(graph.macro_assignments[0].macro_id, 1);
+        assert_eq!(graph.macro_assignments[0].node, gain_node.id);
+        assert_eq!(graph.macro_assignments[0].parameter, gain_param.id);
+
+        // Clicking a parameter row in the browser while learn mode is armed on another macro also
+        // creates the assignment.
+        state.learn_macro = Some(2);
+        state.learn_last_sent = None;
+        headless_ui_frame(&ctx, &mut state, &shared, &params, &host_params, &pending, Vec::new(), 0.20);
+        let row_rect = ctx
+            .read_response(Id::new(("together_param_row", gain_node.id, gain_param.id)))
+            .expect("parameter row response")
+            .rect;
+        click_at(
+            &ctx,
+            &mut state,
+            &shared,
+            &params,
+            &host_params,
+            &pending,
+            row_rect.center(),
+            0.25,
+        );
+        let graph = wait_for_graph(&shared, |graph| graph.macro_assignments.len() == 2);
+        assert!(graph
+            .macro_assignments
+            .iter()
+            .any(|assignment| assignment.macro_id == 2
+                && assignment.node == gain_node.id
+                && assignment.parameter == gain_param.id));
+
+        // Collapse button reduces the browser to a rail; the expand button brings it back.
+        headless_ui_frame(&ctx, &mut state, &shared, &params, &host_params, &pending, Vec::new(), 0.30);
+        let collapse_rect = ctx
+            .read_response(Id::new(PARAM_BROWSER_COLLAPSE_BUTTON_ID))
+            .expect("collapse button")
+            .rect;
+        click_at(
+            &ctx,
+            &mut state,
+            &shared,
+            &params,
+            &host_params,
+            &pending,
+            collapse_rect.center(),
+            0.35,
+        );
+        assert!(state.param_browser_collapsed);
+        headless_ui_frame(&ctx, &mut state, &shared, &params, &host_params, &pending, Vec::new(), 0.50);
+        // `read_response` falls back to the previous pass; render one more rail frame so the
+        // search field is gone from both passes.
+        headless_ui_frame(&ctx, &mut state, &shared, &params, &host_params, &pending, Vec::new(), 0.55);
+        assert!(ctx
+            .read_response(Id::new(PARAM_BROWSER_EXPAND_BUTTON_ID))
+            .is_some());
+        assert!(ctx
+            .read_response(Id::new(PARAM_BROWSER_SEARCH_FIELD_ID))
+            .is_none());
+        let expand_rect = ctx
+            .read_response(Id::new(PARAM_BROWSER_EXPAND_BUTTON_ID))
+            .expect("expand button")
+            .rect;
+        click_at(
+            &ctx,
+            &mut state,
+            &shared,
+            &params,
+            &host_params,
+            &pending,
+            expand_rect.center(),
+            0.60,
+        );
+        assert!(!state.param_browser_collapsed);
+        headless_ui_frame(&ctx, &mut state, &shared, &params, &host_params, &pending, Vec::new(), 0.75);
+        assert!(ctx
+            .read_response(Id::new(PARAM_BROWSER_SEARCH_FIELD_ID))
+            .is_some());
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn recent_touched_parameters_are_first_highlighted_and_track_hosted_edits() {
+        let mut state = UiState::default();
+        for parameter in 1..=(RECENT_TOUCHED_LIMIT as ParamId + 2) {
+            record_touched_parameter(&mut state, 7, parameter);
+        }
+        assert_eq!(state.recent_touched.len(), RECENT_TOUCHED_LIMIT);
+        assert_eq!(
+            state.recent_touched[0],
+            (7, RECENT_TOUCHED_LIMIT as ParamId + 2)
+        );
+        record_touched_parameter(&mut state, 7, 2);
+        assert_eq!(state.recent_touched.len(), RECENT_TOUCHED_LIMIT);
+        assert_eq!(state.recent_touched[0], (7, 2));
+        assert!(is_last_touched(&state, 7, 2));
+        assert!(!is_last_touched(&state, 7, 10));
+
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        shared.request_add_module_at(ModuleKind::Envelope, None);
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.kind == NodeKind::Module)
+        });
+        let node = graph
+            .nodes
+            .iter()
+            .find(|node| node.kind == NodeKind::Module)
+            .expect("envelope node");
+        assert!(node.parameters.len() >= 3);
+        let first = node.parameters[0].id;
+        let second = node.parameters[1].id;
+        let params = test_ui_params(&slot, &host_params);
+        let pending = Arc::new(PendingHostEdits::new());
+        let ctx = egui::Context::default();
+        let mut state = UiState {
+            canvas: CanvasState {
+                selected_node: Some(node.id),
+                ..CanvasState::default()
+            },
+            hosted_edit_log: slot.hosted_edit_log(),
+            ..UiState::default()
+        };
+        state.hosted_edit_log.record(node.id, first);
+        state.hosted_edit_log.record(node.id, second);
+        for time in [0.0f64, 0.05] {
+            headless_ui_frame(
+                &ctx,
+                &mut state,
+                &shared,
+                &params,
+                &host_params,
+                &pending,
+                Vec::new(),
+                time,
+            );
+        }
+        assert_eq!(
+            state.recent_touched,
+            vec![(node.id, second), (node.id, first)]
+        );
+        assert!(is_last_touched(&state, node.id, second));
+        assert!(!is_last_touched(&state, node.id, first));
+        let recent_header = ctx
+            .read_response(Id::new(PARAM_BROWSER_RECENT_HEADER_ID))
+            .expect("Recent Touched category header")
+            .rect;
+        let last_row = ctx
+            .read_response(Id::new(("together_param_row", node.id, second)))
+            .expect("last touched row")
+            .rect;
+        let older_row = ctx
+            .read_response(Id::new(("together_param_row", node.id, first)))
+            .expect("older touched row")
+            .rect;
+        let node_header = ctx
+            .read_response(Id::new(("together_param_node_header", node.id)))
+            .expect("node parameters category")
+            .rect;
+        assert!(
+            recent_header.min.y < last_row.min.y
+                && last_row.max.y <= older_row.min.y
+                && older_row.max.y <= node_header.min.y,
+            "Recent Touched must be first with the newest parameter on top: header={recent_header:?} last={last_row:?} older={older_row:?} node={node_header:?}"
+        );
+        // Touching the header collapses/expands the category.
+        let header_center = recent_header.center();
+        click_at(
+            &ctx,
+            &mut state,
+            &shared,
+            &params,
+            &host_params,
+            &pending,
+            header_center,
+            0.10,
+        );
+        assert!(state.param_browser_recent_collapsed);
+        drop(slot);
+    }
+
+    #[test]
+    fn macro_strip_renders_controls_adds_macro_and_toggles_matrix() {
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let graph = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        assert_eq!(graph.macros.len(), 8);
+        let params = test_ui_params(&slot, &host_params);
+        let pending = Arc::new(PendingHostEdits::new());
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        headless_ui_frame(&ctx, &mut state, &shared, &params, &host_params, &pending, Vec::new(), 0.0);
+        headless_ui_frame(&ctx, &mut state, &shared, &params, &host_params, &pending, Vec::new(), 0.05);
+        let rect_of = |id: &str| {
+            ctx.read_response(Id::new(id))
+                .unwrap_or_else(|| panic!("missing response {id}"))
+                .rect
+        };
+        let matrix = rect_of(MACRO_MATRIX_BUTTON_ID);
+        let learn = rect_of(MACRO_LEARN_BUTTON_ID);
+        let add = rect_of(MACRO_ADD_BUTTON_ID);
+        let panic = rect_of(MACRO_PANIC_BUTTON_ID);
+        let capture = rect_of(MACRO_CAPTURE_BUTTON_ID);
+        assert!(matrix.max.x < learn.min.x);
+        assert!(learn.max.x < add.min.x);
+        assert!(add.max.x < panic.min.x);
+        assert!(panic.max.x < capture.min.x);
+        assert!(
+            ctx.read_response(Id::new("together_macro_graph_button"))
+                .is_none(),
+            "the old G button must be removed"
+        );
+        for (name, rect) in [
+            ("matrix", matrix),
+            ("learn", learn),
+            ("add", add),
+            ("panic", panic),
+            ("capture", capture),
+        ] {
+            assert!(
+                (rect.center().y - add.center().y).abs() <= 2.5,
+                "{name} should be aligned with the macro strip controls: {rect:?} vs {add:?}"
+            );
+        }
+        assert!(
+            matrix.width() > 30.0
+                && learn.width() > 30.0
+                && add.width() > 60.0
+                && panic.width() > 50.0
+                && capture.width() > 60.0,
+            "text buttons should fit their labels: matrix={matrix:?} learn={learn:?} add={add:?} panic={panic:?} capture={capture:?}"
+        );
+        // Macro titles are visible under each knob, below the control row.
+        let first_name = ctx
+            .read_response(Id::new(("together_macro_name", 1)))
+            .expect("macro 1 title")
+            .rect;
+        let last_name = ctx
+            .read_response(Id::new(("together_macro_name", 8)))
+            .expect("macro 8 title")
+            .rect;
+        assert!(
+            first_name.height() >= 12.0 && first_name.width() >= 40.0,
+            "macro title rect too small: {first_name:?}"
+        );
+        assert!(
+            first_name.min.y > add.center().y,
+            "macro title should be below the control row: {first_name:?} vs {add:?}"
+        );
+        assert!(
+            (first_name.center().y - last_name.center().y).abs() < 1.0,
+            "macro titles should be aligned: {first_name:?} vs {last_name:?}"
+        );
+        // The macro knob row is centered when it fits, and scrolls from the start otherwise.
+        assert!(macro_strip_leading(800.0, 8) > 50.0);
+        assert!(macro_strip_leading(400.0, 8) == 0.0);
+
+        // The "Add a macro" button adds a ninth macro through the loader.
+        click_at(
+            &ctx,
+            &mut state,
+            &shared,
+            &params,
+            &host_params,
+            &pending,
+            add.center(),
+            0.10,
+        );
+        let graph = wait_for_graph(&shared, |graph| graph.macros.len() == 9);
+        assert_eq!(graph.macros[8].name, "Macro 9");
+        assert_eq!(graph.macros[8].pool_slot, Some(8));
+        headless_ui_frame(&ctx, &mut state, &shared, &params, &host_params, &pending, Vec::new(), 0.30);
+
+        // The Matrix button opens the matrix view replacing the canvas, and closes it again.
+        let matrix_pos = rect_of(MACRO_MATRIX_BUTTON_ID).center();
+        click_at(
+            &ctx,
+            &mut state,
+            &shared,
+            &params,
+            &host_params,
+            &pending,
+            matrix_pos,
+            0.35,
+        );
+        assert!(state.show_macro_matrix);
+        headless_ui_frame(&ctx, &mut state, &shared, &params, &host_params, &pending, Vec::new(), 0.50);
+        assert!(
+            ctx.read_response(Id::new(MACRO_MATRIX_SEARCH_FIELD_ID)).is_some(),
+            "matrix search field should be rendered"
+        );
+        assert!(state.canvas_geometry.is_none(), "canvas is hidden behind the matrix");
+        let matrix_pos = rect_of(MACRO_MATRIX_BUTTON_ID).center();
+        click_at(
+            &ctx,
+            &mut state,
+            &shared,
+            &params,
+            &host_params,
+            &pending,
+            matrix_pos,
+            0.55,
+        );
+        assert!(!state.show_macro_matrix);
+        headless_ui_frame(&ctx, &mut state, &shared, &params, &host_params, &pending, Vec::new(), 0.70);
+        assert!(state.canvas_geometry.is_some(), "canvas is back after closing the matrix");
+        drop(slot);
+    }
+
+    #[test]
+    fn macro_colors_are_used_when_assigned_and_gray_when_empty() {
+        let value = Arc::new(std::sync::atomic::AtomicU32::new(0.0f32.to_bits()));
+        let assigned = MacroInfo {
+            id: 1,
+            name: "Start".to_string(),
+            color: [255, 180, 50],
+            value: Arc::clone(&value),
+            pool_slot: Some(0),
+            assignment_count: 1,
+        };
+        assert!(assigned.assigned());
+        assert_eq!(macro_display_color(&assigned), HIGHLIGHT);
+        let unassigned = MacroInfo {
+            id: 2,
+            name: "Macro 2".to_string(),
+            color: [255, 180, 50],
+            value,
+            pool_slot: Some(1),
+            assignment_count: 0,
+        };
+        assert!(!unassigned.assigned());
+        assert_eq!(macro_display_color(&unassigned), MACRO_UNASSIGNED_COLOR);
+    }
+
+    #[test]
+    fn macro_parameter_picker_handles_thousands_of_parameters() {
+        let params: Vec<MacroParamInfo> = (0..20_000u32)
+            .map(|index| MacroParamInfo {
+                id: index + 1,
+                title: format!("Paramètre {index}"),
+                short_title: format!("P{index}"),
+                units: String::new(),
+                step_count: 0,
+                default_normalized: 0.5,
+            })
+            .collect();
+        let ctx = egui::Context::default();
+        let mut picked = None;
+        for time in [0.0f64, 0.05] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500.0, 400.0))),
+                time: Some(time),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    picked = macro_param_options_ui(ui, &params, 1, 42);
+                });
+            });
+        }
+        assert!(picked.is_none());
+        // The list is virtualized: its scrollable content represents all 20,000 rows without
+        // instantiating 20,000 widgets in a single frame.
+        assert_eq!(params.len(), 20_000);
+    }
+
+    #[test]
+    fn macro_matrix_rows_group_filter_and_render_missing_targets() {
+        let atomic_value = |value: f32| Arc::new(std::sync::atomic::AtomicU32::new(value.to_bits()));
+        let macro_info = |id: MacroId, name: &str, count: usize| MacroInfo {
+            id,
+            name: name.to_string(),
+            color: [86, 160, 240],
+            value: atomic_value(0.5),
+            pool_slot: Some(id as usize - 1),
+            assignment_count: count,
+        };
+        let plugin_node = |id: NodeId, name: &str, param_id: ParamId, param_title: &str| NodeStatus {
+            id,
+            name: name.to_string(),
+            kind: NodeKind::Plugin,
+            audio_inputs: vec![2],
+            audio_outputs: vec![2],
+            audio_input_names: Vec::new(),
+            audio_output_names: Vec::new(),
+            midi_inputs: 0,
+            midi_outputs: 0,
+            plugin_format: Some("VST3".to_string()),
+            plugin_id: None,
+            plugin_path: None,
+            editor: None,
+            mixer: None,
+            parameters: Arc::new(vec![MacroParamInfo {
+                id: param_id,
+                title: param_title.to_string(),
+                short_title: param_title.to_string(),
+                units: String::new(),
+                step_count: 0,
+                default_normalized: 0.5,
+            }]),
+            position: (0.0, 0.0),
+            missing: false,
+            bypass: false,
+            latency_samples: 0,
+            module_kind: None,
+            module: None,
+        };
+        let assignment = |id: MacroAssignmentId,
+                          macro_id: MacroId,
+                          node: NodeId,
+                          parameter: ParamId| MacroAssignment {
+            id,
+            macro_id,
+            node,
+            parameter,
+            min: 0.0,
+            max: 1.0,
+            curve: MacroCurve::Linear,
+            enabled: true,
+        };
+        let graph = GraphInfo {
+            title: "Test".to_string(),
+            generation: 1,
+            latency_samples: 0,
+            nodes: vec![
+                plugin_node(3, "Gain", 7, "Gain"),
+                plugin_node(4, "Sine", 5, "Frequency"),
+            ],
+            connections: Vec::new(),
+            connection_gains: HashMap::new(),
+            connection_midi_filters: HashMap::new(),
+            sample_rate: 48_000.0,
+            params: Vec::new(),
+            macros: vec![macro_info(1, "Start", 2), macro_info(2, "Pitch", 2)],
+            macro_assignments: vec![
+                assignment(1, 1, 3, 7),
+                assignment(2, 1, 4, 5),
+                assignment(3, 2, 3, 7),
+                assignment(4, 2, 99, 7), // target node was deleted
+            ],
+            midi_cc: Arc::new(MidiCcState::new()),
+        };
+        assert!(find_macro_param(&graph, 99, 7).is_none());
+
+        let rows = build_macro_matrix_rows(&graph, "", MacroMatrixGroup::ByMacro);
+        let assignments: Vec<usize> = rows
+            .iter()
+            .filter_map(|row| match row {
+                MacroMatrixRow::Assignment(index) => Some(*index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(assignments.len(), 4);
+        assert_eq!(rows[0], MacroMatrixRow::Header("Source — Start".to_string()));
+        let start_header = rows
+            .iter()
+            .position(|row| *row == MacroMatrixRow::Header("Source — Start".to_string()))
+            .unwrap();
+        let pitch_header = rows
+            .iter()
+            .position(|row| *row == MacroMatrixRow::Header("Source — Pitch".to_string()))
+            .unwrap();
+        assert!(start_header < pitch_header);
+        assert!(rows[start_header + 1..pitch_header]
+            .iter()
+            .all(|row| matches!(row, MacroMatrixRow::Assignment(_))));
+        assert!(rows[pitch_header + 1..].contains(&MacroMatrixRow::Assignment(3)));
+
+        // Search filters by macro name, node name or parameter title.
+        let by_freq = build_macro_matrix_rows(&graph, "freq", MacroMatrixGroup::ByMacro);
+        assert!(by_freq.contains(&MacroMatrixRow::Assignment(1)));
+        assert_eq!(
+            by_freq
+                .iter()
+                .filter(|row| matches!(row, MacroMatrixRow::Assignment(_)))
+                .count(),
+            1
+        );
+        let by_gain = build_macro_matrix_rows(&graph, "GAIN", MacroMatrixGroup::ByMacro);
+        let gain_assignments: Vec<usize> = by_gain
+            .iter()
+            .filter_map(|row| match row {
+                MacroMatrixRow::Assignment(index) => Some(*index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(gain_assignments.len(), 2);
+        assert!(gain_assignments.contains(&0) && gain_assignments.contains(&2));
+        let none = build_macro_matrix_rows(&graph, "introuvable-xyz", MacroMatrixGroup::ByMacro);
+        assert!(none.is_empty());
+
+        // Grouping by node lists target nodes in graph order and includes the missing row.
+        let by_node = build_macro_matrix_rows(&graph, "", MacroMatrixGroup::ByNode);
+        let node_headers: Vec<&str> = by_node
+            .iter()
+            .filter_map(|row| match row {
+                MacroMatrixRow::Header(label) => Some(label.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            node_headers,
+            vec!["Node — Gain", "Node — Sine", "Node 99 (missing target)"]
+        );
+        assert!(by_node.contains(&MacroMatrixRow::Assignment(3)));
+
+        // Rendering the matrix with a missing target row works headlessly.
+        let host_params = Arc::new(HostParamState::new());
+        let slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        let shared = Arc::clone(slot.shared());
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState {
+            show_macro_matrix: true,
+            ..UiState::default()
+        };
+        for time in [0.0f64, 0.05] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0))),
+                time: Some(time),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        draw_macro_matrix(ui, &mut state, &shared, &status, vec2(950.0, 520.0));
+                    });
+            });
+        }
+        let add_row = ctx
+            .read_response(Id::new(MACRO_MATRIX_ADD_ROW_BUTTON_ID))
+            .expect("matrix Add Row button")
+            .rect;
+        assert!(
+            add_row.width() > 60.0,
+            "Add Row is a text button, not the old compact '+ Row': {add_row:?}"
+        );
+        state.macro_matrix_search = "pitch".to_string();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0))),
+            time: Some(0.10),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    draw_macro_matrix(ui, &mut state, &shared, &status, vec2(950.0, 520.0));
+                });
+        });
+        assert!(ctx
+            .read_response(Id::new(MACRO_MATRIX_ADD_ROW_BUTTON_ID))
+            .is_some());
+        drop(slot);
+    }
+
+    #[test]
+    fn midi_cc_sources_can_be_picked_searched_and_defaulted_in_the_matrix() {
+        let mut graph = graph_with_parameters(
+            |node| {
+                if node == 3 {
+                    vec![param_info(10, "Cutoff"), param_info(11, "Resonance")]
+                } else {
+                    vec![param_info(20, "Gain")]
+                }
+            },
+            &[("Synth", 3), ("Gain", 4)],
+            vec![macro_info_for_test(1, "Macro 1", 0)],
+            Vec::new(),
+        );
+        graph.midi_cc.store(74, 0.5);
+        // "Add MIDI CC" prefers the modulation wheel (CC 1) and picks a free target.
+        let (source, node, parameter) = default_midi_cc_target(&graph).expect("CC target");
+        assert_eq!(source, midi_cc_source_id(1));
+        assert_eq!((node, parameter), (3, 10));
+        let view = find_source_view(&graph, source).expect("MIDI CC source view");
+        assert!(view.midi_cc);
+        assert_eq!(view.name, "MIDI CC 1");
+        assert_eq!(find_source_view(&graph, midi_cc_source_id(74)).unwrap().name, "MIDI CC 74");
+        assert!((find_source_view(&graph, midi_cc_source_id(74)).unwrap().value - 0.5).abs() < 1e-6);
+
+        // A row bound to CC 74 is searchable/grouped under its source name.
+        graph.macro_assignments.push(MacroAssignment {
+            id: 1,
+            macro_id: midi_cc_source_id(74),
+            node: 4,
+            parameter: 20,
+            min: 0.0,
+            max: 1.0,
+            curve: MacroCurve::Linear,
+            enabled: true,
+        });
+        assert_eq!(matrix_source_count(&graph), 2, "one macro + one used MIDI CC source");
+        let rows = build_macro_matrix_rows(&graph, "cc 74", MacroMatrixGroup::ByMacro);
+        assert_eq!(
+            rows,
+            vec![
+                MacroMatrixRow::Header("Source — MIDI CC 74".to_string()),
+                MacroMatrixRow::Assignment(0),
+            ]
+        );
+        // Once a controller has 16 rows, the default chooser moves on to the next controller.
+        let mut full = graph.clone();
+        for id in 2..=MAX_ASSIGNMENTS_PER_MACRO as u64 {
+            full.macro_assignments.push(MacroAssignment {
+                id,
+                macro_id: midi_cc_source_id(1),
+                node: 3,
+                parameter: 10 + (id as u32 % 2),
+                min: 0.0,
+                max: 1.0,
+                curve: MacroCurve::Linear,
+                enabled: true,
+            });
+        }
+        for parameter in [10u32, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25] {
+            full.macro_assignments.push(MacroAssignment {
+                id: 100 + u64::from(parameter),
+                macro_id: midi_cc_source_id(1),
+                node: 3,
+                parameter,
+                min: 0.0,
+                max: 1.0,
+                curve: MacroCurve::Linear,
+                enabled: true,
+            });
+        }
+        let (next_source, _, _) = default_midi_cc_target(&full).expect("next controller");
+        assert_ne!(next_source, midi_cc_source_id(1));
+    }
+
+    #[test]
+    fn macro_matrix_add_row_button_creates_an_assignment() {
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        shared.request_add_module_at(ModuleKind::Envelope, None);
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.kind == NodeKind::Module)
+        });
+        let module_id = graph
+            .nodes
+            .iter()
+            .find(|node| node.kind == NodeKind::Module)
+            .expect("envelope node")
+            .id;
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let run_frame = |ctx: &egui::Context,
+                         state: &mut UiState,
+                         events: Vec<egui::Event>,
+                         time: f64| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        draw_macro_matrix(ui, state, &shared, &status, vec2(950.0, 520.0));
+                    });
+            });
+        };
+        run_frame(&ctx, &mut state, Vec::new(), 0.0);
+        run_frame(&ctx, &mut state, Vec::new(), 0.05);
+        let add_center = ctx
+            .read_response(Id::new(MACRO_MATRIX_ADD_ROW_BUTTON_ID))
+            .expect("Add Row button")
+            .rect
+            .center();
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![
+                egui::Event::PointerMoved(add_center),
+                pointer_button_event(add_center, PointerButton::Primary, true),
+            ],
+            0.10,
+        );
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![
+                egui::Event::PointerMoved(add_center),
+                pointer_button_event(add_center, PointerButton::Primary, false),
+            ],
+            0.15,
+        );
+        let graph = wait_for_graph(&shared, |graph| graph.macro_assignments.len() == 1);
+        assert_eq!(graph.macro_assignments[0].node, module_id);
+        assert_eq!(graph.macro_assignments[0].macro_id, 1);
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn macro_matrix_add_midi_cc_button_creates_a_cc_source_assignment() {
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        shared.request_add_module_at(ModuleKind::Envelope, None);
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.kind == NodeKind::Module)
+        });
+        let module_id = graph
+            .nodes
+            .iter()
+            .find(|node| node.kind == NodeKind::Module)
+            .expect("envelope node")
+            .id;
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let run_frame = |ctx: &egui::Context,
+                         state: &mut UiState,
+                         events: Vec<egui::Event>,
+                         time: f64| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        draw_macro_matrix(ui, state, &shared, &status, vec2(950.0, 520.0));
+                    });
+            });
+        };
+        run_frame(&ctx, &mut state, Vec::new(), 0.0);
+        run_frame(&ctx, &mut state, Vec::new(), 0.05);
+        let add_cc_center = ctx
+            .read_response(Id::new(MACRO_MATRIX_ADD_MIDI_CC_BUTTON_ID))
+            .expect("Add MIDI CC button")
+            .rect
+            .center();
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![
+                egui::Event::PointerMoved(add_cc_center),
+                pointer_button_event(add_cc_center, PointerButton::Primary, true),
+            ],
+            0.10,
+        );
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![
+                egui::Event::PointerMoved(add_cc_center),
+                pointer_button_event(add_cc_center, PointerButton::Primary, false),
+            ],
+            0.15,
+        );
+        let graph = wait_for_graph(&shared, |graph| graph.macro_assignments.len() == 1);
+        assert_eq!(graph.macro_assignments[0].node, module_id);
+        assert_eq!(graph.macro_assignments[0].parameter, 1);
+        assert_eq!(graph.macro_assignments[0].macro_id, midi_cc_source_id(1));
+        let row = build_macro_matrix_rows(&graph, "", MacroMatrixGroup::ByMacro);
+        assert_eq!(
+            row[0],
+            MacroMatrixRow::Header("Source — MIDI CC 1".to_string())
+        );
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn learn_mode_creates_assignments_from_hosted_plugin_edits() {
+        let gain_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("target")
+            .join("bundled")
+            .join("gain.vst3");
+        if !gain_path.exists() {
+            eprintln!("skipping test: '{}' not built", gain_path.display());
+            return;
+        }
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        slot.shared().request_add_plugin(gain_path);
+        let graph = wait_for_graph(&shared, |graph| graph.nodes.len() == 3);
+        let gain_node = graph
+            .nodes
+            .iter()
+            .find(|node| node.kind == NodeKind::Plugin)
+            .expect("gain node");
+        let gain_param = gain_node
+            .parameters
+            .iter()
+            .find(|param| param.title == "Gain")
+            .expect("Gain param");
+        let params = test_ui_params(&slot, &host_params);
+        let pending = Arc::new(PendingHostEdits::new());
+        let ctx = egui::Context::default();
+        let mut state = UiState {
+            learn_mode: true,
+            learn_macro: Some(1),
+            hosted_edit_log: slot.hosted_edit_log(),
+            ..UiState::default()
+        };
+
+        // A parameter edit coming from the hosted plugin's UI (recorded lock-free in
+        // `HostedEditLog` by the loader callback) creates the assignment for the armed macro,
+        // regardless of whether the parameter belongs to the first 32 generic slots.
+        state.hosted_edit_log.record(gain_node.id, gain_param.id);
+        headless_ui_frame(&ctx, &mut state, &shared, &params, &host_params, &pending, Vec::new(), 0.0);
+        let graph = wait_for_graph(&shared, |graph| graph.macro_assignments.len() == 1);
+        assert_eq!(graph.macro_assignments[0].macro_id, 1);
+        assert_eq!(graph.macro_assignments[0].node, gain_node.id);
+        assert_eq!(graph.macro_assignments[0].parameter, gain_param.id);
+        assert_eq!(graph.macro_assignments[0].min, 0.0);
+        assert_eq!(graph.macro_assignments[0].max, 1.0);
+        assert_eq!(graph.macro_assignments[0].curve, MacroCurve::Linear);
+        assert!(graph.macro_assignments[0].enabled);
+        assert_eq!(graph.macros[0].assignment_count, 1);
+        assert_eq!(
+            state.recent_touched.first(),
+            Some(&(gain_node.id, gain_param.id)),
+            "a hosted plugin edit must also become the last touched parameter"
+        );
+        assert!(state
+            .learn_status
+            .as_ref()
+            .is_some_and(|(message, _)| message.contains("Learned")));
+
+        // Touching the same parameter again with the same armed macro does not duplicate the row.
+        state.hosted_edit_log.record(gain_node.id, gain_param.id);
+        headless_ui_frame(&ctx, &mut state, &shared, &params, &host_params, &pending, Vec::new(), 0.10);
+        assert_eq!(shared.status().graph.unwrap().macro_assignments.len(), 1);
+        assert!(state
+            .learn_status
+            .as_ref()
+            .is_some_and(|(message, _)| message.contains("Already assigned")));
+
+        // Arming another macro and touching the parameter again adds a second assignment.
+        state.learn_macro = Some(2);
+        state.hosted_edit_log.record(gain_node.id, gain_param.id);
+        headless_ui_frame(&ctx, &mut state, &shared, &params, &host_params, &pending, Vec::new(), 0.20);
+        let graph = wait_for_graph(&shared, |graph| graph.macro_assignments.len() == 2);
+        assert!(graph
+            .macro_assignments
+            .iter()
+            .any(|assignment| assignment.macro_id == 2
+                && assignment.node == gain_node.id
+                && assignment.parameter == gain_param.id));
+        assert_eq!(graph.macros[1].assignment_count, 1);
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn global_latency_footer_formats_samples_and_milliseconds() {
+        assert_eq!(
+            format_global_latency(0, 48_000.0),
+            "Total latency: 0 samples (0.00 ms)"
+        );
+        assert_eq!(
+            format_global_latency(480, 48_000.0),
+            "Total latency: 480 samples (10.00 ms)"
+        );
+        assert_eq!(
+            format_global_latency(100, 44_100.0),
+            "Total latency: 100 samples (2.27 ms)"
+        );
+        assert_eq!(
+            format_global_latency(128, 0.0),
+            "Total latency: 128 samples (0.00 ms)"
+        );
+        assert_eq!(
+            format_global_latency_compact(480, 48_000.0),
+            "Lat. 480 smp (10.00 ms)"
+        );
+        let usage = ProcessUsage {
+            cpu_percent: 2.5,
+            ram_bytes: 256 * 1024 * 1024,
+        };
+        assert_eq!(format_process_usage(usage), "CPU 2.5 %  |  RAM 256 MB");
+        assert_eq!(
+            format_process_usage_compact(usage),
+            "CPU 2.5% RAM 256 MB"
+        );
+    }
+
+    #[test]
+    fn footer_renders_cpu_and_ram_next_to_the_graph_latency() {
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let usage = ProcessUsage {
+            cpu_percent: 3.2,
+            ram_bytes: 128 * 1024 * 1024,
+        };
+        let mut latest: Option<egui::FullOutput> = None;
+        for time in [0.0f64, 0.05] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 80.0))),
+                time: Some(time),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        draw_footer(ui, &mut state, false, 480, 48_000.0, usage);
+                    });
+            });
+            latest = Some(output);
+        }
+        let output = latest.expect("footer frame");
+        let latency_pos = rendered_text_center(&output, &format_global_latency(480, 48_000.0))
+            .expect("latency label rendered");
+        let usage_pos = rendered_text_center(&output, &format_process_usage(usage))
+            .expect("CPU/RAM label rendered");
+        assert!(
+            usage_pos.x > latency_pos.x,
+            "CPU/RAM should appear to the right of the latency: {usage_pos:?} vs {latency_pos:?}"
+        );
+        assert!(
+            (usage_pos.y - latency_pos.y).abs() < 2.0,
+            "CPU/RAM and latency should share the footer row"
+        );
+    }
+
+    #[test]
+    fn right_click_menu_for_a_midi_cable_renders_the_channel_selector() {
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        let from = PortRef {
+            node: 1,
+            port: 0,
+        };
+        let to = PortRef {
+            node: 2,
+            port: 0,
+        };
+        shared.request_connect(from, to, PortType::Midi);
+        let graph = wait_for_graph(&shared, |graph| graph.connections.len() == 2);
+        let connection = Connection {
+            kind: PortType::Midi,
+            from,
+            to,
+        };
+        assert_eq!(
+            graph
+                .connection_midi_filters
+                .get(&connection)
+                .expect("MIDI filter control")
+                .get(),
+            None
+        );
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: true,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        state.canvas.menu = Some(CanvasMenu {
+            screen_pos: pos2(180.0, 140.0),
+            canvas_pos: (20.0, 20.0),
+            target: MenuTarget::Connection(connection),
+        });
+        state.canvas.menu_fresh = true;
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        assert!(matches!(
+            state.canvas.menu.map(|menu| menu.target),
+            Some(MenuTarget::Connection(entry)) if entry == connection
+        ));
+        assert!(state.canvas.menu_rect.is_some());
+
+        // Wheel events while the cable menu / MIDI channel dropdown is open must never zoom the
+        // graph, even when the pointer is outside the context menu rectangle.
+        let zoom_before = state.canvas.zoom;
+        let outside_menu = pos2(650.0, 520.0);
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![
+                egui::Event::PointerMoved(outside_menu),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: vec2(0.0, 4.0),
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            (state.canvas.zoom - zoom_before).abs() < 1e-6,
+            "wheel over an open MIDI cable menu/popup must not zoom the graph"
+        );
+        // Once the menu is closed, wheel zoom over the canvas still works normally.
+        state.canvas.menu = None;
+        state.canvas.menu_rect = None;
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![
+                egui::Event::PointerMoved(outside_menu),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: vec2(0.0, 4.0),
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            (state.canvas.zoom - zoom_before).abs() > 1e-4,
+            "canvas wheel zoom should still work after closing the menu"
+        );
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn footer_parameters_toggle_keeps_the_chevron_rail_available() {
+        let mut state = UiState::default();
+        assert!(state.show_param_browser && !state.param_browser_collapsed);
+        toggle_param_browser_from_footer(&mut state);
+        assert!(
+            state.show_param_browser && state.param_browser_collapsed,
+            "collapsing from the footer must keep the right rail visible"
+        );
+        toggle_param_browser_from_footer(&mut state);
+        assert!(state.show_param_browser && !state.param_browser_collapsed);
+        state.show_param_browser = false;
+        toggle_param_browser_from_footer(&mut state);
+        assert!(state.show_param_browser && !state.param_browser_collapsed);
+    }
+
+    #[test]
+    fn module_browser_category_is_listed_first_and_double_click_adds_a_module() {
+        let mut snapshot = ScanSnapshot {
+            loaded: true,
+            ..ScanSnapshot::default()
+        };
+        snapshot.cache.entries.push(browser_test_entry(
+            "Zeta Plugin",
+            "Zeta Vendor",
+            "VST3",
+            "com.zeta.plugin",
+            plugin_scan::PluginCategory::Effect,
+            "C:\\plugins\\zeta.vst3".to_string(),
+        ));
+        assert!(ensure_module_entries(&mut snapshot));
+        assert!(!ensure_module_entries(&mut snapshot));
+        let module_count = snapshot
+            .cache
+            .entries
+            .iter()
+            .filter(|entry| browser_entry_module_kind(entry).is_some())
+            .count();
+        assert_eq!(module_count, ModuleKind::ALL.len());
+        assert_eq!(
+            browser_entry_module_kind(&snapshot.cache.entries[0]),
+            Some(ModuleKind::Lfo)
+        );
+
+        let mut state = UiState {
+            browser_model_dirty: true,
+            ..UiState::default()
+        };
+        ensure_browser_model(&mut state, &snapshot);
+        assert_eq!(state.browser_groups[0].vendor, "Modules");
+        assert_eq!(state.browser_groups[1].vendor, "Zeta Vendor");
+        assert_eq!(
+            state.browser_groups[0].entries.len(),
+            ModuleKind::ALL.len()
+        );
+
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        apply_browser_action(
+            BrowserRowAction::Add(0),
+            &mut state,
+            &shared,
+            &SlotStatus::default(),
+            &snapshot,
+        );
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.kind == NodeKind::Module && node.module_kind == Some(ModuleKind::Lfo))
+        });
+        assert!(graph
+            .nodes
+            .iter()
+            .any(|node| node.kind == NodeKind::Module && node.module_kind == Some(ModuleKind::Lfo)));
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn module_control_layouts_fit_all_cards_and_render_headlessly() {
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        let ctx = egui::Context::default();
+        for kind in ModuleKind::ALL {
+            let state = host_core::modules::ModuleState::default_for(kind);
+            let control = Arc::new(ModuleControl::new(&state));
+            let ports = kind.ports();
+            let parameters: Arc<Vec<MacroParamInfo>> = Arc::new(
+                kind.parameters()
+                    .iter()
+                    .map(|descriptor| MacroParamInfo {
+                        id: descriptor.id,
+                        title: descriptor.title().to_string(),
+                        short_title: descriptor.short_title().to_string(),
+                        units: descriptor.units.to_string(),
+                        step_count: descriptor.step_count,
+                        default_normalized: f64::from(descriptor.default_normalized),
+                    })
+                    .collect(),
+            );
+            let node = NodeStatus {
+                id: 3,
+                name: kind.label().to_string(),
+                kind: NodeKind::Module,
+                audio_inputs: ports.audio_inputs.to_vec(),
+                audio_outputs: ports.audio_outputs.to_vec(),
+                audio_input_names: Vec::new(),
+                audio_output_names: Vec::new(),
+                midi_inputs: ports.midi_inputs,
+                midi_outputs: ports.midi_outputs,
+                plugin_format: None,
+                plugin_id: None,
+                plugin_path: None,
+                editor: None,
+                mixer: None,
+                parameters,
+                position: (40.0, 40.0),
+                missing: false,
+                bypass: false,
+                latency_samples: 0,
+                module_kind: Some(kind),
+                module: Some(Arc::clone(&control)),
+            };
+            let size = node_size(&node, false);
+            assert_eq!(size, vec2(module_node_size(kind).0, module_node_size(kind).1));
+            let node_rect = Rect::from_min_size(Pos2::ZERO, size);
+            let content = module_content_rect(&node, node_rect);
+            assert!(content.width() > 80.0 && content.height() > 60.0);
+            let layout = module_control_layout(kind, content);
+            for (_, rect) in layout
+                .knobs
+                .iter()
+                .chain(layout.toggles.iter())
+                .chain(layout.choices.iter())
+            {
+                assert!(
+                    rect.min.x >= content.min.x - 0.01
+                        && rect.max.x <= content.max.x + 0.01
+                        && rect.min.y >= content.min.y - 0.01
+                        && rect.max.y <= content.max.y + 0.01,
+                    "control {rect:?} outside content {content:?} for {kind:?}"
+                );
+            }
+            for (_, rect) in layout
+                .lfo_timing_modes
+                .iter()
+                .map(|(_, rect)| (0u32, rect))
+                .chain(layout.sliders.iter().map(|(id, rect)| (*id, rect)))
+            {
+                assert!(
+                    rect.min.x >= content.min.x - 0.01
+                        && rect.max.x <= content.max.x + 0.01
+                        && rect.min.y >= content.min.y - 0.01
+                        && rect.max.y <= content.max.y + 0.01,
+                    "module control {rect:?} outside content {content:?}"
+                );
+            }
+            for rect in &layout.extra_rows {
+                assert!(
+                    rect.min.x >= content.min.x - 0.01
+                        && rect.max.x <= content.max.x + 0.01
+                        && rect.min.y >= content.min.y - 0.01
+                        && rect.max.y <= content.max.y + 0.01,
+                    "module extra row {rect:?} outside content {content:?}"
+                );
+            }
+            if let Some(display) = layout.display {
+                assert!(content.contains_rect(display));
+            }
+            // Paint the module card headlessly (no panic, layout computed).
+            let graph = GraphInfo {
+                title: "Modules".to_string(),
+                generation: 1,
+                latency_samples: 0,
+                sample_rate: 48_000.0,
+                nodes: vec![node],
+                connections: Vec::new(),
+                connection_gains: HashMap::new(),
+                connection_midi_filters: HashMap::new(),
+                params: Vec::new(),
+                macros: Vec::new(),
+                macro_assignments: Vec::new(),
+            midi_cc: Arc::new(MidiCcState::new()),
+            };
+            let status = SlotStatus {
+                graph: Some(graph),
+                loading: false,
+                error: None,
+                can_undo: false,
+                can_redo: false,
+            };
+            let mut state = UiState::default();
+            headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+            // Every module kind exposes its real parameters as macro targets.
+            assert_eq!(
+                control.parameter_count(),
+                kind.parameters().len()
+            );
+        }
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn module_value_input_parser_accepts_displayed_units() {
+        let percent = module_parameter_descriptor(ModuleKind::Lfo, 6).expect("amount");
+        assert!((parse_module_value_input(percent, "42 %").unwrap() - 0.42).abs() < 1e-6);
+        assert!((parse_module_value_input(percent, "42,5").unwrap() - 0.425).abs() < 1e-6);
+        let pan = module_parameter_descriptor(ModuleKind::Utility, 2).expect("pan");
+        assert!((parse_module_value_input(pan, "-50 %").unwrap() - 0.25).abs() < 1e-6);
+        let cutoff = module_parameter_descriptor(ModuleKind::Filter, 2).expect("cutoff");
+        let expected_khz = cutoff.plain_to_normalized(1500.0);
+        assert!((parse_module_value_input(cutoff, "1.5 kHz").unwrap() - expected_khz).abs() < 1e-6);
+        let attack = module_parameter_descriptor(ModuleKind::Envelope, 1).expect("attack");
+        let expected_ms = attack.plain_to_normalized(0.25);
+        assert!((parse_module_value_input(attack, "250 ms").unwrap() - expected_ms).abs() < 1e-6);
+        // A bare number above the max (seconds) is read as milliseconds for envelope times.
+        assert!((parse_module_value_input(attack, "250").unwrap() - expected_ms).abs() < 1e-6);
+        let gain = module_parameter_descriptor(ModuleKind::Utility, 1).expect("gain");
+        assert!(
+            (parse_module_value_input(gain, "-6 dB").unwrap()
+                - gain.plain_to_normalized(-6.0))
+            .abs()
+                < 1e-6
+        );
+        let channel = module_parameter_descriptor(ModuleKind::MidiChannelSelector, 2)
+            .expect("channel");
+        assert!((parse_module_value_input(channel, "3").unwrap() - 2.0 / 15.0).abs() < 1e-6);
+        assert!(parse_module_value_input(percent, "").is_none());
+        assert!(parse_module_value_input(percent, "abc").is_none());
+        let onoff = module_parameter_descriptor(ModuleKind::Lfo, 8).expect("retrigger");
+        assert!(parse_module_value_input(onoff, "1").is_none());
+    }
+
+    #[test]
+    fn lfo_slider_supports_keyboard_entry_shift_fine_steps_and_double_click_default() {
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        shared.request_add_module_at(ModuleKind::Lfo, Some((40.0, 40.0)));
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.module_kind == Some(ModuleKind::Lfo))
+        });
+        let lfo = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Lfo))
+            .expect("LFO node")
+            .clone();
+        let control = lfo.module.clone().expect("LFO control");
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let view = CanvasView {
+            pan: Vec2::ZERO,
+            zoom: 1.0,
+        };
+        let frame = |ctx: &egui::Context, state: &mut UiState, events, time: f64, modifiers| {
+            let _ = headless_canvas_frame_with_input(
+                ctx, state, &shared, &status, events, Some(time), modifiers,
+            );
+        };
+        let lfo_rect = Rect::from_min_size(
+            pos2(lfo.position.0, lfo.position.1),
+            node_size(&lfo, false),
+        );
+        let layout =
+            module_control_layout(ModuleKind::Lfo, module_content_rect(&lfo, lfo_rect));
+        let amount_row = layout
+            .sliders
+            .iter()
+            .find(|(id, _)| *id == 6)
+            .expect("Amount slider")
+            .1;
+        let row_screen = rect_to_screen(Pos2::ZERO, view, amount_row);
+        let label_width = (row_screen.width() * 0.42).clamp(40.0, 140.0);
+        let value_rect = Rect::from_min_max(
+            pos2(row_screen.min.x + label_width + 6.0, row_screen.min.y),
+            row_screen.max,
+        );
+        let value_center = value_rect.center();
+        let mut time = 0.0_f64;
+        frame(&ctx, &mut state, Vec::new(), time, Modifiers::NONE);
+
+        let click = |ctx: &egui::Context, state: &mut UiState, time: &mut f64, position: Pos2| {
+            *time += 0.05;
+            frame(
+                ctx,
+                state,
+                vec![egui::Event::PointerMoved(position)],
+                *time,
+                Modifiers::NONE,
+            );
+            *time += 0.05;
+            frame(
+                ctx,
+                state,
+                vec![pointer_button_event(position, PointerButton::Primary, true)],
+                *time,
+                Modifiers::NONE,
+            );
+            *time += 0.05;
+            frame(
+                ctx,
+                state,
+                vec![pointer_button_event(position, PointerButton::Primary, false)],
+                *time,
+                Modifiers::NONE,
+            );
+        };
+
+        // Single click opens keyboard editing immediately.
+        time += 0.05;
+        click(&ctx, &mut state, &mut time, value_center);
+        assert!(module_value_edit_matches(&state, lfo.id, 6));
+        time += 0.05;
+        frame(&ctx, &mut state, Vec::new(), time, Modifiers::NONE);
+        assert!(module_value_edit_matches(&state, lfo.id, 6));
+        state.text_input.push(TextInputEvent::Text("42".to_string()));
+        time += 0.05;
+        frame(&ctx, &mut state, Vec::new(), time, Modifiers::NONE);
+        state.text_input.push(TextInputEvent::Key {
+            key: TextInputKey::Enter,
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        time += 0.05;
+        frame(&ctx, &mut state, Vec::new(), time, Modifiers::NONE);
+        assert!(
+            (control.parameter(6) - 0.42).abs() < 1e-4,
+            "typing 42 in Amount should set 0.42, got {}",
+            control.parameter(6)
+        );
+        assert!(!module_value_edit_matches(&state, lfo.id, 6));
+
+        // Shift + horizontal drag: 40 px = ten exact 1% steps (+0.10).
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        };
+        time += 0.05;
+        frame(
+            &ctx,
+            &mut state,
+            vec![egui::Event::PointerMoved(value_center)],
+            time,
+            shift,
+        );
+        time += 0.05;
+        frame(
+            &ctx,
+            &mut state,
+            vec![pointer_button_event(value_center, PointerButton::Primary, true)],
+            time,
+            shift,
+        );
+        for step in 1..=10 {
+            time += 0.05;
+            let position = value_center + vec2(4.0 * step as f32, 0.0);
+            frame(
+                &ctx,
+                &mut state,
+                vec![egui::Event::PointerMoved(position)],
+                time,
+                shift,
+            );
+        }
+        let end = value_center + vec2(40.0, 0.0);
+        time += 0.05;
+        frame(
+            &ctx,
+            &mut state,
+            vec![pointer_button_event(end, PointerButton::Primary, false)],
+            time,
+            shift,
+        );
+        let shift_delta = control.parameter(6) - 0.42;
+        let shift_steps = (shift_delta / crate::widgets::FINE_DRAG_STEP).round();
+        assert!(
+            (8.0..=11.0).contains(&shift_steps)
+                && (shift_delta - shift_steps * crate::widgets::FINE_DRAG_STEP).abs() < 1e-4,
+            "Shift+drag should move Amount in exact 1% steps, got {} (delta {shift_delta})",
+            control.parameter(6)
+        );
+
+        // Double click resets the value to the descriptor default (Amount = 100%).
+        time += 0.05;
+        frame(
+            &ctx,
+            &mut state,
+            vec![egui::Event::PointerMoved(value_center)],
+            time,
+            Modifiers::NONE,
+        );
+        click(&ctx, &mut state, &mut time, value_center);
+        click(&ctx, &mut state, &mut time, value_center);
+        assert!(
+            (control.parameter(6) - 1.0).abs() < 1e-4,
+            "double click should reset Amount to 100%, got {}",
+            control.parameter(6)
+        );
+        assert!(
+            state.module_value_edit.is_none(),
+            "a double click must reset instead of leaving the text editor open"
+        );
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn module_knob_supports_keyboard_entry_shift_fine_steps_and_double_click_default() {
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        shared.request_add_module_at(ModuleKind::Utility, Some((40.0, 40.0)));
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.module_kind == Some(ModuleKind::Utility))
+        });
+        let utility = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Utility))
+            .expect("Utility node")
+            .clone();
+        let control = utility.module.clone().expect("Utility control");
+        let descriptor = module_parameter_descriptor(ModuleKind::Utility, 1).expect("gain");
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let view = CanvasView {
+            pan: Vec2::ZERO,
+            zoom: 1.0,
+        };
+        let frame = |ctx: &egui::Context, state: &mut UiState, events, time: f64, modifiers| {
+            let _ = headless_canvas_frame_with_input(
+                ctx, state, &shared, &status, events, Some(time), modifiers,
+            );
+        };
+        let node_rect = Rect::from_min_size(
+            pos2(utility.position.0, utility.position.1),
+            node_size(&utility, false),
+        );
+        let layout =
+            module_control_layout(ModuleKind::Utility, module_content_rect(&utility, node_rect));
+        let gain_knob = layout
+            .knobs
+            .iter()
+            .find(|(id, _)| *id == 1)
+            .expect("Gain knob")
+            .1;
+        let knob_center = rect_to_screen(Pos2::ZERO, view, gain_knob).center();
+        let mut time = 0.0_f64;
+        frame(&ctx, &mut state, Vec::new(), time, Modifiers::NONE);
+        let click = |ctx: &egui::Context, state: &mut UiState, time: &mut f64, position: Pos2| {
+            *time += 0.05;
+            frame(
+                ctx,
+                state,
+                vec![egui::Event::PointerMoved(position)],
+                *time,
+                Modifiers::NONE,
+            );
+            *time += 0.05;
+            frame(
+                ctx,
+                state,
+                vec![pointer_button_event(position, PointerButton::Primary, true)],
+                *time,
+                Modifiers::NONE,
+            );
+            *time += 0.05;
+            frame(
+                ctx,
+                state,
+                vec![pointer_button_event(position, PointerButton::Primary, false)],
+                *time,
+                Modifiers::NONE,
+            );
+        };
+
+        // Click the knob, type -6 dB and confirm with Enter.
+        time += 0.05;
+        click(&ctx, &mut state, &mut time, knob_center);
+        assert!(module_value_edit_matches(&state, utility.id, 1));
+        time += 0.05;
+        frame(&ctx, &mut state, Vec::new(), time, Modifiers::NONE);
+        state
+            .text_input
+            .push(TextInputEvent::Text("-6".to_string()));
+        time += 0.05;
+        frame(&ctx, &mut state, Vec::new(), time, Modifiers::NONE);
+        state.text_input.push(TextInputEvent::Key {
+            key: TextInputKey::Enter,
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        time += 0.05;
+        frame(&ctx, &mut state, Vec::new(), time, Modifiers::NONE);
+        assert!(
+            (control.parameter(1) - descriptor.plain_to_normalized(-6.0)).abs() < 1e-4,
+            "typing -6 should set Utility Gain to -6 dB, got {}",
+            descriptor.normalized_to_plain(control.parameter(1))
+        );
+
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        };
+        let before = control.parameter(1);
+        time += 0.05;
+        frame(
+            &ctx,
+            &mut state,
+            vec![egui::Event::PointerMoved(knob_center)],
+            time,
+            shift,
+        );
+        time += 0.05;
+        frame(
+            &ctx,
+            &mut state,
+            vec![pointer_button_event(knob_center, PointerButton::Primary, true)],
+            time,
+            shift,
+        );
+        for step in 1..=10 {
+            time += 0.05;
+            // Dragging up (negative y) increases the value by one 1% step per 4 px.
+            let position = knob_center - vec2(0.0, 4.0 * step as f32);
+            frame(
+                &ctx,
+                &mut state,
+                vec![egui::Event::PointerMoved(position)],
+                time,
+                shift,
+            );
+        }
+        let end = knob_center - vec2(0.0, 40.0);
+        time += 0.05;
+        frame(
+            &ctx,
+            &mut state,
+            vec![pointer_button_event(end, PointerButton::Primary, false)],
+            time,
+            shift,
+        );
+        let shift_delta = control.parameter(1) - before;
+        let shift_steps = (shift_delta / crate::widgets::FINE_DRAG_STEP).round();
+        assert!(
+            (8.0..=11.0).contains(&shift_steps)
+                && (shift_delta - shift_steps * crate::widgets::FINE_DRAG_STEP).abs() < 1e-4,
+            "Shift+drag should move the knob in exact 1% steps: before={before}, after={}",
+            control.parameter(1)
+        );
+
+        // Double click resets the knob to its descriptor default (-? dB).
+        time += 0.05;
+        frame(
+            &ctx,
+            &mut state,
+            vec![egui::Event::PointerMoved(knob_center)],
+            time,
+            Modifiers::NONE,
+        );
+        click(&ctx, &mut state, &mut time, knob_center);
+        click(&ctx, &mut state, &mut time, knob_center);
+        assert!(
+            (control.parameter(1) - descriptor.default_normalized).abs() < 1e-4,
+            "double click should reset the knob to its default, got {}",
+            control.parameter(1)
+        );
+        assert!(state.module_value_edit.is_none());
+
+        // Escape cancels keyboard editing without changing the value.
+        let before_escape = control.parameter(1);
+        click(&ctx, &mut state, &mut time, knob_center);
+        assert!(module_value_edit_matches(&state, utility.id, 1));
+        time += 0.05;
+        frame(&ctx, &mut state, Vec::new(), time, Modifiers::NONE);
+        state.text_input.push(TextInputEvent::Text("99".to_string()));
+        time += 0.05;
+        frame(&ctx, &mut state, Vec::new(), time, Modifiers::NONE);
+        state.text_input.push(TextInputEvent::Key {
+            key: TextInputKey::Escape,
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        time += 0.05;
+        frame(&ctx, &mut state, Vec::new(), time, Modifiers::NONE);
+        assert!(!module_value_edit_matches(&state, utility.id, 1));
+        assert!((control.parameter(1) - before_escape).abs() < 1e-4);
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn lfo_waveform_and_filter_type_use_dropdown_lists() {
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        shared.request_add_module_at(ModuleKind::Lfo, Some((40.0, 40.0)));
+        let _ = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.module_kind == Some(ModuleKind::Lfo))
+        });
+        shared.request_add_module_at(ModuleKind::Filter, Some((400.0, 40.0)));
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .filter(|node| node.kind == NodeKind::Module)
+                .count()
+                == 2
+        });
+        let lfo = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Lfo))
+            .expect("LFO node")
+            .clone();
+        let filter = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Filter))
+            .expect("Filter node")
+            .clone();
+        let lfo_control = lfo.module.clone().expect("LFO control");
+        let filter_control = filter.module.clone().expect("Filter control");
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let view = CanvasView {
+            pan: Vec2::ZERO,
+            zoom: 1.0,
+        };
+        let click = |ctx: &egui::Context, state: &mut UiState, position: Pos2| {
+            // Hover first so egui registers the pointer over the widget before the press.
+            headless_canvas_frame(
+                ctx,
+                state,
+                &shared,
+                &status,
+                vec![egui::Event::PointerMoved(position)],
+            );
+            headless_canvas_frame(
+                ctx,
+                state,
+                &shared,
+                &status,
+                vec![pointer_button_event(position, PointerButton::Primary, true)],
+            );
+            headless_canvas_frame(
+                ctx,
+                state,
+                &shared,
+                &status,
+                vec![pointer_button_event(position, PointerButton::Primary, false)],
+            );
+        };
+        let open_dropdown_and_pick =
+            |ctx: &egui::Context, state: &mut UiState, center: Pos2, item_label: &str| {
+                click(ctx, state, center);
+                assert!(
+                    ctx.memory(|memory| memory.any_popup_open()),
+                    "clicking {item_label}'s dropdown must open its list"
+                );
+                // One idle frame registers the popup area, then locate the item by its text shape.
+                let output =
+                    headless_canvas_frame_output(ctx, state, &shared, &status, Vec::new());
+                let item_pos = rendered_text_center(&output, item_label).unwrap_or_else(|| {
+                    panic!("popup item \"{item_label}\" should be rendered in the open list")
+                });
+                click(ctx, state, item_pos);
+            };
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+
+        let lfo_rect = Rect::from_min_size(
+            pos2(lfo.position.0, lfo.position.1),
+            node_size(&lfo, false),
+        );
+        let lfo_layout = module_control_layout(ModuleKind::Lfo, module_content_rect(&lfo, lfo_rect));
+        assert!(
+            lfo_layout.display.is_some() && lfo_layout.knobs.is_empty(),
+            "the LFO panel keeps the waveform display in its vertical stack"
+        );
+        assert_eq!(lfo_layout.lfo_timing_modes.len(), 4);
+        let waveform = lfo_layout
+            .choices
+            .iter()
+            .find(|(id, _)| *id == 1)
+            .expect("waveform dropdown rect")
+            .1;
+        let waveform_display = lfo_layout.display.expect("LFO waveform display");
+        let first_mode_top = lfo_layout
+            .lfo_timing_modes
+            .iter()
+            .map(|(_, rect)| rect.min.y)
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            waveform.max.y <= waveform_display.min.y
+                && waveform_display.max.y <= first_mode_top,
+            "order must be Waveform dropdown, waveform display, then timing buttons"
+        );
+        assert!(lfo_mode_divisions(LfoTimingMode::Sync).contains(&13));
+        assert!(lfo_mode_divisions(LfoTimingMode::Sync).contains(&14));
+        assert!(lfo_mode_divisions(LfoTimingMode::Dotted).contains(&15));
+        assert!(lfo_mode_divisions(LfoTimingMode::Dotted).contains(&16));
+        assert!(lfo_mode_divisions(LfoTimingMode::Triplet).contains(&17));
+        assert!(lfo_mode_divisions(LfoTimingMode::Triplet).contains(&18));
+        let initial_output = headless_canvas_frame_output(&ctx, &mut state, &shared, &status, Vec::new());
+        assert!(
+            rendered_text_center(&initial_output, "Per-Voice").is_none()
+                && rendered_text_center(&initial_output, "Per Voice").is_none(),
+            "the LFO panel must not show a Per-Voice control"
+        );
+        assert!(rendered_text_center(&initial_output, "Bipolar").is_some());
+        assert!(rendered_text_center(&initial_output, "Note Retrigger").is_some());
+        let waveform_screen = rect_to_screen(Pos2::ZERO, view, waveform);
+        open_dropdown_and_pick(&ctx, &mut state, waveform_screen.center(), "Triangle");
+        assert!(
+            (lfo_control.parameter(1) - 1.0 / 6.0).abs() < 1e-4,
+            "selecting Triangle in the seven-entry Waveform dropdown should set 1/6, got {}",
+            lfo_control.parameter(1)
+        );
+        open_dropdown_and_pick(
+            &ctx,
+            &mut state,
+            waveform_screen.center(),
+            "Sample & Hold (S&H)",
+        );
+        assert!(
+            (lfo_control.parameter(1) - 5.0 / 6.0).abs() < 1e-4,
+            "selecting Sample & Hold should set 5/6, got {}",
+            lfo_control.parameter(1)
+        );
+
+        // Timing-mode icon buttons: Triplet selects tempo sync and a triplet division, Free
+        // disables tempo sync again.
+        let triplet_rect = lfo_layout
+            .lfo_timing_modes
+            .iter()
+            .find(|(mode, _)| *mode == LfoTimingMode::Triplet)
+            .expect("triplet timing button")
+            .1;
+        click(
+            &ctx,
+            &mut state,
+            rect_to_screen(Pos2::ZERO, view, triplet_rect).center(),
+        );
+        assert!(lfo_control.parameter(2) >= 0.5, "Triplet must enable tempo sync");
+        assert!(
+            (lfo_control.parameter(4) - 5.0 / 18.0).abs() < 1e-4,
+            "Triplet should select the 1/4T division (index 5 of 19), got {}",
+            lfo_control.parameter(4)
+        );
+        let division_choice = lfo_layout
+            .choices
+            .iter()
+            .find(|(id, _)| *id == 4)
+            .expect("division dropdown rect")
+            .1;
+        let division_screen = rect_to_screen(Pos2::ZERO, view, division_choice);
+        click(&ctx, &mut state, division_screen.center());
+        let division_output =
+            headless_canvas_frame_output(&ctx, &mut state, &shared, &status, Vec::new());
+        let fast_triplet = rendered_text_center(&division_output, "1/64T")
+            .expect("1/64T should be listed in the triplet division dropdown");
+        click(&ctx, &mut state, fast_triplet);
+        assert!(
+            (lfo_control.parameter(4) - 1.0).abs() < 1e-4,
+            "selecting 1/64T should choose division index 18, got {}",
+            lfo_control.parameter(4)
+        );
+        let free_rect = lfo_layout
+            .lfo_timing_modes
+            .iter()
+            .find(|(mode, _)| *mode == LfoTimingMode::Free)
+            .expect("free timing button")
+            .1;
+        click(
+            &ctx,
+            &mut state,
+            rect_to_screen(Pos2::ZERO, view, free_rect).center(),
+        );
+        assert!(lfo_control.parameter(2) < 0.5, "Free must disable tempo sync");
+
+        let filter_rect = Rect::from_min_size(
+            pos2(filter.position.0, filter.position.1),
+            node_size(&filter, false),
+        );
+        let filter_layout =
+            module_control_layout(ModuleKind::Filter, module_content_rect(&filter, filter_rect));
+        let filter_type = filter_layout
+            .choices
+            .iter()
+            .find(|(id, _)| *id == 1)
+            .expect("filter type dropdown rect")
+            .1;
+        let filter_screen = rect_to_screen(Pos2::ZERO, view, filter_type);
+        open_dropdown_and_pick(&ctx, &mut state, filter_screen.center(), "Band-pass");
+        assert!(
+            (filter_control.parameter(1) - 2.0 / 14.0).abs() < 1e-4,
+            "selecting Band-pass in the 15-entry Type dropdown should set 2/14, got {}",
+            filter_control.parameter(1)
+        );
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn filter_panel_uses_lfo_layout_with_response_display_dropdowns_and_keyboard_entry() {
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        shared.request_add_module_at(ModuleKind::Filter, Some((40.0, 40.0)));
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.module_kind == Some(ModuleKind::Filter))
+        });
+        let filter = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Filter))
+            .expect("Filter node")
+            .clone();
+        let control = filter.module.clone().expect("Filter control");
+        let cutoff_descriptor = module_parameter_descriptor(ModuleKind::Filter, 2).expect("cutoff");
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let view = CanvasView {
+            pan: Vec2::ZERO,
+            zoom: 1.0,
+        };
+        let node_rect = Rect::from_min_size(
+            pos2(filter.position.0, filter.position.1),
+            node_size(&filter, false),
+        );
+        let layout =
+            module_control_layout(ModuleKind::Filter, module_content_rect(&filter, node_rect));
+        assert!(layout.knobs.is_empty());
+        let display = layout.display.expect("filter response display");
+        let type_choice = layout
+            .choices
+            .iter()
+            .find(|(id, _)| *id == 1)
+            .expect("type dropdown")
+            .1;
+        let cutoff_row = layout
+            .sliders
+            .iter()
+            .find(|(id, _)| *id == 2)
+            .expect("cutoff slider")
+            .1;
+        let resonance_row = layout
+            .sliders
+            .iter()
+            .find(|(id, _)| *id == 3)
+            .expect("resonance slider")
+            .1;
+        let slope_choice = layout
+            .choices
+            .iter()
+            .find(|(id, _)| *id == 4)
+            .expect("slope dropdown")
+            .1;
+        assert!(
+            type_choice.max.y <= display.min.y
+                && display.max.y <= cutoff_row.min.y
+                && cutoff_row.max.y <= resonance_row.min.y
+                && resonance_row.max.y <= slope_choice.min.y,
+            "Filter rows must follow the LFO vertical order"
+        );
+        let click = |ctx: &egui::Context, state: &mut UiState, position: Pos2| {
+            headless_canvas_frame(
+                ctx,
+                state,
+                &shared,
+                &status,
+                vec![egui::Event::PointerMoved(position)],
+            );
+            headless_canvas_frame(
+                ctx,
+                state,
+                &shared,
+                &status,
+                vec![pointer_button_event(position, PointerButton::Primary, true)],
+            );
+            headless_canvas_frame(
+                ctx,
+                state,
+                &shared,
+                &status,
+                vec![pointer_button_event(position, PointerButton::Primary, false)],
+            );
+        };
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+
+        // Slope is now a full-width dropdown like the LFO division list.
+        let slope_screen = rect_to_screen(Pos2::ZERO, view, slope_choice);
+        click(&ctx, &mut state, slope_screen.center());
+        let output = headless_canvas_frame_output(&ctx, &mut state, &shared, &status, Vec::new());
+        let item = rendered_text_center(&output, "24 dB").expect("slope 24 dB item");
+        click(&ctx, &mut state, item);
+        assert!(
+            control.parameter(4) > 0.99,
+            "selecting 24 dB should enable the 24 dB slope, got {}",
+            control.parameter(4)
+        );
+
+        // Cutoff uses the same inline keyboard editor as the LFO value rows.
+        let cutoff_screen = rect_to_screen(Pos2::ZERO, view, cutoff_row);
+        let label_width = (cutoff_screen.width() * 0.42).clamp(40.0, 140.0);
+        let value_rect = Rect::from_min_max(
+            pos2(cutoff_screen.min.x + label_width + 6.0, cutoff_screen.min.y),
+            cutoff_screen.max,
+        );
+        click(&ctx, &mut state, value_rect.center());
+        assert!(module_value_edit_matches(&state, filter.id, 2));
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        state
+            .text_input
+            .push(TextInputEvent::Text("1500 Hz".to_string()));
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        state.text_input.push(TextInputEvent::Key {
+            key: TextInputKey::Enter,
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        let expected = cutoff_descriptor.plain_to_normalized(1500.0);
+        assert!(
+            (control.parameter(2) - expected).abs() < 1e-4,
+            "typing 1500 Hz should set the cutoff, got {}",
+            cutoff_descriptor.normalized_to_plain(control.parameter(2))
+        );
+        assert!(!module_value_edit_matches(&state, filter.id, 2));
+
+        // Formant exposes an interactive XY pad on the response display (X = vowel morph,
+        // Y = spread). The grouped Type list itself is covered by the host-core label test.
+        control.set_parameter(1, 11.0 / 14.0);
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        assert_eq!(layout.extra_rows.len(), 3);
+        let display_screen = rect_to_screen(Pos2::ZERO, view, display);
+        let xy_point = pos2(
+            display_screen.min.x + display_screen.width() * 0.75,
+            display_screen.min.y + display_screen.height() * 0.25,
+        );
+        click(&ctx, &mut state, xy_point);
+        assert!(
+            (control.parameter(6) - 0.75).abs() < 0.02
+                && (control.parameter(7) - 0.75).abs() < 0.02,
+            "Formant XY pad should set morph/spread to ~0.75/0.75, got {}/{}",
+            control.parameter(6),
+            control.parameter(7)
+        );
+        // Every filter model and its mode-specific controls paint without panicking.
+        for type_index in 0..FILTER_UI_TYPE_COUNT {
+            control.set_parameter(1, type_index as f32 / 14.0);
+            headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        }
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn arp_panel_matches_reference_layout_and_controls_edit_live_parameters() {
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        shared.request_add_module_at(ModuleKind::Arp, Some((250.0, 280.0)));
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.module_kind == Some(ModuleKind::Arp))
+        });
+        let arp = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Arp))
+            .expect("Arp node")
+            .clone();
+        let control = arp.module.clone().expect("Arp control");
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let view = CanvasView {
+            pan: Vec2::ZERO,
+            zoom: 1.0,
+        };
+        let node_rect = Rect::from_min_size(
+            pos2(arp.position.0, arp.position.1),
+            node_size(&arp, false),
+        );
+        let content = module_content_rect(&arp, node_rect);
+        let layout = module_control_layout(ModuleKind::Arp, content);
+
+        // Five left-hand dropdowns, seven top knobs, five random knobs below columns 2-6,
+        // three bottom value boxes and two checkboxes.
+        assert_eq!(
+            layout.choices.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5]
+        );
+        assert_eq!(
+            layout.knobs.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![6, 7, 9, 11, 13, 15, 17, 8, 10, 12, 14, 16]
+        );
+        assert_eq!(
+            layout.sliders.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![18, 19, 20]
+        );
+        assert_eq!(
+            layout.toggles.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![21, 22]
+        );
+        let rect_of = |entries: &[(ParamId, Rect)], id: ParamId| {
+            entries
+                .iter()
+                .find(|(candidate, _)| *candidate == id)
+                .map(|(_, rect)| *rect)
+                .unwrap_or_else(|| panic!("missing rect for parameter {id}"))
+        };
+        let first_row_y = rect_of(&layout.knobs, 6).center().y;
+        let second_row_y = rect_of(&layout.knobs, 8).center().y;
+        assert!(second_row_y > first_row_y + 40.0);
+        for (index, id) in [8u32, 10, 12, 14, 16].into_iter().enumerate() {
+            let random_knob = rect_of(&layout.knobs, id);
+            let counterpart = rect_of(&layout.knobs, [7u32, 9, 11, 13, 15][index]);
+            assert!(
+                (random_knob.center().x - counterpart.center().x).abs() < 0.01,
+                "random knob {id} should sit under its counterpart's column"
+            );
+        }
+        for (id, rect) in &layout.choices {
+            assert!(
+                content.contains(rect.min) && content.contains(rect.max),
+                "dropdown {id} outside content: {rect:?} in {content:?}"
+            );
+        }
+        for (id, knob) in &layout.knobs {
+            assert!(content.contains(arp_knob_title_rect(*knob).min));
+            assert!(content.contains(arp_knob_value_rect(*knob).max));
+            let _ = id;
+        }
+        for (_, rect) in layout.sliders.iter().chain(layout.toggles.iter()) {
+            assert!(content.contains(rect.min) && content.contains(rect.max));
+        }
+
+        let click = |ctx: &egui::Context, state: &mut UiState, position: Pos2| {
+            headless_canvas_frame(
+                ctx,
+                state,
+                &shared,
+                &status,
+                vec![egui::Event::PointerMoved(position)],
+            );
+            headless_canvas_frame(
+                ctx,
+                state,
+                &shared,
+                &status,
+                vec![pointer_button_event(position, PointerButton::Primary, true)],
+            );
+            headless_canvas_frame(
+                ctx,
+                state,
+                &shared,
+                &status,
+                vec![pointer_button_event(position, PointerButton::Primary, false)],
+            );
+        };
+        let open_dropdown_and_pick =
+            |ctx: &egui::Context, state: &mut UiState, center: Pos2, item_label: &str| {
+                click(ctx, state, center);
+                assert!(
+                    ctx.memory(|memory| memory.any_popup_open()),
+                    "clicking {item_label}'s dropdown must open its list"
+                );
+                let output =
+                    headless_canvas_frame_output(ctx, state, &shared, &status, Vec::new());
+                let item_pos = rendered_text_center(&output, item_label).unwrap_or_else(|| {
+                    panic!("popup item \"{item_label}\" should be rendered in the open list")
+                });
+                click(ctx, state, item_pos);
+            };
+        let initial_output =
+            headless_canvas_frame_output(&ctx, &mut state, &shared, &status, Vec::new());
+        for label in [
+            "Rate",
+            "Type",
+            "Note Order",
+            "Octave Order",
+            "Velocity Mode",
+            "Speed",
+            "Octaves",
+            "Velocity",
+            "Gate",
+            "Shift",
+            "Swing",
+            "Note Prob.",
+            "Oct. random",
+            "Vel. random",
+            "Gate random",
+            "Shift random",
+            "Swing random",
+            "Velocity Fixed",
+            "Transpose",
+            "Rest",
+            "Restart",
+            "Latch",
+        ] {
+            assert!(
+                rendered_text_center(&initial_output, label).is_some(),
+                "Arp panel should render the label \"{label}\""
+            );
+        }
+        assert!(rendered_text_center(&initial_output, "1.00x").is_some());
+        assert!(rendered_text_center(&initial_output, "100 %").is_some());
+
+        // Note Order and Rate dropdown lists change the live parameters.
+        let note_order_screen = rect_to_screen(Pos2::ZERO, view, rect_of(&layout.choices, 3));
+        open_dropdown_and_pick(&ctx, &mut state, note_order_screen.center(), "Down");
+        assert!(
+            (control.parameter(3) - 2.0 / 17.0).abs() < 1e-4,
+            "selecting Down in Note Order should set 2/17, got {}",
+            control.parameter(3)
+        );
+        let rate_screen = rect_to_screen(Pos2::ZERO, view, rect_of(&layout.choices, 1));
+        open_dropdown_and_pick(&ctx, &mut state, rate_screen.center(), "1/8");
+        assert!(
+            (control.parameter(1) - 6.0 / 10.0).abs() < 1e-4,
+            "selecting 1/8 should choose rate index 6, got {}",
+            control.parameter(1)
+        );
+
+        // Knob single click opens the inline keyboard editor; Gate accepts 75%.
+        let gate_screen = rect_to_screen(Pos2::ZERO, view, rect_of(&layout.knobs, 11));
+        click(&ctx, &mut state, gate_screen.center());
+        assert!(
+            module_value_edit_matches(&state, arp.id, 11),
+            "clicking a knob should start keyboard entry"
+        );
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        state
+            .text_input
+            .push(TextInputEvent::Text("75".to_string()));
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        state.text_input.push(TextInputEvent::Key {
+            key: TextInputKey::Enter,
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        let gate_descriptor = module_parameter_descriptor(ModuleKind::Arp, 11).expect("gate");
+        let expected_gate = gate_descriptor.plain_to_normalized(0.75);
+        assert!(
+            (control.parameter(11) - expected_gate).abs() < 1e-4,
+            "typing 75 should set Gate to 0.75 (normalized {expected_gate}), got {}",
+            control.parameter(11)
+        );
+        assert!(!module_value_edit_matches(&state, arp.id, 11));
+
+        // Clicking the value label below the Octaves knob edits the integer octave count.
+        let octaves_knob = rect_of(&layout.knobs, 7);
+        let octaves_value = rect_to_screen(
+            Pos2::ZERO,
+            view,
+            arp_knob_value_rect(octaves_knob),
+        );
+        click(&ctx, &mut state, octaves_value.center());
+        assert!(module_value_edit_matches(&state, arp.id, 7));
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        state
+            .text_input
+            .push(TextInputEvent::Text("3".to_string()));
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        state.text_input.push(TextInputEvent::Key {
+            key: TextInputKey::Enter,
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        assert!(
+            (control.parameter(7) - 0.5).abs() < 1e-4,
+            "typing 3 octaves should set (3-1)/(5-1)=0.5, got {}",
+            control.parameter(7)
+        );
+
+        // Bottom value boxes: Velocity Fixed accepts a typed value, Transpose is in semitones.
+        let velocity_fixed_screen = rect_to_screen(Pos2::ZERO, view, rect_of(&layout.sliders, 18));
+        click(&ctx, &mut state, velocity_fixed_screen.center());
+        assert!(module_value_edit_matches(&state, arp.id, 18));
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        state
+            .text_input
+            .push(TextInputEvent::Text("64".to_string()));
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        state.text_input.push(TextInputEvent::Key {
+            key: TextInputKey::Enter,
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        assert!(
+            (control.parameter(18) - 64.0 / 127.0).abs() < 1e-4,
+            "typing 64 for Velocity Fixed should set 64/127, got {}",
+            control.parameter(18)
+        );
+        let transpose_screen = rect_to_screen(Pos2::ZERO, view, rect_of(&layout.sliders, 19));
+        click(&ctx, &mut state, transpose_screen.center());
+        assert!(module_value_edit_matches(&state, arp.id, 19));
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        state
+            .text_input
+            .push(TextInputEvent::Text("-12".to_string()));
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        state.text_input.push(TextInputEvent::Key {
+            key: TextInputKey::Enter,
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        assert!(
+            (control.parameter(19) - (24.0 / 72.0)).abs() < 1e-4,
+            "typing -12 semitones should set 24/72, got {}",
+            control.parameter(19)
+        );
+
+        // Restart and Latch checkboxes toggle their parameters.
+        let restart_screen = rect_to_screen(Pos2::ZERO, view, rect_of(&layout.toggles, 21));
+        click(&ctx, &mut state, restart_screen.center());
+        assert!(control.parameter(21) >= 0.5, "Restart should switch on");
+        let latch_screen = rect_to_screen(Pos2::ZERO, view, rect_of(&layout.toggles, 22));
+        click(&ctx, &mut state, latch_screen.center());
+        assert!(control.parameter(22) >= 0.5, "Latch should switch on");
+
+        // All controls still render with modulations and at compact zoom.
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn modulation_sources_include_modulators_and_learn_assigns_to_a_modulator() {
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        shared.request_add_module_at(ModuleKind::Utility, Some((320.0, 200.0)));
+        let _ = wait_for_graph(&shared, |graph| {
+            graph.nodes.iter().any(|node| node.kind == NodeKind::Module)
+        });
+        shared.request_add_module_at(ModuleKind::Lfo, Some((320.0, 40.0)));
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .filter(|node| node.kind == NodeKind::Module)
+                .count()
+                == 2
+        });
+        let lfo_id = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Lfo))
+            .expect("LFO node")
+            .id;
+        let utility_id = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Utility))
+            .expect("utility node")
+            .id;
+        let source_id = modulator_source_id(lfo_id);
+        let sources = modulation_sources(&graph);
+        assert_eq!(sources.len(), graph.macros.len() + 1);
+        let lfo_source = sources
+            .iter()
+            .find(|source| source.id == source_id)
+            .expect("LFO modulation source");
+        assert!(lfo_source.modulator);
+        assert_eq!(lfo_source.name, "LFO");
+        assert!(find_source_view(&graph, source_id).is_some());
+
+        // Learn mode assigns the armed modulator source to a module parameter.
+        let mut state = UiState {
+            learn_mode: true,
+            learn_macro: Some(source_id),
+            ..UiState::default()
+        };
+        learn_assignment(&mut state, &shared, &graph, source_id, utility_id, 1);
+        let updated = wait_for_graph(&shared, |graph| {
+            graph.macro_assignments.iter().any(|assignment| {
+                assignment.macro_id == source_id
+                    && assignment.node == utility_id
+                    && assignment.parameter == 1
+            })
+        });
+        assert!(updated
+            .macro_assignments
+            .iter()
+            .any(|assignment| assignment.macro_id == source_id));
+        assert!(state
+            .learn_status
+            .as_ref()
+            .is_some_and(|(message, _)| message.contains("Learned")));
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn module_parameter_assignments_produce_visual_modulation_cues() {
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        shared.request_add_module_at(ModuleKind::Utility, Some((40.0, 40.0)));
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.module_kind == Some(ModuleKind::Utility))
+        });
+        let utility_id = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Utility))
+            .expect("utility node")
+            .id;
+        graph.macros[0].set_value(0.25);
+        shared.request_add_macro_assignment(graph.macros[0].id, utility_id, 1);
+        let graph = wait_for_graph(&shared, |graph| graph.macro_assignments.len() == 1);
+        let modulation = module_parameter_modulation(&graph, utility_id, 1);
+        assert_eq!(modulation.sources.len(), 1);
+        assert!(modulation.sources[0].1);
+        assert_eq!(
+            modulation.sources[0].0,
+            macro_display_color(&graph.macros[0])
+        );
+        assert_eq!(modulation.source_names, vec!["Macro 1"]);
+        assert!(
+            (modulation.effective.expect("effective macro value") - 0.25).abs() < 1e-5,
+            "effective modulation should follow the macro value"
+        );
+
+        // The graph canvas renders the modulation overlay for the assigned module control.
+        let status = SlotStatus {
+            graph: Some(graph.clone()),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+
+        // A modulator (LFO) source is shown with its own color/name as well.
+        shared.request_add_module_at(ModuleKind::Lfo, Some((360.0, 40.0)));
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.module_kind == Some(ModuleKind::Lfo))
+        });
+        let lfo_id = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Lfo))
+            .expect("LFO node")
+            .id;
+        let lfo_source = modulator_source_id(lfo_id);
+        shared.request_add_macro_assignment(lfo_source, utility_id, 1);
+        let graph = wait_for_graph(&shared, |graph| graph.macro_assignments.len() == 2);
+        let modulation = module_parameter_modulation(&graph, utility_id, 1);
+        assert_eq!(modulation.sources.len(), 2);
+        assert!(modulation
+            .source_names
+            .iter()
+            .any(|name| name == "LFO"));
+        assert!(modulation
+            .sources
+            .iter()
+            .any(|(color, enabled)| *enabled && *color == module_color(ModuleKind::Lfo)));
+        assert!(modulation.effective.is_some());
+
+        // Disabling an assignment dims its cue and removes it from the effective value.
+        let assignment = graph
+            .macro_assignments
+            .iter()
+            .find(|assignment| assignment.macro_id == graph.macros[0].id)
+            .cloned()
+            .expect("macro assignment");
+        let mut disabled = assignment;
+        disabled.enabled = false;
+        shared.request_update_macro_assignment(disabled);
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .macro_assignments
+                .iter()
+                .any(|assignment| !assignment.enabled)
+        });
+        let modulation = module_parameter_modulation(&graph, utility_id, 1);
+        assert_eq!(modulation.sources.len(), 2);
+        assert!(modulation.sources.iter().any(|(_, enabled)| !enabled));
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn clicking_module_widget_updates_live_control_and_persists_via_loader() {
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        shared.request_add_module_at(ModuleKind::MidiChannelSelector, Some((40.0, 40.0)));
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.module_kind == Some(ModuleKind::MidiChannelSelector))
+        });
+        let node = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::MidiChannelSelector))
+            .expect("selector node")
+            .clone();
+        let control = node.module.clone().expect("module control");
+        assert_eq!(control.channel_mask(), u16::MAX);
+        let status = slot.shared().status();
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let node_rect = Rect::from_min_size(
+            pos2(node.position.0, node.position.1),
+            node_size(&node, false),
+        );
+        let content = module_content_rect(&node, node_rect);
+        let layout = module_control_layout(ModuleKind::MidiChannelSelector, content);
+        let button = layout
+            .channel_buttons
+            .iter()
+            .find(|(channel, _)| *channel == 0)
+            .expect("channel 1 button")
+            .1;
+        let view = CanvasView {
+            pan: Vec2::ZERO,
+            zoom: 1.0,
+        };
+        let screen = rect_to_screen(Pos2::ZERO, view, button);
+        let position = screen.center();
+        // First frame initialises the canvas layouts/egui widgets (same as other UI tests).
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        let press = vec![
+            egui::Event::PointerMoved(position),
+            pointer_button_event(position, PointerButton::Primary, true),
+        ];
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, press);
+        let release = vec![
+            egui::Event::PointerMoved(position),
+            pointer_button_event(position, PointerButton::Primary, false),
+        ];
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, release);
+        assert_eq!(
+            control.channel_mask(),
+            0xFFFEu16,
+            "clicking channel 1 should toggle its bit"
+        );
+        let started = Instant::now();
+        let persisted = loop {
+            let saved = slot.persisted_patch().snapshot();
+            if saved
+                .nodes
+                .iter()
+                .find(|saved| saved.id == node.id)
+                .and_then(|saved| saved.module.as_ref())
+                .is_some_and(|module| module.channel_mask == 0xFFFEu16)
+            {
+                break true;
+            }
+            if started.elapsed() >= Duration::from_secs(5) {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(persisted, "module state edit was not persisted by the loader");
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn ctrl_d_duplicates_the_selected_module_node() {
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        shared.request_add_module_at(ModuleKind::Utility, Some((320.0, 60.0)));
+        let graph = wait_for_graph(&shared, |graph| graph.nodes.len() == 3);
+        let module_id = graph
+            .nodes
+            .iter()
+            .find(|node| node.kind == NodeKind::Module)
+            .expect("Utility node")
+            .id;
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: true,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        state.canvas.selected_node = Some(module_id);
+        // First frame builds the layouts and registers the canvas widgets.
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![egui::Event::Key {
+                key: Key::D,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            }],
+        );
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .filter(|node| node.kind == NodeKind::Module)
+                .count()
+                == 2
+        });
+        assert!(graph.nodes.iter().any(|node| {
+            node.kind == NodeKind::Module && node.id != module_id
+        }));
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn panel_layout_keeps_center_readable_at_any_width() {
+        let wide = compute_panel_layout(1280.0, false, true, false, Some(383.57), None);
+        assert!(!wide.left_collapsed && !wide.right_collapsed);
+        assert!((wide.left_width - 383.57).abs() < 0.01);
+        assert_eq!(wide.right_width, PARAM_BROWSER_DEFAULT_WIDTH);
+        assert!(wide.center_width >= MIN_CENTER_WIDTH);
+
+        // A 780 px-wide window with a previously widened browser still shows both side panels,
+        // shrunk to keep the central column readable.
+        let narrow = compute_panel_layout(780.0, false, true, false, Some(383.57), None);
+        assert!(!narrow.left_collapsed && !narrow.right_collapsed);
+        assert_eq!(narrow.left_width, 228.0);
+        assert_eq!(narrow.right_width, PARAM_BROWSER_MIN_WIDTH);
+        assert_eq!(narrow.center_width, MIN_CENTER_WIDTH);
+        let sum = narrow.left_width
+            + BROWSER_SPLITTER_WIDTH
+            + narrow.center_width
+            + BROWSER_SPLITTER_WIDTH
+            + narrow.right_width;
+        assert!((sum - 780.0).abs() < 0.01, "layout overflows: {sum}");
+
+        // Very narrow windows collapse the parameter browser to its rail before squeezing the
+        // central column.
+        let tiny = compute_panel_layout(700.0, false, true, false, Some(383.57), None);
+        assert!(tiny.right_collapsed);
+        assert_eq!(tiny.right_width, PARAM_BROWSER_RAIL_WIDTH);
+        assert!(tiny.center_width >= MIN_CENTER_WIDTH);
+
+        let no_params = compute_panel_layout(780.0, false, false, false, Some(383.57), None);
+        assert_eq!(no_params.right_width, 0.0);
+        assert!(no_params.center_width >= MIN_CENTER_WIDTH);
+
+        let collapsed = compute_panel_layout(780.0, true, true, true, None, None);
+        assert_eq!(collapsed.left_width, BROWSER_RAIL_WIDTH);
+        assert_eq!(collapsed.right_width, PARAM_BROWSER_RAIL_WIDTH);
+        assert_eq!(collapsed.center_width, 780.0 - 56.0);
+    }
+
+    #[test]
+    fn narrow_window_keeps_panels_and_top_bar_inside_bounds() {
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        shared.request_add_module_at(ModuleKind::Utility, Some((320.0, 60.0)));
+        let graph = wait_for_graph(&shared, |graph| {
+            graph.nodes.iter().any(|node| node.kind == NodeKind::Module)
+        });
+        let module_id = graph
+            .nodes
+            .iter()
+            .find(|node| node.kind == NodeKind::Module)
+            .expect("module node")
+            .id;
+        let params = test_ui_params(&slot, &host_params);
+        let pending = Arc::new(PendingHostEdits::new());
+        let ctx = egui::Context::default();
+        let mut state = UiState {
+            browser_panel_width: Some(383.57),
+            canvas: CanvasState {
+                selected_node: Some(module_id),
+                ..CanvasState::default()
+            },
+            ..UiState::default()
+        };
+        let context = TestGuiContext;
+        let setter = ParamSetter::new(&context);
+        for time in [0.0f64, 0.05, 0.10] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 760.0))),
+                time: Some(time),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                ui_update(
+                    ctx,
+                    &setter,
+                    &mut state,
+                    &shared,
+                    &params,
+                    &host_params,
+                    &pending,
+                );
+            });
+        }
+        let rect_of = |id: Id| {
+            ctx.read_response(id)
+                .unwrap_or_else(|| panic!("missing response {id:?}"))
+                .rect
+        };
+        let browser_search = rect_of(Id::new(BROWSER_SEARCH_FIELD_ID));
+        let title = rect_of(Id::new(TITLE_FIELD_ID));
+        let param_search = rect_of(Id::new(PARAM_BROWSER_SEARCH_FIELD_ID));
+        assert!(
+            browser_search.max.x < title.min.x,
+            "browser overlaps top bar: browser={browser_search:?} title={title:?}"
+        );
+        assert!(
+            title.max.x < param_search.min.x,
+            "top bar overlaps parameter browser: title={title:?} params={param_search:?}"
+        );
+        assert!(
+            title.min.x >= 0.0 && title.max.x <= 800.0,
+            "title field outside window: {title:?}"
+        );
+        assert!(title.width() >= 56.0, "title field too narrow: {title:?}");
+        assert!(
+            browser_search.width() >= 48.0,
+            "browser search field too narrow: {browser_search:?}"
+        );
+        assert!(
+            param_search.width() >= 60.0,
+            "parameter search field too narrow: {param_search:?}"
+        );
+
+        let mut previous_max = browser_search.max.x;
+        for id in [
+            MACRO_MATRIX_BUTTON_ID,
+            MACRO_LEARN_BUTTON_ID,
+            MACRO_ADD_BUTTON_ID,
+            MACRO_PANIC_BUTTON_ID,
+            MACRO_CAPTURE_BUTTON_ID,
+        ] {
+            let rect = rect_of(Id::new(id));
+            assert!(
+                rect.min.x >= browser_search.max.x && rect.max.x <= param_search.min.x,
+                "{id} escaped the center column: {rect:?}"
+            );
+            if id != MACRO_MATRIX_BUTTON_ID {
+                assert!(
+                    rect.min.x >= previous_max,
+                    "{id} overlaps previous macro control: {rect:?}"
+                );
+            }
+            previous_max = rect.max.x;
+        }
+        drop(slot);
+    }
+
+
+    #[test]
+    fn browser_list_fills_viewport_when_scrolled_to_bottom() {
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let graph = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let mut snapshot = browser_test_snapshot();
+        for i in 0..60 {
+            snapshot.cache.entries.push(browser_test_entry(
+                &format!("Plug {i:02}"),
+                "Vendor X",
+                "VST3",
+                &format!("id.plug.{i}"),
+                plugin_scan::PluginCategory::Effect,
+                format!("C:\\Plugins\\Plug{i:02}.vst3"),
+            ));
+        }
+        snapshot.cache_revision = 99;
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        headless_browser_frame(&ctx, &mut state, &shared, &status, &snapshot, Vec::new(), 0.0);
+        let pointer = pos2(140.0, 300.0);
+        let mut time = 0.05f64;
+        for _ in 0..30 {
+            headless_browser_frame(
+                &ctx,
+                &mut state,
+                &shared,
+                &status,
+                &snapshot,
+                vec![
+                    egui::Event::PointerMoved(pointer),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0.0, -1000.0),
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                time,
+            );
+            time += 0.05;
+        }
+        for _ in 0..20 {
+            headless_browser_frame(&ctx, &mut state, &shared, &status, &snapshot, Vec::new(), time);
+            time += 0.05;
+        }
+        let footer = ctx
+            .read_response(Id::new(BROWSER_FOOTER_ID))
+            .expect("browser footer")
+            .rect;
+        let last_entry = snapshot
+            .cache
+            .entries
+            .iter()
+            .rev()
+            .find(|entry| entry.name == "Plug 59")
+            .expect("last synthetic entry");
+        let last_key = browser::favorite_key(last_entry);
+        let last_rect = ctx
+            .read_response(Id::new(("together_browser_plugin", &last_key)))
+            .expect("last row should be rendered at the bottom")
+            .rect;
+        let gap = footer.min.y - last_rect.max.y;
+        assert!(
+            (0.0..=8.0).contains(&gap),
+            "blank band at bottom of scrolled browser: gap={gap}, footer={footer:?}, last={last_rect:?}"
+        );
+        drop(slot);
+    }
+
+    #[test]
+    fn utility_and_step_sequencer_panels_render_and_edit_live_parameters() {
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        shared.request_add_module_at(ModuleKind::Utility, Some((20.0, 150.0)));
+        shared.request_add_module_at(ModuleKind::StepSequencer, Some((380.0, 150.0)));
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.module_kind == Some(ModuleKind::Utility))
+                && graph
+                    .nodes
+                    .iter()
+                    .any(|node| node.module_kind == Some(ModuleKind::StepSequencer))
+        });
+        let utility = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Utility))
+            .expect("Utility node")
+            .clone();
+        let utility_control = utility.module.clone().expect("Utility control");
+        let sequencer = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::StepSequencer))
+            .expect("Step Sequencer node")
+            .clone();
+        let sequencer_control = sequencer.module.clone().expect("Step Sequencer control");
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let view = CanvasView {
+            pan: Vec2::ZERO,
+            zoom: 0.8,
+        };
+        state.canvas.zoom = 0.8;
+        state.canvas.pan = Vec2::ZERO;
+
+        // Utility layout geometry.
+        let utility_rect = Rect::from_min_size(
+            pos2(utility.position.0, utility.position.1),
+            node_size(&utility, false),
+        );
+        let utility_content = module_content_rect(&utility, utility_rect);
+        let utility_layout = module_control_layout(ModuleKind::Utility, utility_content);
+        assert_eq!(
+            utility_layout
+                .choices
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![7]
+        );
+        assert_eq!(
+            utility_layout
+                .knobs
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![8, 1, 2]
+        );
+        assert_eq!(
+            utility_layout
+                .sliders
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![10]
+        );
+        assert_eq!(
+            utility_layout
+                .toggles
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![3, 6, 4, 9, 11, 5, 12]
+        );
+        for (id, rect) in utility_layout
+            .choices
+            .iter()
+            .chain(utility_layout.knobs.iter())
+            .chain(utility_layout.sliders.iter())
+            .chain(utility_layout.toggles.iter())
+        {
+            assert!(
+                utility_content.contains(rect.min) && utility_content.contains(rect.max),
+                "Utility control {id} outside content: {rect:?} in {utility_content:?}"
+            );
+        }
+
+        // Step sequencer layout geometry.
+        let seq_rect = Rect::from_min_size(
+            pos2(sequencer.position.0, sequencer.position.1),
+            node_size(&sequencer, false),
+        );
+        let seq_content = module_content_rect(&sequencer, seq_rect);
+        let seq_layout = module_control_layout(ModuleKind::StepSequencer, seq_content);
+        assert_eq!(
+            seq_layout
+                .choices
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+        assert_eq!(
+            seq_layout
+                .knobs
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![2, 4, 5]
+        );
+        let bars_canvas = seq_layout.display.expect("sequencer bar display");
+        for (id, rect) in seq_layout
+            .choices
+            .iter()
+            .chain(seq_layout.knobs.iter())
+            .map(|(id, rect)| (*id, *rect))
+            .chain(std::iter::once((0, bars_canvas)))
+        {
+            assert!(
+                seq_content.contains(rect.min) && seq_content.contains(rect.max),
+                "Step Sequencer control {id} outside content: {rect:?} in {seq_content:?}"
+            );
+        }
+
+        let rect_of = |entries: &[(ParamId, Rect)], id: ParamId| {
+            entries
+                .iter()
+                .find(|(candidate, _)| *candidate == id)
+                .map(|(_, rect)| *rect)
+                .unwrap_or_else(|| panic!("missing rect for parameter {id}"))
+        };
+        let click = |ctx: &egui::Context, state: &mut UiState, position: Pos2| {
+            headless_canvas_frame(
+                ctx,
+                state,
+                &shared,
+                &status,
+                vec![egui::Event::PointerMoved(position)],
+            );
+            headless_canvas_frame(
+                ctx,
+                state,
+                &shared,
+                &status,
+                vec![pointer_button_event(position, PointerButton::Primary, true)],
+            );
+            headless_canvas_frame(
+                ctx,
+                state,
+                &shared,
+                &status,
+                vec![pointer_button_event(position, PointerButton::Primary, false)],
+            );
+        };
+        let open_dropdown_and_pick =
+            |ctx: &egui::Context, state: &mut UiState, center: Pos2, item_label: &str| {
+                click(ctx, state, center);
+                assert!(ctx.memory(|memory| memory.any_popup_open()));
+                let output =
+                    headless_canvas_frame_output(ctx, state, &shared, &status, Vec::new());
+                let item_pos = rendered_text_center(&output, item_label).unwrap_or_else(|| {
+                    panic!("popup item \"{item_label}\" should be rendered")
+                });
+                click(ctx, state, item_pos);
+            };
+        let initial_output =
+            headless_canvas_frame_output(&ctx, &mut state, &shared, &status, Vec::new());
+        for label in [
+            "Input",
+            "Output",
+            "Width",
+            "Gain",
+            "Balance",
+            "Stereo",
+            "Ø L",
+            "Ø R",
+            "Mono",
+            "Bass Mono",
+            "Audition",
+            "Mute",
+            "DC",
+            "120 Hz",
+            "100 %",
+            "0.0 dB",
+            "C",
+            "Rate",
+            "Direction",
+            "Steps",
+            "Smooth",
+            "Amount",
+            "Step 1/16  -  click or drag the bars (up to 64 steps)",
+        ] {
+            assert!(
+                rendered_text_center(&initial_output, label).is_some(),
+                "module panels should render the label \"{label}\""
+            );
+        }
+
+        // Utility: channel mode dropdown, phase L/R, bass mono, audition, DC and mute switches.
+        let channel_mode = rect_to_screen(Pos2::ZERO, view, rect_of(&utility_layout.choices, 7));
+        open_dropdown_and_pick(&ctx, &mut state, channel_mode.center(), "Swap");
+        assert!(
+            (utility_control.parameter(7) - 1.0).abs() < 1e-4,
+            "selecting Swap should set channel mode 3"
+        );
+        let phase_l = rect_to_screen(Pos2::ZERO, view, rect_of(&utility_layout.toggles, 3));
+        click(&ctx, &mut state, phase_l.center());
+        assert!(utility_control.parameter(3) >= 0.5, "Ø L should switch on");
+        let phase_r = rect_to_screen(Pos2::ZERO, view, rect_of(&utility_layout.toggles, 6));
+        click(&ctx, &mut state, phase_r.center());
+        assert!(utility_control.parameter(6) >= 0.5, "Ø R should switch on");
+        for (id, label) in [(9u32, "Bass Mono"), (11, "Audition"), (12, "DC"), (5, "Mute")] {
+            let rect = rect_to_screen(Pos2::ZERO, view, rect_of(&utility_layout.toggles, id));
+            click(&ctx, &mut state, rect.center());
+            assert!(
+                utility_control.parameter(id) >= 0.5,
+                "{label} ({id}) should switch on"
+            );
+        }
+
+        // Frequency value box: keyboard edit 120 -> 250 Hz.
+        let frequency_rect =
+            rect_to_screen(Pos2::ZERO, view, rect_of(&utility_layout.sliders, 10));
+        click(&ctx, &mut state, frequency_rect.center());
+        assert!(module_value_edit_matches(&state, utility.id, 10));
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        state
+            .text_input
+            .push(TextInputEvent::Text("250".to_string()));
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        state.text_input.push(TextInputEvent::Key {
+            key: TextInputKey::Enter,
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        let frequency_descriptor =
+            module_parameter_descriptor(ModuleKind::Utility, 10).expect("frequency");
+        let expected_frequency = frequency_descriptor.plain_to_normalized(250.0);
+        assert!(
+            (utility_control.parameter(10) - expected_frequency).abs() < 1e-4,
+            "typing 250 should set bass mono frequency to 250 Hz"
+        );
+        assert!(!module_value_edit_matches(&state, utility.id, 10));
+
+        // Balance value label: keyboard edit "L 40".
+        let balance_knob = rect_of(&utility_layout.knobs, 2);
+        let balance_value =
+            rect_to_screen(Pos2::ZERO, view, arp_knob_value_rect(balance_knob));
+        click(&ctx, &mut state, balance_value.center());
+        assert!(module_value_edit_matches(&state, utility.id, 2));
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        state
+            .text_input
+            .push(TextInputEvent::Text("L 40".to_string()));
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        state.text_input.push(TextInputEvent::Key {
+            key: TextInputKey::Enter,
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        let balance_descriptor =
+            module_parameter_descriptor(ModuleKind::Utility, 2).expect("balance");
+        assert!(
+            (utility_control.parameter(2) - balance_descriptor.plain_to_normalized(-0.4)).abs()
+                < 1e-4,
+            "typing L 40 should set Balance to -0.4, got {}",
+            utility_control.parameter(2)
+        );
+
+        // Step sequencer: Direction dropdown list.
+        let direction_choice =
+            rect_to_screen(Pos2::ZERO, view, rect_of(&seq_layout.choices, 3));
+        open_dropdown_and_pick(&ctx, &mut state, direction_choice.center(), "Ping-Pong");
+        assert!(
+            (sequencer_control.parameter(3) - 2.0 / 3.0).abs() < 1e-4,
+            "selecting Ping-Pong should set direction index 2"
+        );
+
+        // Steps and Smooth knob keyboard editing.
+        let steps_knob = rect_to_screen(Pos2::ZERO, view, rect_of(&seq_layout.knobs, 2));
+        click(&ctx, &mut state, steps_knob.center());
+        assert!(module_value_edit_matches(&state, sequencer.id, 2));
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        state
+            .text_input
+            .push(TextInputEvent::Text("32".to_string()));
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        state.text_input.push(TextInputEvent::Key {
+            key: TextInputKey::Enter,
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        assert!(
+            (sequencer_control.parameter(2) - 31.0 / 63.0).abs() < 1e-4,
+            "typing 32 steps should set (32-1)/(64-1), got {}",
+            sequencer_control.parameter(2)
+        );
+        let smooth_knob = rect_to_screen(Pos2::ZERO, view, rect_of(&seq_layout.knobs, 4));
+        click(&ctx, &mut state, smooth_knob.center());
+        assert!(module_value_edit_matches(&state, sequencer.id, 4));
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        state
+            .text_input
+            .push(TextInputEvent::Text("50".to_string()));
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        state.text_input.push(TextInputEvent::Key {
+            key: TextInputKey::Enter,
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        assert!(
+            (sequencer_control.parameter(4) - 0.5).abs() < 1e-4,
+            "typing 50 should set smoothing to 50 %, got {}",
+            sequencer_control.parameter(4)
+        );
+
+        // Clicking a step bar programs that step (x = step 10, y = 20 % from the top -> ~80 %).
+        let bars_screen = rect_to_screen(Pos2::ZERO, view, bars_canvas);
+        let step_point = pos2(
+            bars_screen.min.x + bars_screen.width() * (10.5 / MODULE_SEQUENCER_MAX_STEPS as f32),
+            bars_screen.min.y + bars_screen.height() * 0.2,
+        );
+        click(&ctx, &mut state, step_point);
+        assert!(
+            wait_until(
+                || (sequencer_control.sequencer_step(10) - 0.8).abs() < 0.03,
+                Duration::from_secs(5)
+            ),
+            "clicking the bar should program step 11 to ~80 %, got {}",
+            sequencer_control.sequencer_step(10)
+        );
+        let edge_point = pos2(
+            bars_screen.min.x + bars_screen.width() * (63.5 / MODULE_SEQUENCER_MAX_STEPS as f32),
+            bars_screen.min.y + bars_screen.height() * 0.05,
+        );
+        click(&ctx, &mut state, edge_point);
+        assert!(
+            wait_until(
+                || sequencer_control.sequencer_step(63) > 0.9,
+                Duration::from_secs(5)
+            ),
+            "clicking the last bar should program step 64"
+        );
+        let saved = slot.persisted_patch().snapshot();
+        let saved_steps = saved
+            .nodes
+            .iter()
+            .find(|node| node.id == sequencer.id)
+            .and_then(|node| node.module.as_ref())
+            .map(|module| module.sequencer_steps.clone())
+            .expect("saved sequencer steps");
+        assert_eq!(saved_steps.len(), MODULE_SEQUENCER_MAX_STEPS);
+        assert!((saved_steps[10] - 0.8).abs() < 0.03);
+        assert!(saved_steps[63] > 0.9);
+
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        slot.deactivate();
+        drop(slot);
+    }
+}

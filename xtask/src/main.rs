@@ -1,0 +1,383 @@
+//! Workspace xtask wrapper around nih-plug's bundler.
+//!
+//! `cargo xtask bundle together-plugin ...` builds and bundles:
+//! - the standard instrument variant as VST3 (`target\bundled\AllTogetherPlugin.vst3`) and CLAP
+//!   (`target\bundled\AllTogetherPlugin.clap`);
+//! - the dedicated FX variant as VST3 (`target\bundled\AllTogetherPluginFX.vst3`) and CLAP
+//!   (`target\bundled\AllTogetherPluginFX.clap`), compiled with
+//!   `--no-default-features --features fx-plugin`;
+//! - the standalone executable (`target\bundled\AllTogetherPlugin.exe`, built from the
+//!   `together-standalone` package with nih-plug's standalone wrapper).
+//!
+//! It also builds the out-of-process plugin scanner helper (`together-plugin-scan.exe`) and
+//! copies it inside both VST3 bundles and next to the CLAP files / standalone executable, so the
+//! host can always locate it at runtime.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{bail, Context, Result};
+
+const PLUGIN_PACKAGE: &str = "together-plugin";
+const STANDALONE_PACKAGE: &str = "together-standalone";
+const STANDALONE_BIN_NAME: &str = "AllTogetherPlugin";
+const SCANNER_PACKAGE: &str = "plugin-scan";
+const SCANNER_EXE_NAME: &str = "together-plugin-scan.exe";
+const PLUGIN_LIB_NAME: &str = "together_plugin";
+/// Feature of the `together-plugin` package that exports the `AllTogetherPlugin FX` VST3/CLAP class.
+const FX_FEATURE: &str = "fx-plugin";
+/// File/folder stem of the dedicated FX VST3 bundle and CLAP file.
+const FX_BUNDLE_NAME: &str = "AllTogetherPluginFX";
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let bundles_plugin = bundles_plugin(&args, PLUGIN_PACKAGE);
+    // Build the FX variant first. The standard build below then leaves the standard DLL in
+    // `target/<profile>/together_plugin.dll`, while the FX DLL lives in its own bundle.
+    if bundles_plugin {
+        build_and_copy_fx_bundle(&args)?;
+    }
+    nih_plug_xtask::main_with_args("cargo xtask", args.clone())?;
+    if bundles_plugin {
+        build_and_copy_standalone(&args)?;
+        build_and_copy_scanner(&args)?;
+    }
+    Ok(())
+}
+
+/// Detects `bundle <package>` / `bundle -p <package>` invocations for the host plugin.
+fn bundles_plugin(args: &[String], package: &str) -> bool {
+    if args.first().map(String::as_str) != Some("bundle") {
+        return false;
+    }
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "-p" {
+            if iter.next().map(String::as_str) == Some(package) {
+                return true;
+            }
+        } else if arg == package {
+            return true;
+        } else if arg == "--profile" || arg == "--target" {
+            let _ = iter.next();
+        }
+    }
+    false
+}
+
+/// Reads the human-readable plugin name from `bundler.toml` (`[package] name = "..."`).
+fn bundle_name(package: &str) -> String {
+    let Ok(text) = fs::read_to_string("bundler.toml") else {
+        return package.to_string();
+    };
+    let mut in_section = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_section = &line[1..line.len() - 1] == package;
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("name") {
+            if let Some(value) = rest.trim_start().strip_prefix('=') {
+                let value = value.trim().trim_matches('"').trim_matches('\'');
+                if !value.is_empty() {
+                    return value.to_string();
+                }
+            }
+        }
+    }
+    package.to_string()
+}
+
+/// Build-related flags extracted from the xtask arguments (`--release`, `--profile`, `--target`).
+struct BuildOptions {
+    /// Flags forwarded verbatim to `cargo build`.
+    cargo_flags: Vec<String>,
+    /// Directory inside `target[/<target>]` holding the built artifacts (`debug`, `release`, custom).
+    profile_dir: String,
+    /// Optional cross-compilation target triple.
+    target: Option<String>,
+}
+
+fn build_options(args: &[String]) -> BuildOptions {
+    let mut cargo_flags = Vec::new();
+    let mut profile_dir = "debug".to_string();
+    let mut target: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        match arg {
+            "--release" => {
+                cargo_flags.push(arg.to_string());
+                profile_dir = "release".to_string();
+            }
+            "--profile" => {
+                if let Some(value) = args.get(index + 1) {
+                    cargo_flags.push(arg.to_string());
+                    cargo_flags.push(value.clone());
+                    profile_dir = value.clone();
+                    index += 1;
+                }
+            }
+            "--target" => {
+                if let Some(value) = args.get(index + 1) {
+                    cargo_flags.push(arg.to_string());
+                    cargo_flags.push(value.clone());
+                    target = Some(value.clone());
+                    index += 1;
+                }
+            }
+            value if value.starts_with("--profile=") => {
+                cargo_flags.push(value.to_string());
+                profile_dir = value["--profile=".len()..].to_string();
+            }
+            value if value.starts_with("--target=") => {
+                cargo_flags.push(value.to_string());
+                target = Some(value["--target=".len()..].to_string());
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    BuildOptions {
+        cargo_flags,
+        profile_dir,
+        target,
+    }
+}
+
+fn target_base(workspace_root: &Path, target: Option<&str>) -> PathBuf {
+    let mut base = workspace_root.join("target");
+    if let Some(target) = target {
+        base = base.join(target);
+    }
+    base
+}
+
+fn plugin_library_file_name() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        format!("{PLUGIN_LIB_NAME}.dll")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        format!("lib{PLUGIN_LIB_NAME}.dylib")
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        format!("lib{PLUGIN_LIB_NAME}.so")
+    }
+}
+
+fn fx_bundle_home(workspace_root: &Path) -> PathBuf {
+    workspace_root
+        .join("target")
+        .join("bundled")
+        .join(format!("{FX_BUNDLE_NAME}.vst3"))
+}
+
+fn fx_bundle_library_path(workspace_root: &Path) -> PathBuf {
+    fx_bundle_home(workspace_root)
+        .join("Contents")
+        .join("x86_64-win")
+        .join(format!("{FX_BUNDLE_NAME}.vst3"))
+}
+
+fn fx_clap_path(workspace_root: &Path) -> PathBuf {
+    workspace_root
+        .join("target")
+        .join("bundled")
+        .join(format!("{FX_BUNDLE_NAME}.clap"))
+}
+
+/// Builds `together-plugin` with only the `fx-plugin` feature and creates the dedicated
+/// `AllTogetherPluginFX.vst3` bundle and `AllTogetherPluginFX.clap` file (single FX class, distinct
+/// name, VST3 class ID and CLAP ID).
+fn build_and_copy_fx_bundle(args: &[String]) -> Result<()> {
+    let options = build_options(args);
+    let workspace_root = std::env::current_dir().context("Could not read current directory")?;
+
+    let mut cargo = Command::new("cargo");
+    cargo.args([
+        "build",
+        "-p",
+        PLUGIN_PACKAGE,
+        "--lib",
+        "--no-default-features",
+        "--features",
+        FX_FEATURE,
+    ]);
+    cargo.args(&options.cargo_flags);
+    let status = cargo
+        .status()
+        .context("Could not call cargo to build the FX plugin variant")?;
+    if !status.success() {
+        bail!("Could not build the FX plugin variant ({PLUGIN_PACKAGE} --features {FX_FEATURE})");
+    }
+
+    let built = target_base(&workspace_root, options.target.as_deref())
+        .join(&options.profile_dir)
+        .join(plugin_library_file_name());
+    if !built.is_file() {
+        bail!(
+            "Built FX plugin library not found at '{}'",
+            built.display()
+        );
+    }
+    let destination = fx_bundle_library_path(&workspace_root);
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "Could not create FX VST3 bundle directory '{}'",
+                parent.display()
+            )
+        })?;
+    }
+    fs::copy(&built, &destination).with_context(|| {
+        format!(
+            "Could not copy FX plugin library from '{}' to '{}'",
+            built.display(),
+            destination.display()
+        )
+    })?;
+    let clap_destination = fx_clap_path(&workspace_root);
+    fs::copy(&built, &clap_destination).with_context(|| {
+        format!(
+            "Could not copy FX CLAP plugin from '{}' to '{}'",
+            built.display(),
+            clap_destination.display()
+        )
+    })?;
+    eprintln!(
+        "Created FX VST3 bundle at '{}' and CLAP plugin at '{}'",
+        display_relative(&fx_bundle_home(&workspace_root), &workspace_root),
+        display_relative(&clap_destination, &workspace_root)
+    );
+    Ok(())
+}
+
+fn standalone_exe_file_name() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        format!("{STANDALONE_BIN_NAME}.exe")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        STANDALONE_BIN_NAME.to_string()
+    }
+}
+
+/// Builds the `together-standalone` binary and copies it to `target/bundled/AllTogetherPlugin.exe`.
+fn build_and_copy_standalone(args: &[String]) -> Result<()> {
+    let options = build_options(args);
+    let workspace_root = std::env::current_dir().context("Could not read current directory")?;
+
+    let mut cargo = Command::new("cargo");
+    cargo.args(["build", "-p", STANDALONE_PACKAGE, "--bin", STANDALONE_BIN_NAME]);
+    cargo.args(&options.cargo_flags);
+    let status = cargo
+        .status()
+        .context("Could not call cargo to build the standalone executable")?;
+    if !status.success() {
+        bail!("Could not build the standalone executable ({STANDALONE_PACKAGE})");
+    }
+
+    let built = target_base(&workspace_root, options.target.as_deref())
+        .join(&options.profile_dir)
+        .join(standalone_exe_file_name());
+    if !built.is_file() {
+        bail!(
+            "Built standalone executable not found at '{}'",
+            built.display()
+        );
+    }
+    let bundled_dir = workspace_root.join("target").join("bundled");
+    fs::create_dir_all(&bundled_dir).context("Could not create the bundled directory")?;
+    let destination = bundled_dir.join(format!("{}.exe", bundle_name(PLUGIN_PACKAGE)));
+    fs::copy(&built, &destination).with_context(|| {
+        format!(
+            "Could not copy standalone executable from '{}' to '{}'",
+            built.display(),
+            destination.display()
+        )
+    })?;
+    eprintln!(
+        "Created standalone executable at '{}'",
+        display_relative(&destination, &workspace_root)
+    );
+    Ok(())
+}
+
+fn build_and_copy_scanner(args: &[String]) -> Result<()> {
+    let options = build_options(args);
+    let mut cargo = Command::new("cargo");
+    cargo.args(["build", "-p", SCANNER_PACKAGE, "--bin", "together-plugin-scan"]);
+    cargo.args(&options.cargo_flags);
+    let status = cargo
+        .status()
+        .context("Could not call cargo to build the plugin scanner helper")?;
+    if !status.success() {
+        bail!("Could not build the plugin scanner helper ({SCANNER_PACKAGE})");
+    }
+
+    let workspace_root = std::env::current_dir().context("Could not read current directory")?;
+    let scanner_path = target_base(&workspace_root, options.target.as_deref())
+        .join(&options.profile_dir)
+        .join(SCANNER_EXE_NAME);
+    if !scanner_path.is_file() {
+        bail!(
+            "Built scanner binary not found at '{}'",
+            scanner_path.display()
+        );
+    }
+
+    let name = bundle_name(PLUGIN_PACKAGE);
+    let main_bundle_dir = workspace_root
+        .join("target")
+        .join("bundled")
+        .join(format!("{name}.vst3"))
+        .join("Contents")
+        .join("x86_64-win");
+    let fx_bundle_dir = fx_bundle_library_path(&workspace_root)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    // `target\bundled` also holds the `.clap` files and the standalone executable, which all look
+    // for the scanner next to themselves when installed from this folder.
+    let bundled_dir = workspace_root.join("target").join("bundled");
+    let destinations = vec![main_bundle_dir, fx_bundle_dir, bundled_dir];
+
+    for destination_dir in destinations {
+        if !destination_dir.is_dir() {
+            bail!(
+                "Bundle directory not found at '{}'",
+                destination_dir.display()
+            );
+        }
+        let destination = destination_dir.join(SCANNER_EXE_NAME);
+        fs::copy(&scanner_path, &destination).with_context(|| {
+            format!(
+                "Could not copy scanner helper from '{}' to '{}'",
+                scanner_path.display(),
+                destination.display()
+            )
+        })?;
+        eprintln!(
+            "Copied plugin scanner helper to '{}'",
+            display_relative(&destination, &workspace_root)
+        );
+    }
+    Ok(())
+}
+
+fn display_relative(path: &Path, root: &Path) -> String {
+    path.strip_prefix(root)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .display()
+        .to_string()
+}

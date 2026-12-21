@@ -1,0 +1,42 @@
+[package]
+name = "host-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Format-agnostic plugin hosting core (trait PluginInstance, VST3/CLAP backends, node graph, MIDI)"
+
+[features]
+default = ["vst3"]
+# VST3 hosting backend: raw VST3 COM bindings (MIT OR Apache-2.0) + dynamic library loading (ISC).
+vst3 = ["dep:libloading", "dep:vst3", "editor"]
+# CLAP hosting backend: safe low-level host wrappers (MIT OR Apache-2.0).
+clap = ["dep:clack-host", "dep:clack-extensions", "dep:clap-sys", "editor"]
+# Floating Win32 editor windows and thumbnails (windows crate MIT OR Apache-2.0, image MIT OR Apache-2.0).
+editor = ["dep:windows", "dep:image"]
+
+[dependencies]
+libloading = { version = "0.9.1", optional = true }
+vst3 = { version = "0.3.0", optional = true }
+clack-host = { version = "0.2.0", optional = true }
+clack-extensions = { version = "0.2.0", optional = true, features = [
+    "clack-host",
+    "audio-ports",
+    "gui",
+    "latency",
+    "log",
+    "note-ports",
+    "params",
+    "state",
+] }
+clap-sys = { version = "0.5.0", optional = true }
+windows = { version = "0.44.0", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+image = { version = "0.24.9", optional = true, default-features = false, features = ["png"] }
+# Language enum serialization in persisted plugin settings (MIT OR Apache-2.0).
+serde = { version = "1", features = ["derive"] }

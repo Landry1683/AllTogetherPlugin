@@ -1,0 +1,6 @@
+/target
+**/*.rs.bk
+/tools
+*.log
+.env
+*.md

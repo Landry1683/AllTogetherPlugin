@@ -1,0 +1,24 @@
+[package]
+name = "plugin-scan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Out-of-process VST3/CLAP plugin scanner and JSON cache"
+
+[lib]
+name = "plugin_scan"
+path = "src/lib.rs"
+
+[[bin]]
+name = "together-plugin-scan"
+path = "src/main.rs"
+
+[dependencies]
+host-core = { path = "../host-core", features = ["vst3", "clap"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Suppresses Windows crash dialogs in the scanner child process (MIT OR Apache-2.0).
+windows = { version = "0.44.0", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+] }

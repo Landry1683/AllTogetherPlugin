@@ -1,0 +1,966 @@
+//! Floating native editor windows for hosted plugins (Win32) and window capture.
+//!
+//! In the host plugin, windows are created and serviced on the registered editor host thread
+//! (the loader thread that owns the plugin instances) via [`install_editor_host_thread`] and
+//! [`service_editor_host_thread`], so `createView`/`attached`/painting/message pumping all run
+//! on that single thread. Without an installed host thread (host-core tests/tools), each window
+//! falls back to its own dedicated UI thread with its own message loop. The host UI thread only
+//! drives windows through [`HostedWindow`] (post `WM_CLOSE`, read the `HWND`, BitBlt capture),
+//! and the native view is always attached, resized and detached on the window's owner thread.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::mem::zeroed;
+use std::path::Path;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use crate::i18n::tr;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BitBlt, ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC,
+    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, RGBQUAD,
+    SRCCOPY,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::WindowsAndMessaging::{
+    AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HWND_TOPMOST, LoadCursorW,
+    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW, CS_HREDRAW,
+    CS_OWNDC, CS_VREDRAW, GWLP_USERDATA, HMENU, IDC_ARROW, MSG, PM_REMOVE, SM_CXSCREEN,
+    SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE,
+    WM_CLOSE, WM_CREATE, WM_NCDESTROY, WM_QUIT, WM_SIZE, WNDCLASSW, WS_EX_TOPMOST,
+    WS_OVERLAPPEDWINDOW,
+};
+
+/// Window class and style shared by every hosted editor window (also used by `resizeView`).
+const CLASS_NAME: PCWSTR = windows::core::w!("AllTogetherPluginHostedEditor");
+const WINDOW_STYLE: windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE = WS_OVERLAPPEDWINDOW;
+
+type EditorHostTask = Box<dyn FnOnce() + Send>;
+
+/// Queue of tasks that must run on the thread that owns the plugin instances (the loader thread
+/// in the host plugin). The same thread also pumps Win32 messages for hosted editor windows.
+#[derive(Default)]
+pub(crate) struct EditorHostQueue {
+    tasks: Mutex<VecDeque<EditorHostTask>>,
+}
+
+impl EditorHostQueue {
+    pub(crate) fn push(&self, task: EditorHostTask) {
+        // A poisoned mutex only means a previous UI task panicked; the queue is still usable and
+        // this never runs on the audio thread.
+        let mut tasks = self
+            .tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        tasks.push_back(task);
+    }
+
+    fn drain(&self) -> Vec<EditorHostTask> {
+        let mut tasks = self
+            .tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        tasks.drain(..).collect()
+    }
+}
+
+thread_local! {
+    static EDITOR_HOST_QUEUE: RefCell<Option<Arc<EditorHostQueue>>> = const { RefCell::new(None) };
+    static EDITOR_HOST_OLE_INITIALIZED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn current_editor_host_queue() -> Option<Arc<EditorHostQueue>> {
+    EDITOR_HOST_QUEUE.with(|slot| slot.borrow().clone())
+}
+
+/// Registers the calling thread as the plugin/editor host thread: initializes OLE for native
+/// plugin UIs and installs a task queue polled by [`service_editor_host_thread`]. Call this once
+/// on the thread that loads the hosted plugins (never on the audio thread).
+pub fn install_editor_host_thread() {
+    let queue = Arc::new(EditorHostQueue::default());
+    EDITOR_HOST_QUEUE.with(|slot| {
+        *slot.borrow_mut() = Some(queue);
+    });
+    EDITOR_HOST_OLE_INITIALIZED.with(|initialized| {
+        if !initialized.get() {
+            // SAFETY: OleInitialize accepts a null reserved pointer and initializes OLE in STA
+            // mode on the calling (host GUI) thread; balanced by uninstall_editor_host_thread.
+            let ok = unsafe { OleInitialize(ptr::null()) }.is_ok();
+            initialized.set(ok);
+        }
+    });
+}
+
+/// Services the host thread: runs queued editor open/close tasks and dispatches pending Win32
+/// messages for hosted editor windows. Call regularly from the thread that called
+/// [`install_editor_host_thread`] (never from the audio thread).
+pub fn service_editor_host_thread() {
+    let tasks = current_editor_host_queue()
+        .map(|queue| queue.drain())
+        .unwrap_or_default();
+    for task in tasks {
+        task();
+    }
+    pump_thread_messages();
+}
+
+/// Clears the host thread registration and uninitializes OLE. Call before the host thread exits.
+pub fn uninstall_editor_host_thread() {
+    EDITOR_HOST_QUEUE.with(|slot| {
+        slot.borrow_mut().take();
+    });
+    EDITOR_HOST_OLE_INITIALIZED.with(|initialized| {
+        if initialized.replace(false) {
+            // SAFETY: balanced with the successful OleInitialize call in install.
+            unsafe {
+                OleUninitialize();
+            }
+        }
+    });
+}
+
+/// Dispatches every currently pending Win32 message for the calling thread (non-blocking).
+fn pump_thread_messages() {
+    let mut msg: MSG = unsafe { zeroed() };
+    loop {
+        // SAFETY: `msg` is writable; a null HWND retrieves messages for every window of this
+        // thread.
+        let has_message = unsafe { PeekMessageW(&mut msg, HWND(0), 0, 0, PM_REMOVE) }.as_bool();
+        if !has_message {
+            break;
+        }
+        if msg.message == WM_QUIT {
+            // A plugin must not terminate the host thread's loop; ignore stray WM_QUIT messages.
+            continue;
+        }
+        // SAFETY: `msg` was filled by PeekMessageW.
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// Callback run on the editor thread to create the native view attached to the window.
+pub(crate) type AttachView = Box<
+    dyn FnOnce(isize) -> std::result::Result<Box<dyn WindowView>, String> + Send,
+>;
+
+/// Native view attached to a [`HostedWindow`].
+///
+/// All methods are invoked on the window's own UI thread (inside its message loop), never on the
+/// audio thread.
+pub(crate) trait WindowView: Send {
+    /// The client area changed to `width` x `height` pixels.
+    fn on_resize(&mut self, width: i32, height: i32);
+    /// Detaches the view from the window and releases it.
+    fn detach(self: Box<Self>);
+}
+
+/// A floating Win32 window hosting a plugin view.
+///
+/// In normal plugin hosting the window lives on the plugin/editor host thread (the thread that
+/// also owns the plugin instances and pumps messages via [`service_editor_host_thread`]). This
+/// matches real VST3/CLAP hosts and is required by toolkits such as Qt (AIR Mini Grand). When no
+/// host thread is installed (host-core tests and standalone tools), [`HostedWindow::spawn`]
+/// falls back to a dedicated UI thread with its own message loop.
+pub(crate) struct HostedWindow {
+    /// Raw `HWND` (`0` when closed), shared with the backend's `IPlugFrame` so it can resize.
+    hwnd: Arc<AtomicIsize>,
+    open: Arc<AtomicBool>,
+    error: Arc<Mutex<Option<String>>>,
+    closed: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+    /// Owning thread id when the window lives on an external host GUI thread.
+    host_thread: Option<u32>,
+}
+
+/// Per-window state stored in `GWLP_USERDATA` and freed in `WM_NCDESTROY`.
+struct WindowContext {
+    view: Option<Box<dyn WindowView>>,
+    hwnd_slot: Arc<AtomicIsize>,
+    open_flag: Arc<AtomicBool>,
+    closed: Arc<(Mutex<bool>, Condvar)>,
+    post_quit_on_destroy: bool,
+}
+
+impl HostedWindow {
+    /// Spawns a dedicated editor thread with its own message loop (fallback for tests and tools
+    /// without an installed editor host thread).
+    pub(crate) fn spawn(
+        title: String,
+        width: i32,
+        height: i32,
+        hwnd: Arc<AtomicIsize>,
+        attach: AttachView,
+    ) -> Result<Self, String> {
+        let open = Arc::new(AtomicBool::new(false));
+        let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let closed = Arc::new((Mutex::new(false), Condvar::new()));
+        let thread_hwnd = Arc::clone(&hwnd);
+        let thread_open = Arc::clone(&open);
+        let thread_error = Arc::clone(&error);
+        let thread_closed = Arc::clone(&closed);
+        let thread = std::thread::Builder::new()
+            .name("together-hosted-editor".to_string())
+            .spawn(move || {
+                run_dedicated_window(
+                    title,
+                    width,
+                    height,
+                    attach,
+                    thread_hwnd,
+                    thread_open,
+                    thread_closed,
+                    thread_error,
+                );
+            })
+            .map_err(|err| {
+                crate::tr_fmt!(
+                    "Could not start the editor thread: {err}",
+                    "Impossible de créer le thread de l'interface : {err}"
+                )
+            })?;
+        Ok(Self {
+            hwnd,
+            open,
+            error,
+            closed,
+            thread: Some(thread),
+            host_thread: None,
+        })
+    }
+
+    /// Creates the window, attaches the view and shows it on the **calling thread**, which must
+    /// be the registered editor host thread ([`install_editor_host_thread`]). Its messages are
+    /// dispatched by [`service_editor_host_thread`] on that same thread.
+    pub(crate) fn create_on_host_thread(
+        title: String,
+        width: i32,
+        height: i32,
+        hwnd: Arc<AtomicIsize>,
+        attach: AttachView,
+    ) -> Result<Self, String> {
+        let open = Arc::new(AtomicBool::new(false));
+        let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let closed = Arc::new((Mutex::new(false), Condvar::new()));
+        create_hosted_window(
+            title,
+            width,
+            height,
+            attach,
+            Arc::clone(&hwnd),
+            Arc::clone(&open),
+            Arc::clone(&closed),
+            false,
+        )?;
+        // SAFETY: GetCurrentThreadId has no precondition.
+        let thread_id = unsafe { GetCurrentThreadId() };
+        Ok(Self {
+            hwnd,
+            open,
+            error,
+            closed,
+            thread: None,
+            host_thread: Some(thread_id),
+        })
+    }
+
+    /// Whether the window is created, shown and attached.
+    pub(crate) fn is_open(&self) -> bool {
+        self.open.load(Ordering::Acquire)
+    }
+
+    /// Asks the window to close without waiting for its owner thread.
+    pub(crate) fn close(&self) {
+        let raw = self.hwnd.load(Ordering::Acquire);
+        if raw != 0 {
+            // SAFETY: `raw` was published by the window's owner thread for its live top-level
+            // window. PostMessageW is safe even if the window was destroyed concurrently.
+            unsafe {
+                let _ = PostMessageW(HWND(raw), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    /// Waits until the window is destroyed (view detached and released, `HWND` cleared).
+    pub(crate) fn join(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+            return;
+        }
+        let Some(owner_thread) = self.host_thread else {
+            return;
+        };
+        // SAFETY: GetCurrentThreadId has no precondition.
+        let current_thread = unsafe { GetCurrentThreadId() };
+        loop {
+            {
+                let (lock, _) = &*self.closed;
+                let done = lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if *done {
+                    break;
+                }
+            }
+            if current_thread == owner_thread {
+                // Called on the host GUI thread itself: keep dispatching messages so the posted
+                // WM_CLOSE can be processed (detach view + DestroyWindow).
+                pump_thread_messages();
+                std::thread::sleep(Duration::from_millis(2));
+            } else {
+                let (lock, cvar) = &*self.closed;
+                let done = lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let _ = cvar.wait_timeout(done, Duration::from_millis(100));
+            }
+        }
+    }
+
+    /// Returns and clears the last asynchronous window creation/attachment error.
+    pub(crate) fn take_error(&self) -> Option<String> {
+        self.error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    /// Renders the window's client area to a PNG file at `path`.
+    pub(crate) fn capture(&self, path: &Path) -> Result<(), String> {
+        let raw = self.hwnd.load(Ordering::Acquire);
+        if raw == 0 || !self.is_open() {
+            return Err(tr(
+                "the hosted plugin editor is not open",
+                "l'interface du plugin hébergé n'est pas ouverte",
+            )
+            .into());
+        }
+        capture_window(raw, path)
+    }
+}
+
+impl Drop for HostedWindow {
+    fn drop(&mut self) {
+        self.close();
+        self.join();
+    }
+}
+
+/// Resizes the floating window so that its client area is `width` x `height` pixels.
+///
+/// Called from the backend's `IPlugFrame::resizeView` (on the editor thread); the synchronous
+/// `WM_SIZE` caused by `SetWindowPos` forwards the new client size to the attached view.
+pub(crate) fn resize_window_client(hwnd_raw: isize, width: i32, height: i32) -> bool {
+    let width = width.clamp(1, 16384);
+    let height = height.clamp(1, 16384);
+    // Avoid a redundant synchronous WM_SIZE (and potential onSize/resizeView recursion) when the
+    // client area already has the requested size.
+    let mut client = RECT::default();
+    // SAFETY: `hwnd_raw` is a live window handle and `client` is writable.
+    if unsafe { GetClientRect(HWND(hwnd_raw), &mut client) }.as_bool()
+        && client.right - client.left == width
+        && client.bottom - client.top == height
+    {
+        return true;
+    }
+    let mut outer = RECT {
+        left: 0,
+        top: 0,
+        right: width,
+        bottom: height,
+    };
+    // SAFETY: `outer` is a valid RECT and the style matches the one used at creation.
+    unsafe {
+        let _ = AdjustWindowRectEx(&mut outer, WINDOW_STYLE, false, WINDOW_EX_STYLE(0));
+        let width = (outer.right - outer.left).max(1);
+        let height = (outer.bottom - outer.top).max(1);
+        SetWindowPos(
+            HWND(hwnd_raw),
+            HWND(0),
+            0,
+            0,
+            width,
+            height,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+        .as_bool()
+    }
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_CREATE {
+        // SAFETY: WM_CREATE's lparam points to the CREATESTRUCTW built by CreateWindowExW and
+        // its lpCreateParams field holds the Box<WindowContext> raw pointer passed below.
+        unsafe {
+            let create = &*(lparam.0 as *const CREATESTRUCTW);
+            let context = create.lpCreateParams as isize;
+            if context != 0 {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, context);
+            }
+        }
+        return LRESULT(0);
+    }
+
+    // SAFETY: GWLP_USERDATA holds either 0 or the context pointer installed in WM_CREATE; the
+    // box is owned by the window's thread and freed in WM_NCDESTROY.
+    let context_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowContext;
+    if !context_ptr.is_null() {
+        // SAFETY: only the window's owner thread accesses the context, one message at a time.
+        let context = unsafe { &mut *context_ptr };
+        match msg {
+            WM_SIZE => {
+                if let Some(view) = context.view.as_mut() {
+                    let width = (lparam.0 & 0xffff) as i32;
+                    let height = ((lparam.0 >> 16) & 0xffff) as i32;
+                    view.on_resize(width, height);
+                }
+                return LRESULT(0);
+            }
+            WM_CLOSE => {
+                if let Some(view) = context.view.take() {
+                    view.detach();
+                }
+                // SAFETY: `hwnd` is the live window receiving this message on its owner thread.
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                return LRESULT(0);
+            }
+            WM_NCDESTROY => {
+                if let Some(view) = context.view.take() {
+                    view.detach();
+                }
+                let hwnd_slot = Arc::clone(&context.hwnd_slot);
+                let open_flag = Arc::clone(&context.open_flag);
+                let closed = Arc::clone(&context.closed);
+                let post_quit = context.post_quit_on_destroy;
+                // SAFETY: clears the slot before the context allocation is freed just below.
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                }
+                // SAFETY: context was allocated with Box::into_raw in create_hosted_window and
+                // is freed exactly once here on the window's owner thread.
+                let _ = unsafe { Box::from_raw(context_ptr) };
+                hwnd_slot.store(0, Ordering::Release);
+                open_flag.store(false, Ordering::Release);
+                {
+                    let (lock, cvar) = &*closed;
+                    let mut done = lock
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    *done = true;
+                    cvar.notify_all();
+                }
+                if post_quit {
+                    // SAFETY: PostQuitMessage only posts WM_QUIT to the calling thread's queue.
+                    unsafe {
+                        PostQuitMessage(0);
+                    }
+                }
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+    }
+    // SAFETY: default handling of a valid window message.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn register_class() -> Result<(), String> {
+    static REGISTERED: OnceLock<Result<(), String>> = OnceLock::new();
+    REGISTERED
+        .get_or_init(|| {
+            // SAFETY: GetModuleHandleW(NULL) returns the module handle of the executable.
+            let hinstance = unsafe { GetModuleHandleW(None) }.map_err(|err| {
+                crate::tr_fmt!(
+                    "GetModuleHandleW failed: {err}",
+                    "GetModuleHandleW a échoué : {err}"
+                )
+            })?;
+            // SAFETY: loading a standard system cursor has no precondition.
+            let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+            let class = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW | CS_OWNDC,
+                lpfnWndProc: Some(wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinstance,
+                hIcon: Default::default(),
+                hCursor: cursor,
+                hbrBackground: Default::default(),
+                lpszMenuName: PCWSTR::null(),
+                lpszClassName: CLASS_NAME,
+            };
+            // SAFETY: `class` is a valid WNDCLASSW for the duration of the call and references
+            // static strings / function pointers that live for the whole process.
+            let atom = unsafe { RegisterClassW(&class) };
+            if atom == 0 {
+                return Err(tr("RegisterClassW failed", "RegisterClassW a échoué").into());
+            }
+            Ok(())
+        })
+        .clone()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_hosted_window(
+    title: String,
+    width: i32,
+    height: i32,
+    attach: AttachView,
+    hwnd_slot: Arc<AtomicIsize>,
+    open: Arc<AtomicBool>,
+    closed: Arc<(Mutex<bool>, Condvar)>,
+    post_quit_on_destroy: bool,
+) -> Result<HWND, String> {
+    register_class()?;
+    // SAFETY: GetModuleHandleW(NULL) returns the module handle of the executable.
+    let hinstance = unsafe { GetModuleHandleW(None) }.map_err(|err| {
+        crate::tr_fmt!(
+            "GetModuleHandleW failed: {err}",
+            "GetModuleHandleW a échoué : {err}"
+        )
+    })?;
+    let width = width.clamp(1, 16384);
+    let height = height.clamp(1, 16384);
+    let mut outer = RECT {
+        left: 0,
+        top: 0,
+        right: width,
+        bottom: height,
+    };
+    // Hosted plugin windows stay above every other window (including the DAW and other plugin
+    // editors), so their controls remain reachable while working in the host UI.
+    let ex_style = WS_EX_TOPMOST;
+    // SAFETY: `outer` is a valid RECT.
+    unsafe {
+        let _ = AdjustWindowRectEx(&mut outer, WINDOW_STYLE, false, ex_style);
+    }
+    let outer_width = (outer.right - outer.left).max(1);
+    let outer_height = (outer.bottom - outer.top).max(1);
+    // SAFETY: GetSystemMetrics has no precondition.
+    let screen_width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let screen_height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let x = ((screen_width - outer_width) / 2).max(0);
+    let y = ((screen_height - outer_height) / 2).max(0);
+
+    let context = Box::new(WindowContext {
+        view: None,
+        hwnd_slot: Arc::clone(&hwnd_slot),
+        open_flag: Arc::clone(&open),
+        closed: Arc::clone(&closed),
+        post_quit_on_destroy,
+    });
+    let context_ptr = Box::into_raw(context);
+    let wide_title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+
+    // SAFETY: the class is registered, `wide_title` is NUL-terminated for the call, the
+    // context pointer passed as lpCreateParams stays valid until WM_NCDESTROY frees it, and the
+    // context is only dereferenced on this thread.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            ex_style,
+            CLASS_NAME,
+            PCWSTR(wide_title.as_ptr()),
+            WINDOW_STYLE,
+            x,
+            y,
+            outer_width,
+            outer_height,
+            HWND(0),
+            HMENU(0),
+            hinstance,
+            Some(context_ptr as *const c_void),
+        )
+    };
+    if hwnd.0 == 0 {
+        // SAFETY: CreateWindowExW failed, so the window never took ownership of the context.
+        let _ = unsafe { Box::from_raw(context_ptr) };
+        return Err(tr("CreateWindowExW failed", "CreateWindowExW a échoué").into());
+    }
+    hwnd_slot.store(hwnd.0, Ordering::Release);
+
+    let view = match attach(hwnd.0) {
+        Ok(view) => view,
+        Err(err) => {
+            // SAFETY: `hwnd` is a live window; DestroyWindow runs WM_NCDESTROY which frees the
+            // context.
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            return Err(err);
+        }
+    };
+    // SAFETY: context_ptr is still valid while the window exists on this thread.
+    unsafe {
+        (*context_ptr).view = Some(view);
+    }
+
+    // Report the actual client area to the freshly attached view.
+    let mut client = RECT::default();
+    // SAFETY: `hwnd` is live and `client` is writable.
+    if unsafe { GetClientRect(hwnd, &mut client) }.as_bool() {
+        // SAFETY: context_ptr is valid and the view is attached on this thread.
+        if let Some(view) = unsafe { (*context_ptr).view.as_mut() } {
+            view.on_resize(client.right - client.left, client.bottom - client.top);
+        }
+    }
+    // Show the window but do NOT call UpdateWindow here: UpdateWindow would synchronously
+    // dispatch WM_PAINT before the message loop runs, which hangs plugins whose paint handler
+    // waits for messages/timers (e.g. AIR Mini Grand Qt UI). The paint message is dispatched
+    // normally by the message loop / host message pump.
+    // SAFETY: `hwnd` is a live window created on this thread.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        // Re-assert the topmost z-order after showing (some plugins recreate or reparent their
+        // native window while attaching, which can drop the extended style).
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        let _ = SetForegroundWindow(hwnd);
+    }
+    open.store(true, Ordering::Release);
+    Ok(hwnd)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_dedicated_window(
+    title: String,
+    width: i32,
+    height: i32,
+    attach: AttachView,
+    hwnd_slot: Arc<AtomicIsize>,
+    open: Arc<AtomicBool>,
+    closed: Arc<(Mutex<bool>, Condvar)>,
+    error: Arc<Mutex<Option<String>>>,
+) {
+    // The editor thread hosts native plugin UIs (Win32 child windows, drag-and-drop, menus).
+    // Initialize OLE/COM in STA mode like a regular GUI thread, as most plugins expect
+    // OleInitialize to have been called on their UI thread.
+    // SAFETY: OleInitialize accepts a null reserved pointer and initializes OLE on this thread;
+    // balanced by OleUninitialize below when it succeeded.
+    let ole_initialized = unsafe { OleInitialize(ptr::null()) }.is_ok();
+    let result = (|| -> Result<(), String> {
+        create_hosted_window(
+            title,
+            width,
+            height,
+            attach,
+            Arc::clone(&hwnd_slot),
+            Arc::clone(&open),
+            Arc::clone(&closed),
+            true,
+        )?;
+        let mut msg: MSG = unsafe { zeroed() };
+        loop {
+            // SAFETY: `msg` is writable; a null HWND retrieves messages for every window of
+            // this thread.
+            let status = unsafe { GetMessageW(&mut msg, HWND(0), 0, 0) };
+            if status.0 <= 0 {
+                break;
+            }
+            // SAFETY: `msg` was filled by GetMessageW.
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        // If WM_QUIT arrived without WM_CLOSE, destroy the window cleanly (detach + release).
+        let raw = hwnd_slot.load(Ordering::Acquire);
+        if raw != 0 {
+            // SAFETY: raw is the live window owned by this thread.
+            unsafe {
+                let _ = DestroyWindow(HWND(raw));
+            }
+        }
+        Ok(())
+    })();
+    if ole_initialized {
+        // SAFETY: balanced with the successful OleInitialize call above.
+        unsafe {
+            OleUninitialize();
+        }
+    }
+    if let Err(err) = result {
+        *error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(err);
+        hwnd_slot.store(0, Ordering::Release);
+        open.store(false, Ordering::Release);
+        {
+            let (lock, cvar) = &*closed;
+            let mut done = lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *done = true;
+            cvar.notify_all();
+        }
+    }
+}
+
+/// Whether a captured 32-bit DIB contains at least one non-black pixel.
+fn dib_has_content(bits: *const c_void, byte_len: usize) -> bool {
+    // SAFETY: `bits` points to a DIB section of `byte_len` readable bytes owned by the caller.
+    let source = unsafe { std::slice::from_raw_parts(bits as *const u8, byte_len) };
+    source
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|pixel| pixel[0] != 0 || pixel[1] != 0 || pixel[2] != 0)
+}
+
+fn capture_window(hwnd_raw: isize, path: &Path) -> Result<(), String> {
+    let hwnd = HWND(hwnd_raw);
+    let mut client = RECT::default();
+    // SAFETY: `hwnd` was published by `HostedWindow` for a live window and `client` is writable.
+    if unsafe { GetClientRect(hwnd, &mut client) }.0 == 0 {
+        return Err(tr("GetClientRect failed", "GetClientRect a échoué").into());
+    }
+    let width = client.right - client.left;
+    let height = client.bottom - client.top;
+    if width <= 0 || height <= 0 {
+        return Err(tr("the plugin window is empty", "la fenêtre du plugin est vide").into());
+    }
+
+    // SAFETY: GetDC(NULL) returns a DC for the whole screen (ReleaseDC below).
+    let screen_dc = unsafe { GetDC(HWND(0)) };
+    if screen_dc.is_invalid() {
+        return Err(tr("GetDC failed", "GetDC a échoué").into());
+    }
+    // SAFETY: `screen_dc` is valid.
+    let mem_dc = unsafe { CreateCompatibleDC(screen_dc) };
+    if mem_dc.is_invalid() {
+        // SAFETY: `screen_dc` came from GetDC.
+        unsafe {
+            ReleaseDC(HWND(0), screen_dc);
+        }
+        return Err(tr("CreateCompatibleDC failed", "CreateCompatibleDC a échoué").into());
+    }
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height, // top-down DIB: the first row is the top of the window
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        },
+        bmiColors: [RGBQUAD::default()],
+    };
+    let mut bits: *mut c_void = ptr::null_mut();
+    // SAFETY: `screen_dc` is valid, `bmi` describes a 32-bit top-down RGB DIB and `bits`
+    // receives a pointer to its pixels.
+    let dib = unsafe { CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &mut bits, HANDLE(0), 0) };
+    let dib = match dib {
+        Ok(dib) if !bits.is_null() && !dib.is_invalid() => dib,
+        _ => {
+            // SAFETY: `mem_dc` and `screen_dc` were created above.
+            unsafe {
+                let _ = DeleteDC(mem_dc);
+                ReleaseDC(HWND(0), screen_dc);
+            }
+            return Err(tr("CreateDIBSection failed", "CreateDIBSection a échoué").into());
+        }
+    };
+
+    // SAFETY: `mem_dc` is a valid DC and `dib` a valid bitmap; the previous object is restored.
+    let old = unsafe { SelectObject(mem_dc, dib) };
+    let byte_len = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    // Capture by GDI BitBlt instead of PrintWindow: PrintWindow synchronously sends WM_PRINT to
+    // the plugin's window and can deadlock/hang (reproduced with AIR Mini Grand). BitBlt reads
+    // pixels from the window DC / screen DC without sending messages to the plugin UI thread.
+    let mut captured = false;
+    // SAFETY: `hwnd` is live; the returned DC is released below.
+    let window_dc = unsafe { GetDC(hwnd) };
+    if !window_dc.is_invalid() {
+        // SAFETY: `mem_dc` and `window_dc` are valid DCs, `width`/`height` match the DIB.
+        captured = unsafe { BitBlt(mem_dc, 0, 0, width, height, window_dc, 0, 0, SRCCOPY) }
+            .as_bool();
+        // SAFETY: `window_dc` came from GetDC(hwnd).
+        unsafe {
+            let _ = ReleaseDC(hwnd, window_dc);
+        }
+    }
+    if captured && !dib_has_content(bits, byte_len) {
+        // A window DC can stay black for GPU-composited plugin UIs; try screen pixels below.
+        captured = false;
+    }
+    if !captured {
+        let mut origin = POINT::default();
+        // SAFETY: `hwnd` is live and `origin` is writable for one POINT.
+        if unsafe { ClientToScreen(hwnd, &mut origin) }.as_bool() {
+            // SAFETY: `screen_dc` is valid and `origin` is the client origin in screen pixels.
+            captured = unsafe {
+                BitBlt(
+                    mem_dc,
+                    0,
+                    0,
+                    width,
+                    height,
+                    screen_dc,
+                    origin.x,
+                    origin.y,
+                    SRCCOPY,
+                )
+            }
+            .as_bool();
+        }
+    }
+    if !captured {
+        // SAFETY: restores and releases every GDI object created above.
+        unsafe {
+            let _ = SelectObject(mem_dc, old);
+            let _ = DeleteObject(dib);
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(HWND(0), screen_dc);
+        }
+        return Err(tr(
+            "could not capture the plugin window",
+            "capture de la fenêtre du plugin impossible",
+        )
+        .into());
+    }
+
+    let mut rgba = vec![0u8; byte_len];
+    // SAFETY: the DIB holds `width * height` 32-bit pixels starting at `bits`.
+    let source = unsafe { std::slice::from_raw_parts(bits as *const u8, byte_len) };
+    let (pixels, _) = source.as_chunks::<4>();
+    let (rgba_chunks, _) = rgba.as_chunks_mut::<4>();
+    for (dst, pixel) in rgba_chunks.iter_mut().zip(pixels.iter()) {
+        dst[0] = pixel[2]; // R
+        dst[1] = pixel[1]; // G
+        dst[2] = pixel[0]; // B
+        dst[3] = 255;
+    }
+
+    // SAFETY: restores and releases every GDI object created above.
+    unsafe {
+        let _ = SelectObject(mem_dc, old);
+        let _ = DeleteObject(dib);
+        let _ = DeleteDC(mem_dc);
+        ReleaseDC(HWND(0), screen_dc);
+    }
+
+    let image = image::RgbaImage::from_raw(width as u32, height as u32, rgba)
+        .ok_or_else(|| {
+            tr(
+                "captured image has inconsistent dimensions",
+                "image capturée de taille incohérente",
+            )
+            .to_string()
+        })?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            crate::tr_fmt!(
+                "Could not create '{}': {err}",
+                "Impossible de créer '{}' : {err}",
+                parent.display()
+            )
+        })?;
+    }
+    image.save(path).map_err(|err| {
+        crate::tr_fmt!(
+            "Could not save the capture: {err}",
+            "Enregistrement de la capture impossible : {err}"
+        )
+    })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_can_open_and_close_on_its_thread() {
+        let hwnd = Arc::new(AtomicIsize::new(0));
+        let view = Box::new(TestView { resized: 0 });
+        let attach: AttachView = Box::new(move |raw| {
+            assert_ne!(raw, 0);
+            Ok(view as Box<dyn WindowView>)
+        });
+        let mut window = HostedWindow::spawn(
+            "Test editor".to_string(),
+            320,
+            200,
+            Arc::clone(&hwnd),
+            attach,
+        )
+        .expect("spawn editor window");
+        let start = std::time::Instant::now();
+        while !window.is_open() {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "editor window did not open"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let raw = hwnd.load(Ordering::Acquire);
+        assert_ne!(raw, 0);
+        // The hosted editor window must stay above all other windows.
+        // SAFETY: `raw` is a live window handle published by the window's owner thread.
+        let ex_style = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+                HWND(raw),
+                windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE,
+            )
+        } as u32;
+        assert_ne!(
+            ex_style & WS_EX_TOPMOST.0,
+            0,
+            "hosted editor window is not topmost (ex_style=0x{ex_style:08X})"
+        );
+
+        let capture_path = std::env::temp_dir().join(format!(
+            "together-plugin-capture-test-{}.png",
+            std::process::id()
+        ));
+        window.capture(&capture_path).expect("capture window");
+        assert!(capture_path.exists(), "capture file was not written");
+        let _ = std::fs::remove_file(&capture_path);
+
+        window.close();
+        window.join();
+        assert!(!window.is_open());
+        assert_eq!(hwnd.load(Ordering::Acquire), 0);
+        assert_eq!(window.take_error(), None);
+    }
+
+    struct TestView {
+        resized: i32,
+    }
+
+    impl WindowView for TestView {
+        fn on_resize(&mut self, _width: i32, _height: i32) {
+            self.resized += 1;
+        }
+
+        fn detach(self: Box<Self>) {}
+    }
+}

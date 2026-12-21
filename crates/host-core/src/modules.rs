@@ -1,0 +1,7708 @@
+//! Built-in graph modules: modulators (LFO, ADSR envelope), audio modules (filter, utility) and
+//! MIDI modules (channel selector, splitter, transpose/velocity).
+//!
+//! Every module exposes normalized parameters stored in a lock-free [`ModuleControl`] shared
+//! between the UI/loader thread and the audio thread. The audio-thread `BuiltinModule::process`
+//! methods never allocate, lock, log or panic: all scratch state is fixed-size and preallocated,
+//! and MIDI events are only written into preallocated output buffers (capacity guarded).
+
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
+
+use crate::error::{HostError, Result};
+use crate::graph::NodeId;
+use crate::i18n::{language, tr, Language};
+use crate::instance::{AudioInputBus, AudioOutputBus, ParamId};
+use crate::midi::MidiEvent;
+
+/// Number of rule outputs of the MIDI splitter (plus the optional "reste" output).
+pub const MODULE_SPLITTER_RULE_COUNT: usize = 4;
+/// Total MIDI output ports of the splitter: 4 rule outputs + 1 "reste" output.
+pub const MODULE_SPLITTER_OUTPUT_COUNT: usize = MODULE_SPLITTER_RULE_COUNT + 1;
+/// Maximum number of parameters on a built-in module (fixed on the stack in the audio path).
+pub const MODULE_MAX_PARAMETERS: usize = 24;
+/// Maximum number of programmable steps of the step-sequencer modulator.
+pub const MODULE_SEQUENCER_MAX_STEPS: usize = 64;
+/// Number of MIDI controllers addressable as modulation sources in the matrix.
+pub const MIDI_CC_COUNT: usize = 128;
+/// Number of simultaneous notes tracked by the MIDI splitter for note-off routing.
+const SPLITTER_NOTE_SLOTS: usize = 256;
+/// Capacity of the preallocated MIDI event buffers (matches the graph capacity).
+const MODULE_MIDI_CAPACITY: usize = 512;
+
+/// Source tag stored in `MacroAssignment::macro_id` when the source of a modulation assignment is
+/// a modulator module node instead of a macro. The lower 63 bits hold the [`NodeId`].
+pub const MODULATOR_SOURCE_TAG: u64 = 1u64 << 63;
+/// Source tag stored in `MacroAssignment::macro_id` when the source is an incoming MIDI control
+/// change. The controller number (`0..=127`) is stored in the low seven bits.
+pub const MIDI_CC_SOURCE_TAG: u64 = 1u64 << 62;
+
+/// Builds a modulation source identifier referencing modulator module `node`.
+pub const fn modulator_source_id(node: NodeId) -> u64 {
+    MODULATOR_SOURCE_TAG | node as u64
+}
+
+/// Whether `source_id` references a modulator module node.
+pub const fn is_modulator_source_id(source_id: u64) -> bool {
+    source_id & MODULATOR_SOURCE_TAG != 0
+}
+
+/// Node identifier encoded in a modulator source identifier (`None` for macro sources).
+pub const fn modulator_source_node(source_id: u64) -> Option<NodeId> {
+    if is_modulator_source_id(source_id) {
+        Some((source_id & !MODULATOR_SOURCE_TAG) as NodeId)
+    } else {
+        None
+    }
+}
+
+/// Builds the modulation source identifier of MIDI controller `controller` (`0..=127`).
+pub const fn midi_cc_source_id(controller: u8) -> u64 {
+    MIDI_CC_SOURCE_TAG | (controller as u64 & 0x7F)
+}
+
+/// Whether `source_id` references an incoming MIDI control-change source.
+pub const fn is_midi_cc_source_id(source_id: u64) -> bool {
+    source_id & (MODULATOR_SOURCE_TAG | MIDI_CC_SOURCE_TAG) == MIDI_CC_SOURCE_TAG
+        && source_id & !(MIDI_CC_SOURCE_TAG | 0x7F) == 0
+}
+
+/// MIDI controller number encoded in a MIDI-CC source identifier.
+pub const fn midi_cc_source_controller(source_id: u64) -> Option<u8> {
+    if is_midi_cc_source_id(source_id) {
+        Some((source_id & 0x7F) as u8)
+    } else {
+        None
+    }
+}
+
+/// Kind of a built-in module node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ModuleKind {
+    Lfo,
+    Envelope,
+    StepSequencer,
+    AudioSidechain,
+    Filter,
+    Utility,
+    MidiChannelSelector,
+    MidiSplitter,
+    MidiTransposeVelocity,
+    Arp,
+}
+
+impl ModuleKind {
+    /// All built-in modules in browser display order.
+    pub const ALL: [ModuleKind; 10] = [
+        ModuleKind::Lfo,
+        ModuleKind::Envelope,
+        ModuleKind::StepSequencer,
+        ModuleKind::AudioSidechain,
+        ModuleKind::Filter,
+        ModuleKind::Utility,
+        ModuleKind::MidiChannelSelector,
+        ModuleKind::MidiSplitter,
+        ModuleKind::MidiTransposeVelocity,
+        ModuleKind::Arp,
+    ];
+
+    /// Stable identifier used in saved patches and browser entries.
+    pub const fn id(self) -> &'static str {
+        match self {
+            ModuleKind::Lfo => "lfo",
+            ModuleKind::Envelope => "envelope",
+            ModuleKind::StepSequencer => "step_sequencer",
+            ModuleKind::AudioSidechain => "audio_sidechain",
+            ModuleKind::Filter => "filter",
+            ModuleKind::Utility => "utility",
+            ModuleKind::MidiChannelSelector => "midi_channel_selector",
+            ModuleKind::MidiSplitter => "midi_splitter",
+            ModuleKind::MidiTransposeVelocity => "midi_transpose_velocity",
+            ModuleKind::Arp => "arp",
+        }
+    }
+
+    /// Parses a stable module identifier.
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.id().eq_ignore_ascii_case(id))
+    }
+
+    /// Canonical (English) name used for stored node names and duplicate detection.
+    pub const fn canonical_label(self) -> &'static str {
+        match self {
+            ModuleKind::Lfo => "LFO",
+            ModuleKind::Envelope => "ADSR Envelope",
+            ModuleKind::StepSequencer => "Step Sequencer",
+            ModuleKind::AudioSidechain => "Audio Sidechain",
+            ModuleKind::Filter => "Filter",
+            ModuleKind::Utility => "Utility",
+            ModuleKind::MidiChannelSelector => "MIDI Channel Selector",
+            ModuleKind::MidiSplitter => "MIDI Splitter",
+            ModuleKind::MidiTransposeVelocity => "Transpose / Velocity",
+            ModuleKind::Arp => "Arpeggiator",
+        }
+    }
+
+    /// Localized name for a specific language.
+    pub const fn label_for(self, language: Language) -> &'static str {
+        match (self, language) {
+            (ModuleKind::Lfo, _) => "LFO",
+            (ModuleKind::Envelope, Language::En) => "ADSR Envelope",
+            (ModuleKind::Envelope, Language::Fr) => "Enveloppe ADSR",
+            (ModuleKind::StepSequencer, Language::En) => "Step Sequencer",
+            (ModuleKind::StepSequencer, Language::Fr) => "Séquenceur pas-à-pas",
+            (ModuleKind::AudioSidechain, _) => "Audio Sidechain",
+            (ModuleKind::Filter, Language::En) => "Filter",
+            (ModuleKind::Filter, Language::Fr) => "Filtre",
+            (ModuleKind::Utility, Language::En) => "Utility",
+            (ModuleKind::Utility, Language::Fr) => "Utilitaire",
+            (ModuleKind::MidiChannelSelector, Language::En) => "MIDI Channel Selector",
+            (ModuleKind::MidiChannelSelector, Language::Fr) => "Sélecteur de canal MIDI",
+            (ModuleKind::MidiSplitter, Language::En) => "MIDI Splitter",
+            (ModuleKind::MidiSplitter, Language::Fr) => "Séparateur MIDI",
+            (ModuleKind::MidiTransposeVelocity, Language::En) => "Transpose / Velocity",
+            (ModuleKind::MidiTransposeVelocity, Language::Fr) => "Transposeur / vélocité",
+            (ModuleKind::Arp, Language::En) => "Arpeggiator",
+            (ModuleKind::Arp, Language::Fr) => "Arpégiateur",
+        }
+    }
+
+    /// Human-readable name shown on nodes and in the browser in the active language.
+    pub fn label(self) -> &'static str {
+        self.label_for(language())
+    }
+
+    /// Short description shown in the browser details strip.
+    pub fn description(self) -> &'static str {
+        match self {
+            ModuleKind::Lfo => tr(
+                "Free or tempo-synced LFO modulator, retriggerable per note",
+                "Modulateur LFO libre ou synchronisé au tempo, redéclenchable par note",
+            ),
+            ModuleKind::Envelope => tr(
+                "ADSR envelope triggered by MIDI notes",
+                "Enveloppe ADSR déclenchée par les notes MIDI",
+            ),
+            ModuleKind::StepSequencer => tr(
+                "Tempo-synced step modulator (up to 64 steps) with direction and smoothing",
+                "Modulateur pas-à-pas synchronisé au tempo (jusqu'à 64 pas) avec direction et lissage",
+            ),
+            ModuleKind::AudioSidechain => tr(
+                "Tracks the level of an external or internal audio input and generates modulation",
+                "Suit le niveau d'une entrée audio externe ou interne et génère une modulation",
+            ),
+            ModuleKind::Filter => tr(
+                "Stereo low-pass, high-pass, band-pass or notch filter",
+                "Filtre stéréo passe-bas, passe-haut, passe-bande ou coupe-bande",
+            ),
+            ModuleKind::Utility => tr(
+                "Gain, balance, stereo width, channel mode, phase, mono bass, mute and DC filter",
+                "Gain, balance, largeur stéréo, mode de canal, phase, basses mono, mute et filtre DC",
+            ),
+            ModuleKind::MidiChannelSelector => tr(
+                "Filters MIDI channels or remaps one channel",
+                "Filtre les canaux MIDI ou remappe un canal",
+            ),
+            ModuleKind::MidiSplitter => tr(
+                "Routes MIDI to 4 outputs by notes, velocity, channels and types",
+                "Répartit le MIDI vers 4 sorties selon touches, vélocité, canaux et types",
+            ),
+            ModuleKind::MidiTransposeVelocity => tr(
+                "Semitone/octave transposition, note range and velocity curve",
+                "Transposition demi-tons/octaves, plage de touches et courbe de vélocité",
+            ),
+            ModuleKind::Arp => tr(
+                "Tempo-synced MIDI arpeggiator with note/octave orders, gating and randomization",
+                "Arpégiateur MIDI synchronisé au tempo, ordres de notes/octaves, gate et randomisation",
+            ),
+        }
+    }
+
+    /// Browser category label ("Modulator", "Audio", "MIDI").
+    pub fn category_label(self) -> &'static str {
+        match self {
+            ModuleKind::Lfo | ModuleKind::Envelope | ModuleKind::StepSequencer => {
+                tr("Modulator", "Modulateur")
+            }
+            ModuleKind::AudioSidechain | ModuleKind::Filter | ModuleKind::Utility => "Audio",
+            ModuleKind::MidiChannelSelector
+            | ModuleKind::MidiSplitter
+            | ModuleKind::MidiTransposeVelocity
+            | ModuleKind::Arp => "MIDI",
+        }
+    }
+
+    /// Whether this module produces a modulation source usable in the matrix.
+    pub const fn is_modulator(self) -> bool {
+        matches!(
+            self,
+            ModuleKind::Lfo
+                | ModuleKind::Envelope
+                | ModuleKind::StepSequencer
+                | ModuleKind::AudioSidechain
+        )
+    }
+
+    /// Static port layout of this module kind.
+    pub const fn ports(self) -> ModulePorts {
+        const NONE: &[usize] = &[];
+        const STEREO: &[usize] = &[2];
+        match self {
+            ModuleKind::Lfo | ModuleKind::Envelope => ModulePorts {
+                audio_inputs: NONE,
+                audio_outputs: NONE,
+                midi_inputs: 1,
+                midi_outputs: 0,
+            },
+            ModuleKind::StepSequencer => ModulePorts {
+                audio_inputs: NONE,
+                audio_outputs: NONE,
+                midi_inputs: 0,
+                midi_outputs: 0,
+            },
+            ModuleKind::AudioSidechain => ModulePorts {
+                audio_inputs: STEREO,
+                audio_outputs: NONE,
+                midi_inputs: 0,
+                midi_outputs: 0,
+            },
+            ModuleKind::Filter | ModuleKind::Utility => ModulePorts {
+                audio_inputs: STEREO,
+                audio_outputs: STEREO,
+                midi_inputs: 0,
+                midi_outputs: 0,
+            },
+            ModuleKind::MidiChannelSelector
+            | ModuleKind::MidiTransposeVelocity
+            | ModuleKind::Arp => ModulePorts {
+                audio_inputs: NONE,
+                audio_outputs: NONE,
+                midi_inputs: 1,
+                midi_outputs: 1,
+            },
+            ModuleKind::MidiSplitter => ModulePorts {
+                audio_inputs: NONE,
+                audio_outputs: NONE,
+                midi_inputs: 1,
+                midi_outputs: MODULE_SPLITTER_OUTPUT_COUNT,
+            },
+        }
+    }
+
+    /// Descriptors of this module's real parameters (normalized `0..=1`, stable ids `1..=n`).
+    pub const fn parameters(self) -> &'static [ModuleParamDescriptor] {
+        match self {
+            ModuleKind::Lfo => &LFO_PARAMS,
+            ModuleKind::Envelope => &ENVELOPE_PARAMS,
+            ModuleKind::StepSequencer => &STEP_SEQUENCER_PARAMS,
+            ModuleKind::AudioSidechain => &AUDIO_SIDECHAIN_PARAMS,
+            ModuleKind::Filter => &FILTER_PARAMS,
+            ModuleKind::Utility => &UTILITY_PARAMS,
+            ModuleKind::MidiChannelSelector => &MIDI_CHANNEL_SELECTOR_PARAMS,
+            ModuleKind::MidiSplitter => &MIDI_SPLITTER_PARAMS,
+            ModuleKind::MidiTransposeVelocity => &MIDI_TRANSPOSE_VELOCITY_PARAMS,
+            ModuleKind::Arp => &ARP_PARAMS,
+        }
+    }
+}
+
+/// Port declarations of a built-in module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModulePorts {
+    pub audio_inputs: &'static [usize],
+    pub audio_outputs: &'static [usize],
+    pub midi_inputs: usize,
+    pub midi_outputs: usize,
+}
+
+/// Scaling between the normalized parameter value and its plain value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleParamScale {
+    Linear,
+    Logarithmic,
+}
+
+/// Display formatting of a module parameter's plain value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleParamFormat {
+    Percent,
+    Decibels,
+    Hertz,
+    Seconds,
+    Semitones,
+    Octaves,
+    MidiNote,
+    Channel,
+    /// Plain decimal multiplier displayed with an `x` suffix (e.g. `1.24x`).
+    Multiplier,
+    /// Whole number without unit suffix (counts, steps, fixed velocity 0..127).
+    Integer,
+    /// Stereo balance centered at `0` (`C`, `L 50`, `R 50`).
+    Balance,
+    Enum(&'static EnumLabels),
+    OnOff,
+}
+
+/// Bilingual fixed labels for a discrete module parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnumLabels {
+    pub en: &'static [&'static str],
+    pub fr: &'static [&'static str],
+}
+
+impl EnumLabels {
+    pub fn labels(self, language: Language) -> &'static [&'static str] {
+        match language {
+            Language::En => self.en,
+            Language::Fr => self.fr,
+        }
+    }
+}
+
+/// Static description of one module parameter.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModuleParamDescriptor {
+    pub id: ParamId,
+    pub key: &'static str,
+    pub title_en: &'static str,
+    pub title_fr: &'static str,
+    pub short_title_en: &'static str,
+    pub short_title_fr: &'static str,
+    pub units: &'static str,
+    pub default_normalized: f32,
+    pub step_count: i32,
+    pub min_plain: f64,
+    pub max_plain: f64,
+    pub scale: ModuleParamScale,
+    pub format: ModuleParamFormat,
+}
+
+impl ModuleParamDescriptor {
+    /// Localized long parameter title in the active language.
+    pub fn title(&self) -> &'static str {
+        tr(self.title_en, self.title_fr)
+    }
+
+    /// Localized short parameter title in the active language.
+    pub fn short_title(&self) -> &'static str {
+        tr(self.short_title_en, self.short_title_fr)
+    }
+
+    /// Converts a normalized value (`0..=1`) into the plain value.
+    pub fn normalized_to_plain(&self, normalized: f32) -> f64 {
+        let normalized = sanitize_normalized(normalized);
+        let plain = match self.scale {
+            ModuleParamScale::Linear => {
+                self.min_plain + (self.max_plain - self.min_plain) * normalized as f64
+            }
+            ModuleParamScale::Logarithmic if self.min_plain > 0.0 && self.max_plain > self.min_plain => {
+                self.min_plain
+                    * (self.max_plain / self.min_plain).powf(normalized as f64)
+            }
+            ModuleParamScale::Logarithmic => self.min_plain,
+        };
+        if self.step_count > 0 {
+            plain.round().clamp(self.min_plain, self.max_plain)
+        } else {
+            plain.clamp(self.min_plain, self.max_plain)
+        }
+    }
+
+    /// Converts a plain value to normalized `0..=1`.
+    pub fn plain_to_normalized(&self, plain: f64) -> f32 {
+        if !plain.is_finite() {
+            return self.default_normalized;
+        }
+        let plain = plain.clamp(self.min_plain, self.max_plain);
+        let normalized = match self.scale {
+            ModuleParamScale::Linear => {
+                let range = self.max_plain - self.min_plain;
+                if range > 0.0 {
+                    (plain - self.min_plain) / range
+                } else {
+                    0.0
+                }
+            }
+            ModuleParamScale::Logarithmic if self.min_plain > 0.0 && self.max_plain > self.min_plain => {
+                (plain / self.min_plain).ln() / (self.max_plain / self.min_plain).ln()
+            }
+            ModuleParamScale::Logarithmic => 0.0,
+        };
+        sanitize_normalized(normalized as f32)
+    }
+
+    /// Human-readable formatted value for `normalized`.
+    pub fn display(&self, normalized: f32) -> String {
+        let plain = self.normalized_to_plain(normalized);
+        if let ModuleParamFormat::Enum(labels) = self.format {
+            let labels = labels.labels(language());
+            let index = (plain.round() as usize).min(labels.len().saturating_sub(1));
+            return labels.get(index).copied().unwrap_or("").to_string();
+        }
+        match self.format {
+            ModuleParamFormat::Percent => format!("{:.0} %", plain * 100.0),
+            ModuleParamFormat::Decibels => {
+                let plain = if plain.abs() < 0.05 { 0.0 } else { plain };
+                format!("{plain:.1} dB")
+            }
+            ModuleParamFormat::Hertz => {
+                if plain >= 1000.0 {
+                    format!("{:.2} kHz", plain / 1000.0)
+                } else if plain >= 10.0 {
+                    if (plain - plain.round()).abs() < 0.05 {
+                        format!("{plain:.0} Hz")
+                    } else {
+                        format!("{plain:.1} Hz")
+                    }
+                } else {
+                    format!("{plain:.2} Hz")
+                }
+            }
+            ModuleParamFormat::Seconds => {
+                if plain >= 1.0 {
+                    format!("{plain:.2} s")
+                } else {
+                    format!("{:.0} ms", plain * 1000.0)
+                }
+            }
+            ModuleParamFormat::Semitones => {
+                crate::tr_fmt!("{plain:+.0} semitones", "{plain:+.0} demi-tons")
+            }
+            ModuleParamFormat::Octaves => format!("{plain:+.0} oct."),
+            ModuleParamFormat::MidiNote => format!("Note {plain:.0}"),
+            ModuleParamFormat::Channel => {
+                crate::tr_fmt!("Channel {:.0}", "Canal {:.0}", plain + 1.0)
+            }
+            ModuleParamFormat::Multiplier => format!("{plain:.2}x"),
+            ModuleParamFormat::Integer => format!("{plain:.0}"),
+            ModuleParamFormat::Balance => {
+                if plain.abs() < 0.005 {
+                    "C".to_string()
+                } else if plain < 0.0 {
+                    format!("L {:.0}", -plain * 100.0)
+                } else {
+                    format!("R {:.0}", plain * 100.0)
+                }
+            }
+            ModuleParamFormat::OnOff => {
+                if plain >= 0.5 {
+                    tr("On", "Activé").to_string()
+                } else {
+                    tr("Off", "Désactivé").to_string()
+                }
+            }
+            ModuleParamFormat::Enum(_) => String::new(),
+        }
+    }
+}
+
+/// Descriptor lookup for `kind`/`id`.
+pub fn module_parameter_descriptor(kind: ModuleKind, id: ParamId) -> Option<&'static ModuleParamDescriptor> {
+    kind.parameters().iter().find(|descriptor| descriptor.id == id)
+}
+
+/// Plain value of a module parameter.
+pub fn module_parameter_plain(kind: ModuleKind, id: ParamId, normalized: f32) -> f64 {
+    module_parameter_descriptor(kind, id)
+        .map(|descriptor| descriptor.normalized_to_plain(normalized))
+        .unwrap_or(0.0)
+}
+
+/// Normalized value for a plain module parameter value.
+pub fn module_parameter_normalized(kind: ModuleKind, id: ParamId, plain: f64) -> f32 {
+    module_parameter_descriptor(kind, id)
+        .map(|descriptor| descriptor.plain_to_normalized(plain))
+        .unwrap_or(0.0)
+}
+
+/// Formatted display string of a module parameter.
+pub fn module_parameter_display(kind: ModuleKind, id: ParamId, normalized: f32) -> String {
+    module_parameter_descriptor(kind, id)
+        .map(|descriptor| descriptor.display(normalized))
+        .unwrap_or_default()
+}
+
+#[inline]
+fn sanitize_normalized(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn param(parameters: &[f32], id: ParamId) -> f32 {
+    parameters
+        .get(id.saturating_sub(1) as usize)
+        .copied()
+        .map(sanitize_normalized)
+        .unwrap_or(0.0)
+}
+
+#[inline]
+fn discrete(parameters: &[f32], id: ParamId, count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let plain = param(parameters, id) * (count.saturating_sub(1)) as f32;
+    (plain.round() as usize).min(count - 1)
+}
+
+#[inline]
+fn toggle(parameters: &[f32], id: ParamId) -> bool {
+    param(parameters, id) >= 0.5
+}
+
+const LFO_WAVEFORM_LABELS: EnumLabels = EnumLabels {
+    en: &[
+        "Sine",
+        "Triangle",
+        "Saw Up (Ramp)",
+        "Saw Down (Reverse Ramp)",
+        "Square (Pulse)",
+        "Sample & Hold (S&H)",
+        "Smooth Random / Noise",
+    ],
+    fr: &[
+        "Sinus",
+        "Triangle",
+        "Dent de scie montante",
+        "Dent de scie descendante",
+        "Carrée (Pulse)",
+        "Sample & Hold (S&H)",
+        "Aléatoire lisse / Bruit",
+    ],
+};
+const LFO_DIVISION_LABELS: EnumLabels = EnumLabels {
+    en: &[
+        "1/4", "1/8", "1/16", "1/2", "1 bar", "1/4T", "1/8T", "1/16T",
+        "1/2.", "1/4.", "1/8.", "1/16.", "1 bar.",
+        "1/32", "1/64", "1/32.", "1/64.", "1/32T", "1/64T",
+    ],
+    fr: &[
+        "1/4", "1/8", "1/16", "1/2", "1 mesure", "1/4T", "1/8T", "1/16T",
+        "1/2.", "1/4.", "1/8.", "1/16.", "1 mesure.",
+        "1/32", "1/64", "1/32.", "1/64.", "1/32T", "1/64T",
+    ],
+};
+const LFO_POLARITY_LABELS: EnumLabels = EnumLabels {
+    en: &["Unipolar", "Bipolar"],
+    fr: &["Unipolaire", "Bipolaire"],
+};
+const FILTER_TYPE_LABELS: EnumLabels = EnumLabels {
+    en: &[
+        "Low-pass",
+        "High-pass",
+        "Band-pass",
+        "Notch",
+        "Analog",
+        "Dirty",
+        "Ladder",
+        "Digital",
+        "Notch Blend",
+        "BPN",
+        "Diode",
+        "Formant",
+        "Comb",
+        "Phaser",
+        "Spectral / Custom",
+    ],
+    fr: &[
+        "Passe-bas",
+        "Passe-haut",
+        "Passe-bande",
+        "Coupe-bande",
+        "Analogique",
+        "Sale (Dirty)",
+        "Ladder",
+        "Numérique",
+        "Notch Blend",
+        "BPN",
+        "Diode",
+        "Formant",
+        "Comb",
+        "Phaser",
+        "Spectral / Custom",
+    ],
+};
+const FILTER_VOWEL_LABELS: EnumLabels = EnumLabels {
+    en: &["A-O-I-E", "A-I-U-O"],
+    fr: &["A-O-I-E", "A-I-U-O"],
+};
+const FILTER_DIODE_VARIANT_LABELS: EnumLabels = EnumLabels {
+    en: &["Low shelf", "Low cut"],
+    fr: &["Low shelf", "Low cut"],
+};
+const FILTER_PHASER_VARIANT_LABELS: EnumLabels = EnumLabels {
+    en: &["Positive", "Negative"],
+    fr: &["Positive", "Négative"],
+};
+const AUDIO_SIDECHAIN_DETECTION_LABELS: EnumLabels = EnumLabels {
+    en: &["Peak", "RMS"],
+    fr: &["Crête", "RMS"],
+};
+const FILTER_SLOPE_LABELS: EnumLabels = EnumLabels {
+    en: &["12 dB", "24 dB"],
+    fr: &["12 dB", "24 dB"],
+};
+const MIDI_SELECTOR_MODE_LABELS: EnumLabels = EnumLabels {
+    en: &["Filter", "Remap"],
+    fr: &["Filtrer", "Remapper"],
+};
+
+const LFO_PARAMS: [ModuleParamDescriptor; 8] = [
+    ModuleParamDescriptor {
+        id: 1,
+        key: "waveform",
+        title_en: "Waveform",
+
+        title_fr: "Forme d'onde",
+        short_title_en: "Wave",
+        short_title_fr: "Forme",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 6,
+        min_plain: 0.0,
+        max_plain: 6.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&LFO_WAVEFORM_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 2,
+        key: "sync",
+        title_en: "Tempo sync",
+
+        title_fr: "Synchronisation tempo",
+        short_title_en: "Sync",
+        short_title_fr: "Sync",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::OnOff,
+    },
+    ModuleParamDescriptor {
+        id: 3,
+        key: "frequency",
+        title_en: "Frequency",
+
+        title_fr: "Fréquence",
+        short_title_en: "Freq.",
+        short_title_fr: "Fréq.",
+        units: "Hz",
+        default_normalized: 0.638_78,
+        step_count: 0,
+        min_plain: 0.01,
+        max_plain: 40.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Hertz,
+    },
+    ModuleParamDescriptor {
+        id: 4,
+        key: "division",
+        title_en: "Time division",
+
+        title_fr: "Division rythmique",
+        short_title_en: "Division",
+        short_title_fr: "Division",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 18,
+        min_plain: 0.0,
+        max_plain: 18.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&LFO_DIVISION_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 5,
+        key: "phase",
+        title_en: "Start phase",
+
+        title_fr: "Phase de départ",
+        short_title_en: "Phase",
+        short_title_fr: "Phase",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 6,
+        key: "depth",
+        title_en: "Amount",
+
+        title_fr: "Profondeur",
+        short_title_en: "Amount",
+        short_title_fr: "Prof.",
+        units: "",
+        default_normalized: 1.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 7,
+        key: "polarity",
+        title_en: "Bipolar",
+
+        title_fr: "Bipolaire",
+        short_title_en: "Bipolar",
+        short_title_fr: "Bipolaire",
+        units: "",
+        default_normalized: 1.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&LFO_POLARITY_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 8,
+        key: "retrigger",
+        title_en: "Note retrigger",
+
+        title_fr: "Redéclenchement par note",
+        short_title_en: "Retrig.",
+        short_title_fr: "Retrig.",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::OnOff,
+    },
+];
+
+const ENVELOPE_PARAMS: [ModuleParamDescriptor; 7] = [
+    ModuleParamDescriptor {
+        id: 1,
+        key: "attack",
+        title_en: "Attack",
+
+        title_fr: "Attaque",
+        short_title_en: "Attack",
+        short_title_fr: "Attaque",
+        units: "s",
+        default_normalized: 0.25,
+        step_count: 0,
+        min_plain: 0.001,
+        max_plain: 10.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Seconds,
+    },
+    ModuleParamDescriptor {
+        id: 2,
+        key: "decay",
+        title_en: "Decay",
+
+        title_fr: "Déclin",
+        short_title_en: "Decay",
+        short_title_fr: "Déclin",
+        units: "s",
+        default_normalized: 0.575_25,
+        step_count: 0,
+        min_plain: 0.001,
+        max_plain: 10.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Seconds,
+    },
+    ModuleParamDescriptor {
+        id: 3,
+        key: "sustain",
+        title_en: "Sustain",
+
+        title_fr: "Maintien",
+        short_title_en: "Sustain",
+        short_title_fr: "Maintien",
+        units: "",
+        default_normalized: 0.7,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 4,
+        key: "release",
+        title_en: "Release",
+
+        title_fr: "Relâchement",
+        short_title_en: "Release",
+        short_title_fr: "Relâch.",
+        units: "s",
+        default_normalized: 0.575_25,
+        step_count: 0,
+        min_plain: 0.001,
+        max_plain: 10.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Seconds,
+    },
+    ModuleParamDescriptor {
+        id: 5,
+        key: "attack_curve",
+        title_en: "Attack curve",
+
+        title_fr: "Courbe d'attaque",
+        short_title_en: "Attack C",
+        short_title_fr: "Courbe A",
+        units: "",
+        default_normalized: 0.5,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 6,
+        key: "decay_curve",
+        title_en: "Decay curve",
+
+        title_fr: "Courbe de déclin",
+        short_title_en: "Decay C",
+        short_title_fr: "Courbe D",
+        units: "",
+        default_normalized: 0.5,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 7,
+        key: "release_curve",
+        title_en: "Release curve",
+
+        title_fr: "Courbe de relâchement",
+        short_title_en: "Release C",
+        short_title_fr: "Courbe R",
+        units: "",
+        default_normalized: 0.5,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+];
+
+const STEP_SEQUENCER_DIRECTION_LABELS: EnumLabels = EnumLabels {
+    en: &["Forward", "Reverse", "Ping-Pong", "Random"],
+    fr: &["Avant", "Arrière", "Aller-retour", "Aléatoire"],
+};
+
+const STEP_SEQUENCER_PARAMS: [ModuleParamDescriptor; 5] = [
+    ModuleParamDescriptor {
+        id: 1,
+        key: "rate",
+        title_en: "Step rate",
+        title_fr: "Rythme des pas",
+        short_title_en: "Rate",
+        short_title_fr: "Rythme",
+        units: "",
+        default_normalized: 2.0 / 18.0,
+        step_count: 18,
+        min_plain: 0.0,
+        max_plain: 18.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&LFO_DIVISION_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 2,
+        key: "steps",
+        title_en: "Steps",
+        title_fr: "Pas",
+        short_title_en: "Steps",
+        short_title_fr: "Pas",
+        units: "",
+        default_normalized: 15.0 / 63.0,
+        step_count: 63,
+        min_plain: 1.0,
+        max_plain: 64.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Integer,
+    },
+    ModuleParamDescriptor {
+        id: 3,
+        key: "direction",
+        title_en: "Direction",
+        title_fr: "Direction",
+        short_title_en: "Direction",
+        short_title_fr: "Direction",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 3,
+        min_plain: 0.0,
+        max_plain: 3.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&STEP_SEQUENCER_DIRECTION_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 4,
+        key: "smooth",
+        title_en: "Smoothing",
+        title_fr: "Lissage",
+        short_title_en: "Smooth",
+        short_title_fr: "Lissage",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 5,
+        key: "amount",
+        title_en: "Amount",
+        title_fr: "Profondeur",
+        short_title_en: "Amount",
+        short_title_fr: "Prof.",
+        units: "",
+        default_normalized: 1.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+];
+
+const AUDIO_SIDECHAIN_PARAMS: [ModuleParamDescriptor; 4] = [
+    ModuleParamDescriptor {
+        id: 1,
+        key: "attack",
+        title_en: "Attack",
+
+        title_fr: "Attaque",
+        short_title_en: "Attack",
+        short_title_fr: "Attaque",
+        units: "s",
+        default_normalized: 0.333_333_3,
+        step_count: 0,
+        min_plain: 0.0005,
+        max_plain: 0.5,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Seconds,
+    },
+    ModuleParamDescriptor {
+        id: 2,
+        key: "release",
+        title_en: "Release",
+
+        title_fr: "Relâchement",
+        short_title_en: "Release",
+        short_title_fr: "Relâch.",
+        units: "s",
+        default_normalized: 0.5,
+        step_count: 0,
+        min_plain: 0.005,
+        max_plain: 5.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Seconds,
+    },
+    ModuleParamDescriptor {
+        id: 3,
+        key: "gain",
+        title_en: "Input gain",
+
+        title_fr: "Gain d'entrée",
+        short_title_en: "Gain",
+        short_title_fr: "Gain",
+        units: "dB",
+        default_normalized: 0.714_285_7,
+        step_count: 0,
+        min_plain: -60.0,
+        max_plain: 24.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Decibels,
+    },
+    ModuleParamDescriptor {
+        id: 4,
+        key: "detection",
+        title_en: "Detection",
+
+        title_fr: "Détection",
+        short_title_en: "Detect",
+        short_title_fr: "Détect.",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&AUDIO_SIDECHAIN_DETECTION_LABELS),
+    },
+];
+
+const FILTER_PARAMS: [ModuleParamDescriptor; 12] = [
+    ModuleParamDescriptor {
+        id: 1,
+        key: "type",
+        title_en: "Type",
+
+        title_fr: "Type",
+        short_title_en: "Type",
+        short_title_fr: "Type",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 14,
+        min_plain: 0.0,
+        max_plain: 14.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&FILTER_TYPE_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 2,
+        key: "cutoff",
+        title_en: "Cutoff frequency",
+
+        title_fr: "Fréquence de coupure",
+        short_title_en: "Freq.",
+        short_title_fr: "Fréq.",
+        units: "Hz",
+        default_normalized: 0.566_32,
+        step_count: 0,
+        min_plain: 20.0,
+        max_plain: 20_000.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Hertz,
+    },
+    ModuleParamDescriptor {
+        id: 3,
+        key: "resonance",
+        title_en: "Resonance",
+
+        title_fr: "Résonance",
+        short_title_en: "Reso.",
+        short_title_fr: "Réso.",
+        units: "",
+        default_normalized: 0.093_95,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 4,
+        key: "slope",
+        title_en: "Slope",
+
+        title_fr: "Pente",
+        short_title_en: "Slope",
+        short_title_fr: "Pente",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&FILTER_SLOPE_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 5,
+        key: "drive",
+        title_en: "Drive",
+
+        title_fr: "Drive",
+        short_title_en: "Drive",
+        short_title_fr: "Drive",
+        units: "%",
+        default_normalized: 0.2,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 6,
+        key: "morph",
+        title_en: "Morph / X",
+
+        title_fr: "Morph / X",
+        short_title_en: "Morph",
+        short_title_fr: "Morph",
+        units: "%",
+        default_normalized: 0.5,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 7,
+        key: "spread",
+        title_en: "Spread / Y",
+
+        title_fr: "Spread / Y",
+        short_title_en: "Spread",
+        short_title_fr: "Spread",
+        units: "%",
+        default_normalized: 0.5,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 8,
+        key: "transpose",
+        title_en: "Transpose",
+
+        title_fr: "Transposition",
+        short_title_en: "Transp.",
+        short_title_fr: "Transp.",
+        units: "st",
+        default_normalized: 0.5,
+        step_count: 0,
+        min_plain: -24.0,
+        max_plain: 24.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Semitones,
+    },
+    ModuleParamDescriptor {
+        id: 9,
+        key: "mix",
+        title_en: "Mix",
+
+        title_fr: "Mix",
+        short_title_en: "Mix",
+        short_title_fr: "Mix",
+        units: "%",
+        default_normalized: 0.5,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 10,
+        key: "vowel",
+        title_en: "Vowel set",
+
+        title_fr: "Jeu de voyelles",
+        short_title_en: "Vowels",
+        short_title_fr: "Voyelles",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&FILTER_VOWEL_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 11,
+        key: "diode_variant",
+        title_en: "Diode mode",
+
+        title_fr: "Mode diode",
+        short_title_en: "Diode",
+        short_title_fr: "Diode",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&FILTER_DIODE_VARIANT_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 12,
+        key: "phaser_variant",
+        title_en: "Phaser polarity",
+
+        title_fr: "Polarité phaser",
+        short_title_en: "Phase",
+        short_title_fr: "Phase",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&FILTER_PHASER_VARIANT_LABELS),
+    },
+];
+
+const UTILITY_CHANNEL_MODE_LABELS: EnumLabels = EnumLabels {
+    en: &["Stereo", "Left", "Right", "Swap"],
+    fr: &["Stéréo", "Gauche", "Droite", "Échange"],
+};
+
+const UTILITY_PARAMS: [ModuleParamDescriptor; 12] = [
+    ModuleParamDescriptor {
+        id: 1,
+        key: "gain",
+        title_en: "Gain",
+
+        title_fr: "Gain",
+        short_title_en: "Gain",
+        short_title_fr: "Gain",
+        units: "dB",
+        default_normalized: 0.833_333_3,
+        step_count: 0,
+        min_plain: -60.0,
+        max_plain: 12.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Decibels,
+    },
+    ModuleParamDescriptor {
+        id: 2,
+        key: "balance",
+        title_en: "Balance",
+
+        title_fr: "Balance",
+        short_title_en: "Balance",
+        short_title_fr: "Balance",
+        units: "",
+        default_normalized: 0.5,
+        step_count: 0,
+        min_plain: -1.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Balance,
+    },
+    ModuleParamDescriptor {
+        id: 3,
+        key: "phase_left",
+        title_en: "Invert left phase",
+
+        title_fr: "Inverser la phase gauche",
+        short_title_en: "Ø L",
+        short_title_fr: "Ø G",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::OnOff,
+    },
+    ModuleParamDescriptor {
+        id: 4,
+        key: "mono",
+        title_en: "Mono",
+
+        title_fr: "Passage en mono",
+        short_title_en: "Mono",
+        short_title_fr: "Mono",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::OnOff,
+    },
+    ModuleParamDescriptor {
+        id: 5,
+        key: "mute",
+        title_en: "Mute",
+
+        title_fr: "Mute",
+        short_title_en: "Mute",
+        short_title_fr: "Mute",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::OnOff,
+    },
+    ModuleParamDescriptor {
+        id: 6,
+        key: "phase_right",
+        title_en: "Invert right phase",
+
+        title_fr: "Inverser la phase droite",
+        short_title_en: "Ø R",
+        short_title_fr: "Ø D",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::OnOff,
+    },
+    ModuleParamDescriptor {
+        id: 7,
+        key: "channel_mode",
+        title_en: "Channel mode",
+
+        title_fr: "Mode de canal",
+        short_title_en: "Mode",
+        short_title_fr: "Mode",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 3,
+        min_plain: 0.0,
+        max_plain: 3.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&UTILITY_CHANNEL_MODE_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 8,
+        key: "width",
+        title_en: "Width",
+
+        title_fr: "Largeur stéréo",
+        short_title_en: "Width",
+        short_title_fr: "Largeur",
+        units: "%",
+        default_normalized: 0.5,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 2.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 9,
+        key: "bass_mono",
+        title_en: "Bass mono",
+
+        title_fr: "Basses mono",
+        short_title_en: "Bass Mono",
+        short_title_fr: "Basses mono",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::OnOff,
+    },
+    ModuleParamDescriptor {
+        id: 10,
+        key: "bass_mono_frequency",
+        title_en: "Bass mono frequency",
+
+        title_fr: "Fréquence basses mono",
+        short_title_en: "Freq.",
+        short_title_fr: "Fréq.",
+        units: "Hz",
+        default_normalized: 0.380_211_2,
+        step_count: 0,
+        min_plain: 50.0,
+        max_plain: 500.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Hertz,
+    },
+    ModuleParamDescriptor {
+        id: 11,
+        key: "bass_mono_audition",
+        title_en: "Bass mono audition (listen to low band only)",
+
+        title_fr: "Audition basses mono (écouter uniquement la bande basse)",
+        short_title_en: "Audition",
+        short_title_fr: "Audition",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::OnOff,
+    },
+    ModuleParamDescriptor {
+        id: 12,
+        key: "dc_filter",
+        title_en: "DC filter",
+
+        title_fr: "Filtre DC",
+        short_title_en: "DC",
+        short_title_fr: "DC",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::OnOff,
+    },
+];
+
+const MIDI_CHANNEL_SELECTOR_PARAMS: [ModuleParamDescriptor; 3] = [
+    ModuleParamDescriptor {
+        id: 1,
+        key: "mode",
+        title_en: "Mode",
+
+        title_fr: "Mode",
+        short_title_en: "Mode",
+        short_title_fr: "Mode",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&MIDI_SELECTOR_MODE_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 2,
+        key: "remap_in",
+        title_en: "Input channel (remap)",
+
+        title_fr: "Canal d'entrée (remap)",
+        short_title_en: "Input",
+        short_title_fr: "Entrée",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 15,
+        min_plain: 0.0,
+        max_plain: 15.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Channel,
+    },
+    ModuleParamDescriptor {
+        id: 3,
+        key: "remap_out",
+        title_en: "Output channel (remap)",
+
+        title_fr: "Canal de sortie (remap)",
+        short_title_en: "Output",
+        short_title_fr: "Sortie",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 15,
+        min_plain: 0.0,
+        max_plain: 15.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Channel,
+    },
+];
+
+const MIDI_SPLITTER_PARAMS: [ModuleParamDescriptor; 1] = [ModuleParamDescriptor {
+    id: 1,
+    key: "rest_enabled",
+    title_en: "Rest output enabled",
+
+    title_fr: "Sortie « reste » activée",
+    short_title_en: "Rest",
+    short_title_fr: "Reste",
+    units: "",
+    default_normalized: 0.0,
+    step_count: 1,
+    min_plain: 0.0,
+    max_plain: 1.0,
+    scale: ModuleParamScale::Linear,
+    format: ModuleParamFormat::OnOff,
+}];
+
+const MIDI_TRANSPOSE_VELOCITY_PARAMS: [ModuleParamDescriptor; 5] = [
+    ModuleParamDescriptor {
+        id: 1,
+        key: "semitones",
+        title_en: "Transpose (semitones)",
+
+        title_fr: "Transposition (demi-tons)",
+        short_title_en: "Semitones",
+        short_title_fr: "Demi-tons",
+        units: "",
+        default_normalized: 0.5,
+        step_count: 0,
+        min_plain: -24.0,
+        max_plain: 24.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Semitones,
+    },
+    ModuleParamDescriptor {
+        id: 2,
+        key: "octaves",
+        title_en: "Transpose (octaves)",
+
+        title_fr: "Transposition (octaves)",
+        short_title_en: "Octaves",
+        short_title_fr: "Octaves",
+        units: "",
+        default_normalized: 0.5,
+        step_count: 0,
+        min_plain: -4.0,
+        max_plain: 4.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Octaves,
+    },
+    ModuleParamDescriptor {
+        id: 3,
+        key: "key_min",
+        title_en: "Min note",
+
+        title_fr: "Touche minimale",
+        short_title_en: "Min key",
+        short_title_fr: "Clé min",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 127,
+        min_plain: 0.0,
+        max_plain: 127.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::MidiNote,
+    },
+    ModuleParamDescriptor {
+        id: 4,
+        key: "key_max",
+        title_en: "Max note",
+
+        title_fr: "Touche maximale",
+        short_title_en: "Max key",
+        short_title_fr: "Clé max",
+        units: "",
+        default_normalized: 1.0,
+        step_count: 127,
+        min_plain: 0.0,
+        max_plain: 127.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::MidiNote,
+    },
+    ModuleParamDescriptor {
+        id: 5,
+        key: "velocity_curve",
+        title_en: "Velocity curve",
+
+        title_fr: "Courbe de vélocité",
+        short_title_en: "Velocity",
+        short_title_fr: "Vélocité",
+        units: "",
+        default_normalized: 0.5,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+];
+
+const ARP_RATE_LABELS: EnumLabels = EnumLabels {
+    en: &[
+        "8/1", "4/1", "2/1", "1/1", "1/2", "1/4", "1/8", "1/16", "1/32", "1/64", "1/128",
+    ],
+    fr: &[
+        "8/1", "4/1", "2/1", "1/1", "1/2", "1/4", "1/8", "1/16", "1/32", "1/64", "1/128",
+    ],
+};
+const ARP_TYPE_LABELS: EnumLabels = EnumLabels {
+    en: &["Normal", "Dotted", "Triplet"],
+    fr: &["Normal", "Pointé", "Triplet"],
+};
+const ARP_NOTE_ORDER_LABELS: EnumLabels = EnumLabels {
+    en: &[
+        "As Played",
+        "Up",
+        "Down",
+        "Up->Down",
+        "Up->Down 2",
+        "Up->Down Oct",
+        "Up-><-Down",
+        "Up-><-Down Oct",
+        "Down->Up",
+        "Down->Up 2",
+        "Down->Up Oct",
+        "Down-><-Up",
+        "Down-><-Up Oct",
+        "Xross",
+        "Random",
+        "Random Once",
+        "Random Oct",
+        "Random Oct Once",
+    ],
+    fr: &[
+        "Tel que joué",
+        "Croissant",
+        "Décroissant",
+        "↑ puis ↓",
+        "↑ puis ↓ (2)",
+        "↑ puis ↓ / oct.",
+        "↑↓ alterné",
+        "↑↓ alterné / oct.",
+        "↓ puis ↑",
+        "↓ puis ↑ (2)",
+        "↓ puis ↑ / oct.",
+        "↓↑ alterné",
+        "↓↑ alterné / oct.",
+        "Croisé (X)",
+        "Aléatoire",
+        "Aléatoire fixe",
+        "Aléatoire / oct.",
+        "Aléatoire / oct. fixe",
+    ],
+};
+const ARP_OCTAVE_ORDER_LABELS: EnumLabels = EnumLabels {
+    en: &[
+        "Up",
+        "Down",
+        "Up->Down",
+        "Up->Down 2",
+        "Down->Up",
+        "Down->Up 2",
+        "Random",
+        "Random Once",
+    ],
+    fr: &[
+        "Croissant",
+        "Décroissant",
+        "Croissant puis décroissant",
+        "Croissant puis décroissant (2)",
+        "Décroissant puis croissant",
+        "Décroissant puis croissant (2)",
+        "Aléatoire",
+        "Aléatoire fixe",
+    ],
+};
+const ARP_VELOCITY_MODE_LABELS: EnumLabels = EnumLabels {
+    en: &[
+        "As Played", "First", "Last", "Highest", "Lowest", "Average", "Fixed",
+    ],
+    fr: &[
+        "Tel que joué",
+        "Première",
+        "Dernière",
+        "Maximale",
+        "Minimale",
+        "Moyenne",
+        "Fixe",
+    ],
+};
+
+const ARP_PARAMS: [ModuleParamDescriptor; 22] = [
+    ModuleParamDescriptor {
+        id: 1,
+        key: "rate",
+        title_en: "Rate",
+        title_fr: "Rythme",
+        short_title_en: "Rate",
+        short_title_fr: "Rythme",
+        units: "",
+        default_normalized: 7.0 / 10.0,
+        step_count: 10,
+        min_plain: 0.0,
+        max_plain: 10.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&ARP_RATE_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 2,
+        key: "type",
+        title_en: "Type",
+        title_fr: "Type",
+        short_title_en: "Type",
+        short_title_fr: "Type",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 2,
+        min_plain: 0.0,
+        max_plain: 2.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&ARP_TYPE_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 3,
+        key: "note_order",
+        title_en: "Note Order",
+        title_fr: "Ordre des notes",
+        short_title_en: "Note Order",
+        short_title_fr: "Ordre des notes",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 17,
+        min_plain: 0.0,
+        max_plain: 17.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&ARP_NOTE_ORDER_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 4,
+        key: "octave_order",
+        title_en: "Octave Order",
+        title_fr: "Ordre des octaves",
+        short_title_en: "Octave Order",
+        short_title_fr: "Ordre des octaves",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 7,
+        min_plain: 0.0,
+        max_plain: 7.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&ARP_OCTAVE_ORDER_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 5,
+        key: "velocity_mode",
+        title_en: "Velocity Mode",
+        title_fr: "Mode de vélocité",
+        short_title_en: "Velocity Mode",
+        short_title_fr: "Mode vélocité",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 6,
+        min_plain: 0.0,
+        max_plain: 6.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&ARP_VELOCITY_MODE_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 6,
+        key: "speed",
+        title_en: "Speed",
+        title_fr: "Vitesse",
+        short_title_en: "Speed",
+        short_title_fr: "Vitesse",
+        units: "x",
+        default_normalized: 0.5,
+        step_count: 0,
+        min_plain: 0.25,
+        max_plain: 4.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Multiplier,
+    },
+    ModuleParamDescriptor {
+        id: 7,
+        key: "octaves",
+        title_en: "Octaves",
+        title_fr: "Octaves",
+        short_title_en: "Octaves",
+        short_title_fr: "Octaves",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 4,
+        min_plain: 1.0,
+        max_plain: 5.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Integer,
+    },
+    ModuleParamDescriptor {
+        id: 8,
+        key: "octaves_random",
+        title_en: "Octaves randomization",
+        title_fr: "Randomisation des octaves",
+        short_title_en: "Oct. random",
+        short_title_fr: "Oct. aléa.",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 4,
+        min_plain: 0.0,
+        max_plain: 4.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Integer,
+    },
+    ModuleParamDescriptor {
+        id: 9,
+        key: "velocity",
+        title_en: "Velocity",
+        title_fr: "Vélocité",
+        short_title_en: "Velocity",
+        short_title_fr: "Vélocité",
+        units: "%",
+        default_normalized: 0.5,
+        step_count: 0,
+        min_plain: -1.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 10,
+        key: "velocity_random",
+        title_en: "Velocity randomization",
+        title_fr: "Randomisation de la vélocité",
+        short_title_en: "Vel. random",
+        short_title_fr: "Vél. aléa.",
+        units: "%",
+        default_normalized: 0.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 11,
+        key: "gate",
+        title_en: "Gate",
+        title_fr: "Durée de note (Gate)",
+        short_title_en: "Gate",
+        short_title_fr: "Porte",
+        units: "%",
+        default_normalized: 0.497_487_44,
+        step_count: 0,
+        min_plain: 0.01,
+        max_plain: 2.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 12,
+        key: "gate_random",
+        title_en: "Gate randomization",
+        title_fr: "Randomisation du gate",
+        short_title_en: "Gate random",
+        short_title_fr: "Porte aléa.",
+        units: "%",
+        default_normalized: 0.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 13,
+        key: "shift",
+        title_en: "Shift",
+        title_fr: "Décalage",
+        short_title_en: "Shift",
+        short_title_fr: "Décalage",
+        units: "%",
+        default_normalized: 0.5,
+        step_count: 0,
+        min_plain: -0.5,
+        max_plain: 0.5,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 14,
+        key: "shift_random",
+        title_en: "Shift randomization",
+        title_fr: "Randomisation du décalage",
+        short_title_en: "Shift random",
+        short_title_fr: "Décal. aléa.",
+        units: "%",
+        default_normalized: 0.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 15,
+        key: "swing",
+        title_en: "Swing",
+        title_fr: "Swing",
+        short_title_en: "Swing",
+        short_title_fr: "Swing",
+        units: "%",
+        default_normalized: 0.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 16,
+        key: "swing_random",
+        title_en: "Swing randomization",
+        title_fr: "Randomisation du swing",
+        short_title_en: "Swing random",
+        short_title_fr: "Swing aléa.",
+        units: "%",
+        default_normalized: 0.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 17,
+        key: "note_probability",
+        title_en: "Note probability",
+        title_fr: "Probabilité de note",
+        short_title_en: "Note Prob.",
+        short_title_fr: "Prob. note",
+        units: "%",
+        default_normalized: 1.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 18,
+        key: "velocity_fixed",
+        title_en: "Velocity Fixed",
+        title_fr: "Vélocité fixe",
+        short_title_en: "Velocity Fixed",
+        short_title_fr: "Vélocité fixe",
+        units: "",
+        default_normalized: 100.0 / 127.0,
+        step_count: 127,
+        min_plain: 0.0,
+        max_plain: 127.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Integer,
+    },
+    ModuleParamDescriptor {
+        id: 19,
+        key: "transpose",
+        title_en: "Transpose",
+        title_fr: "Transposition",
+        short_title_en: "Transpose",
+        short_title_fr: "Transposition",
+        units: "st",
+        default_normalized: 0.5,
+        step_count: 72,
+        min_plain: -36.0,
+        max_plain: 36.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Semitones,
+    },
+    ModuleParamDescriptor {
+        id: 20,
+        key: "rest",
+        title_en: "Rest",
+        title_fr: "Repos",
+        short_title_en: "Rest",
+        short_title_fr: "Repos",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 16,
+        min_plain: 0.0,
+        max_plain: 16.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Integer,
+    },
+    ModuleParamDescriptor {
+        id: 21,
+        key: "restart",
+        title_en: "Restart on note change",
+        title_fr: "Redémarrer au changement de note",
+        short_title_en: "Restart",
+        short_title_fr: "Redémarrer",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::OnOff,
+    },
+    ModuleParamDescriptor {
+        id: 22,
+        key: "latch",
+        title_en: "Latch",
+        title_fr: "Maintien (Latch)",
+        short_title_en: "Latch",
+        short_title_fr: "Maintien",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::OnOff,
+    },
+];
+
+/// One MIDI splitter rule (applies to rule output `index`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SplitterRule {
+    pub enabled: bool,
+    pub key_min: u8,
+    pub key_max: u8,
+    pub velocity_min: u8,
+    pub velocity_max: u8,
+    pub channel_mask: u16,
+    pub notes: bool,
+    pub cc: bool,
+    pub pitch_bend: bool,
+}
+
+impl Default for SplitterRule {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            key_min: 0,
+            key_max: 127,
+            velocity_min: 0,
+            velocity_max: 127,
+            channel_mask: u16::MAX,
+            notes: true,
+            cc: true,
+            pitch_bend: true,
+        }
+    }
+}
+
+impl SplitterRule {
+    /// Sanitizes ranges and channel mask.
+    pub fn sanitized(self) -> Self {
+        let key_min = self.key_min.min(127);
+        let key_max = self.key_max.min(127);
+        let velocity_min = self.velocity_min.min(127);
+        let velocity_max = self.velocity_max.min(127);
+        Self {
+            enabled: self.enabled,
+            key_min: key_min.min(key_max),
+            key_max: key_min.max(key_max),
+            velocity_min: velocity_min.min(velocity_max),
+            velocity_max: velocity_min.max(velocity_max),
+            channel_mask: self.channel_mask,
+            notes: self.notes,
+            cc: self.cc,
+            pitch_bend: self.pitch_bend,
+        }
+    }
+
+    /// Whether `event` (not a note-on/note-off, which use the dedicated routing table) matches.
+    fn matches(&self, event: &MidiEvent) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let channel = event.channel().min(15);
+        if self.channel_mask & (1u16 << channel) == 0 {
+            return false;
+        }
+        match *event {
+            MidiEvent::NoteOn { key, velocity, .. } => {
+                if !self.notes {
+                    return false;
+                }
+                let velocity = if velocity.is_finite() {
+                    (velocity.clamp(0.0, 1.0) * 127.0).round() as u8
+                } else {
+                    0
+                };
+                key >= self.key_min
+                    && key <= self.key_max
+                    && velocity >= self.velocity_min
+                    && velocity <= self.velocity_max
+            }
+            MidiEvent::NoteOff { .. } => self.notes,
+            MidiEvent::PolyPressure { .. } => self.notes,
+            MidiEvent::ControlChange { .. }
+            | MidiEvent::ChannelPressure { .. }
+            | MidiEvent::ProgramChange { .. } => self.cc,
+            MidiEvent::PitchBend { .. } => self.pitch_bend,
+        }
+    }
+}
+
+/// Default 16-step pattern of the step sequencer (the remaining steps repeat the pattern).
+const STEP_SEQUENCER_DEFAULT_PATTERN: [f32; 16] = [
+    0.2, 0.4, 0.6, 0.8, 1.0, 0.8, 0.6, 0.4, 0.1, 0.35, 0.65, 0.9, 0.75, 0.5, 0.3, 0.15,
+];
+
+/// Default value of one sequencer step (`0..=1`).
+pub fn step_sequencer_default_step(index: usize) -> f32 {
+    STEP_SEQUENCER_DEFAULT_PATTERN[index % STEP_SEQUENCER_DEFAULT_PATTERN.len()]
+}
+
+/// Complete saved/runtime state of a built-in module (normalized parameters + module-specific
+/// configuration). Used for persistence, undo and module UI edits.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModuleState {
+    pub kind: ModuleKind,
+    /// Normalized parameter values in descriptor order (`id - 1`).
+    pub params: Vec<f32>,
+    /// MIDI channel selector filter mask (bit `n` = internal channel `n`, i.e. user channel n+1).
+    pub channel_mask: u16,
+    /// MIDI splitter rules for the 4 rule outputs.
+    pub splitter_rules: [SplitterRule; MODULE_SPLITTER_RULE_COUNT],
+    /// MIDI splitter rest output enabled.
+    pub splitter_rest_enabled: bool,
+    /// Programmable step values of the step sequencer (`0..=1`).
+    pub sequencer_steps: [f32; MODULE_SEQUENCER_MAX_STEPS],
+}
+
+impl ModuleState {
+    /// Default state for `kind`.
+    pub fn default_for(kind: ModuleKind) -> Self {
+        let params = kind
+            .parameters()
+            .iter()
+            .map(|descriptor| sanitize_normalized(descriptor.default_normalized))
+            .collect();
+        let mut rules = [SplitterRule::default(); MODULE_SPLITTER_RULE_COUNT];
+        if kind == ModuleKind::MidiSplitter {
+            rules[0].key_min = 0;
+            rules[0].key_max = 59;
+            rules[1].key_min = 60;
+            rules[1].key_max = 127;
+            rules[2].enabled = false;
+            rules[3].enabled = false;
+        }
+        let sequencer_steps = std::array::from_fn(|index| {
+            if kind == ModuleKind::StepSequencer {
+                step_sequencer_default_step(index)
+            } else {
+                0.0
+            }
+        });
+        Self {
+            kind,
+            params,
+            channel_mask: u16::MAX,
+            splitter_rules: rules,
+            splitter_rest_enabled: false,
+            sequencer_steps,
+        }
+    }
+
+    /// Replacement `kind`/state mismatch or invalid values are sanitized.
+    pub fn sanitized(mut self) -> Self {
+        let descriptors = self.kind.parameters();
+        self.params.resize(descriptors.len(), 0.0);
+        for (index, descriptor) in descriptors.iter().enumerate() {
+            let default = sanitize_normalized(descriptor.default_normalized);
+            self.params[index] = self
+                .params
+                .get(index)
+                .copied()
+                .map(sanitize_normalized)
+                .filter(|value| value.is_finite())
+                .unwrap_or(default);
+        }
+        self.params.truncate(descriptors.len());
+        for rule in &mut self.splitter_rules {
+            *rule = rule.sanitized();
+        }
+        for step in &mut self.sequencer_steps {
+            *step = sanitize_normalized(*step);
+        }
+        self
+    }
+
+    /// Normalized value of sequencer step `index` (default pattern when out of range).
+    pub fn sequencer_step(&self, index: usize) -> f32 {
+        self.sequencer_steps
+            .get(index)
+            .copied()
+            .map(sanitize_normalized)
+            .unwrap_or(0.0)
+    }
+
+    /// Updates sequencer step `index` if it exists.
+    pub fn set_sequencer_step(&mut self, index: usize, normalized: f32) -> bool {
+        let Some(slot) = self.sequencer_steps.get_mut(index) else {
+            return false;
+        };
+        *slot = sanitize_normalized(normalized);
+        true
+    }
+
+    /// Normalized value of parameter `id`.
+    pub fn parameter(&self, id: ParamId) -> f32 {
+        self.params
+            .get(id.saturating_sub(1) as usize)
+            .copied()
+            .map(sanitize_normalized)
+            .unwrap_or(0.0)
+    }
+
+    /// Updates parameter `id` if it exists.
+    pub fn set_parameter(&mut self, id: ParamId, normalized: f32) -> bool {
+        let Some(slot) = self.params.get_mut(id.saturating_sub(1) as usize) else {
+            return false;
+        };
+        *slot = sanitize_normalized(normalized);
+        true
+    }
+}
+
+struct SplitterRuleAtomics {
+    enabled: AtomicBool,
+    key_min: AtomicU32,
+    key_max: AtomicU32,
+    velocity_min: AtomicU32,
+    velocity_max: AtomicU32,
+    channel_mask: AtomicU32,
+    notes: AtomicBool,
+    cc: AtomicBool,
+    pitch_bend: AtomicBool,
+}
+
+impl SplitterRuleAtomics {
+    fn new(rule: SplitterRule) -> Self {
+        let rule = rule.sanitized();
+        Self {
+            enabled: AtomicBool::new(rule.enabled),
+            key_min: AtomicU32::new(u32::from(rule.key_min)),
+            key_max: AtomicU32::new(u32::from(rule.key_max)),
+            velocity_min: AtomicU32::new(u32::from(rule.velocity_min)),
+            velocity_max: AtomicU32::new(u32::from(rule.velocity_max)),
+            channel_mask: AtomicU32::new(u32::from(rule.channel_mask)),
+            notes: AtomicBool::new(rule.notes),
+            cc: AtomicBool::new(rule.cc),
+            pitch_bend: AtomicBool::new(rule.pitch_bend),
+        }
+    }
+
+    fn get(&self) -> SplitterRule {
+        SplitterRule {
+            enabled: self.enabled.load(Ordering::Acquire),
+            key_min: self.key_min.load(Ordering::Acquire).min(127) as u8,
+            key_max: self.key_max.load(Ordering::Acquire).min(127) as u8,
+            velocity_min: self.velocity_min.load(Ordering::Acquire).min(127) as u8,
+            velocity_max: self.velocity_max.load(Ordering::Acquire).min(127) as u8,
+            channel_mask: self.channel_mask.load(Ordering::Acquire) as u16,
+            notes: self.notes.load(Ordering::Acquire),
+            cc: self.cc.load(Ordering::Acquire),
+            pitch_bend: self.pitch_bend.load(Ordering::Acquire),
+        }
+        .sanitized()
+    }
+
+    fn set(&self, rule: SplitterRule) {
+        let rule = rule.sanitized();
+        self.enabled.store(rule.enabled, Ordering::Release);
+        self.key_min.store(u32::from(rule.key_min), Ordering::Release);
+        self.key_max.store(u32::from(rule.key_max), Ordering::Release);
+        self.velocity_min
+            .store(u32::from(rule.velocity_min), Ordering::Release);
+        self.velocity_max
+            .store(u32::from(rule.velocity_max), Ordering::Release);
+        self.channel_mask
+            .store(u32::from(rule.channel_mask), Ordering::Release);
+        self.notes.store(rule.notes, Ordering::Release);
+        self.cc.store(rule.cc, Ordering::Release);
+        self.pitch_bend.store(rule.pitch_bend, Ordering::Release);
+    }
+}
+
+/// Lock-free shared control block of one built-in module. The UI/loader thread writes base
+/// parameter values and module state; the audio thread reads them (and writes back the modulator
+/// output value/phase) using atomics only, so edits apply live without rebuilding the graph.
+pub struct ModuleControl {
+    kind: ModuleKind,
+    parameters: Vec<AtomicU32>,
+    modulation: Arc<AtomicU32>,
+    phase: AtomicU32,
+    channel_mask: AtomicU32,
+    splitter_rules: [SplitterRuleAtomics; MODULE_SPLITTER_RULE_COUNT],
+    splitter_rest_enabled: AtomicBool,
+    sequencer_steps: [AtomicU32; MODULE_SEQUENCER_MAX_STEPS],
+}
+
+impl std::fmt::Debug for ModuleControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModuleControl")
+            .field("kind", &self.kind)
+            .field("state", &self.state())
+            .finish()
+    }
+}
+
+impl ModuleControl {
+    /// Creates a control block initialized from `state` (its kind is authoritative).
+    pub fn new(state: &ModuleState) -> Self {
+        let state = state.clone().sanitized();
+        let parameters = state
+            .params
+            .iter()
+            .map(|value| AtomicU32::new(value.to_bits()))
+            .collect();
+        let splitter_rules = std::array::from_fn(|index| {
+            SplitterRuleAtomics::new(
+                state
+                    .splitter_rules
+                    .get(index)
+                    .copied()
+                    .unwrap_or_default(),
+            )
+        });
+        let sequencer_steps = std::array::from_fn(|index| {
+            AtomicU32::new(sanitize_normalized(state.sequencer_steps[index]).to_bits())
+        });
+        Self {
+            kind: state.kind,
+            parameters,
+            modulation: Arc::new(AtomicU32::new(0.5f32.to_bits())),
+            phase: AtomicU32::new(0.0f32.to_bits()),
+            channel_mask: AtomicU32::new(u32::from(state.channel_mask)),
+            splitter_rules,
+            splitter_rest_enabled: AtomicBool::new(state.splitter_rest_enabled),
+            sequencer_steps,
+        }
+    }
+
+    pub fn kind(&self) -> ModuleKind {
+        self.kind
+    }
+
+    pub fn parameter_count(&self) -> usize {
+        self.parameters.len()
+    }
+
+    /// Current normalized base value of parameter `id`.
+    pub fn parameter(&self, id: ParamId) -> f32 {
+        self.parameters
+            .get(id.saturating_sub(1) as usize)
+            .map(|slot| sanitize_normalized(f32::from_bits(slot.load(Ordering::Acquire))))
+            .unwrap_or(0.0)
+    }
+
+    /// Sets normalized base value of parameter `id`; returns `false` when `id` is unknown.
+    pub fn set_parameter(&self, id: ParamId, normalized: f32) -> bool {
+        let Some(slot) = self.parameters.get(id.saturating_sub(1) as usize) else {
+            return false;
+        };
+        slot.store(sanitize_normalized(normalized).to_bits(), Ordering::Release);
+        true
+    }
+
+    /// Copies all normalized parameters to `out` (audio thread; no allocation).
+    pub fn write_parameters(&self, out: &mut [f32]) -> usize {
+        let mut written = 0;
+        for (slot, destination) in self.parameters.iter().zip(out.iter_mut()) {
+            *destination = sanitize_normalized(f32::from_bits(slot.load(Ordering::Acquire)));
+            written += 1;
+        }
+        written
+    }
+
+    /// Shared atomic holding the current normalized modulation output of an LFO/envelope.
+    pub fn modulation_handle(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.modulation)
+    }
+
+    /// Current modulation output (`0..=1`).
+    pub fn modulation(&self) -> f32 {
+        sanitize_normalized(f32::from_bits(self.modulation.load(Ordering::Acquire)))
+    }
+
+    /// Audio thread: stores the modulation output for the current block.
+    pub fn set_modulation(&self, value: f32) {
+        self.modulation
+            .store(sanitize_normalized(value).to_bits(), Ordering::Release);
+    }
+
+    /// Current display phase (`0..=1`) or envelope level of a modulator.
+    pub fn phase(&self) -> f32 {
+        let value = f32::from_bits(self.phase.load(Ordering::Acquire));
+        if value.is_finite() {
+            value
+        } else {
+            0.0
+        }
+    }
+
+    /// Audio thread: stores the display phase/level.
+    pub fn set_phase(&self, value: f32) {
+        let value = if value.is_finite() {
+            value.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.phase.store(value.to_bits(), Ordering::Release);
+    }
+
+    pub fn channel_mask(&self) -> u16 {
+        self.channel_mask.load(Ordering::Acquire) as u16
+    }
+
+    pub fn set_channel_mask(&self, mask: u16) {
+        self.channel_mask.store(u32::from(mask), Ordering::Release);
+    }
+
+    pub fn splitter_rule(&self, index: usize) -> SplitterRule {
+        self.splitter_rules
+            .get(index)
+            .map(SplitterRuleAtomics::get)
+            .unwrap_or_default()
+    }
+
+    pub fn set_splitter_rule(&self, index: usize, rule: SplitterRule) {
+        if let Some(slot) = self.splitter_rules.get(index) {
+            slot.set(rule);
+        }
+    }
+
+    pub fn splitter_rest_enabled(&self) -> bool {
+        self.splitter_rest_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn set_splitter_rest_enabled(&self, enabled: bool) {
+        self.splitter_rest_enabled.store(enabled, Ordering::Release);
+    }
+
+    /// Current normalized value of sequencer step `index` (`0..=63`).
+    pub fn sequencer_step(&self, index: usize) -> f32 {
+        self.sequencer_steps
+            .get(index)
+            .map(|slot| sanitize_normalized(f32::from_bits(slot.load(Ordering::Acquire))))
+            .unwrap_or(0.0)
+    }
+
+    /// Updates sequencer step `index` live; returns `false` when out of range.
+    pub fn set_sequencer_step(&self, index: usize, normalized: f32) -> bool {
+        let Some(slot) = self.sequencer_steps.get(index) else {
+            return false;
+        };
+        slot.store(sanitize_normalized(normalized).to_bits(), Ordering::Release);
+        true
+    }
+
+    /// Snapshot of the complete module state (UI/loader thread; allocates the parameter vector).
+    pub fn state(&self) -> ModuleState {
+        let params = self
+            .parameters
+            .iter()
+            .map(|slot| sanitize_normalized(f32::from_bits(slot.load(Ordering::Acquire))))
+            .collect();
+        let splitter_rules = std::array::from_fn(|index| self.splitter_rule(index));
+        let sequencer_steps = std::array::from_fn(|index| self.sequencer_step(index));
+        ModuleState {
+            kind: self.kind,
+            params,
+            channel_mask: self.channel_mask(),
+            splitter_rules,
+            splitter_rest_enabled: self.splitter_rest_enabled(),
+            sequencer_steps,
+        }
+    }
+
+    /// Replaces the full state (parameters + module-specific configuration). Ignores states of a
+    /// different kind.
+    pub fn set_state(&self, state: &ModuleState) -> bool {
+        if state.kind != self.kind {
+            return false;
+        }
+        let state = state.clone().sanitized();
+        for (index, slot) in self.parameters.iter().enumerate() {
+            let value = state
+                .params
+                .get(index)
+                .copied()
+                .map(sanitize_normalized)
+                .unwrap_or(0.0);
+            slot.store(value.to_bits(), Ordering::Release);
+        }
+        self.channel_mask.store(u32::from(state.channel_mask), Ordering::Release);
+        for (index, rule) in state.splitter_rules.iter().enumerate() {
+            self.set_splitter_rule(index, *rule);
+        }
+        self.splitter_rest_enabled
+            .store(state.splitter_rest_enabled, Ordering::Release);
+        for (index, slot) in self.sequencer_steps.iter().enumerate() {
+            let value = sanitize_normalized(state.sequencer_steps[index]);
+            slot.store(value.to_bits(), Ordering::Release);
+        }
+        true
+    }
+}
+
+/// Transport information forwarded from the DAW to modules and hosted plugins.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TransportState {
+    pub playing: bool,
+    pub recording: bool,
+    /// Tempo in beats per minute (falls back to 120 when unknown).
+    pub tempo: f64,
+    pub time_sig_numerator: u32,
+    pub time_sig_denominator: u32,
+    /// Song position in samples.
+    pub pos_samples: i64,
+    /// Song position in quarter notes.
+    pub pos_beats: f64,
+}
+
+impl Default for TransportState {
+    fn default() -> Self {
+        Self {
+            playing: false,
+            recording: false,
+            tempo: 120.0,
+            time_sig_numerator: 4,
+            time_sig_denominator: 4,
+            pos_samples: 0,
+            pos_beats: 0.0,
+        }
+    }
+}
+
+impl TransportState {
+    /// Sanitizes values (finite positive tempo, non-zero time signature).
+    pub fn sanitized(self) -> Self {
+        let tempo = if self.tempo.is_finite() && self.tempo > 0.0 {
+            self.tempo.clamp(1.0, 999.0)
+        } else {
+            120.0
+        };
+        let numerator = if self.time_sig_numerator == 0 {
+            4
+        } else {
+            self.time_sig_numerator.min(64)
+        };
+        let denominator = if self.time_sig_denominator == 0 {
+            4
+        } else {
+            self.time_sig_denominator.min(64)
+        };
+        let pos_samples = if self.pos_samples >= 0 { self.pos_samples } else { 0 };
+        let pos_beats = if self.pos_beats.is_finite() {
+            self.pos_beats.max(0.0)
+        } else {
+            0.0
+        };
+        Self {
+            playing: self.playing,
+            recording: self.recording,
+            tempo,
+            time_sig_numerator: numerator,
+            time_sig_denominator: denominator,
+            pos_samples,
+            pos_beats,
+        }
+    }
+}
+
+/// One block handed to a built-in module on the audio thread. All slices are preallocated by the
+/// compiled graph; implementations must not allocate, lock, log or panic.
+pub struct ModuleProcessContext<'a, 'b, 'c, 'd, 'e> {
+    pub transport: TransportState,
+    pub sample_rate: f64,
+    pub num_samples: usize,
+    /// Final normalized parameter values for this block (modulations/macros already applied).
+    pub parameters: &'a [f32],
+    pub inputs: &'b [AudioInputBus<'b>],
+    pub outputs: &'c mut [AudioOutputBus<'c>],
+    /// Preallocated MIDI input buffers, one per MIDI input port.
+    pub midi_in: &'d [Vec<MidiEvent>],
+    /// Preallocated MIDI output buffers, one per MIDI output port (cleared by the graph).
+    pub midi_out: &'e mut [Vec<MidiEvent>],
+}
+
+/// Trait implemented by every built-in module: ports, parameters, realtime processing and state.
+pub trait BuiltinModule: Send {
+    fn kind(&self) -> ModuleKind;
+    fn ports(&self) -> ModulePorts {
+        self.kind().ports()
+    }
+    fn parameters(&self) -> &'static [ModuleParamDescriptor] {
+        self.kind().parameters()
+    }
+    /// Shared lock-free control block of this module.
+    fn control(&self) -> Arc<ModuleControl>;
+    /// Current module state (snapshot from the shared control block).
+    fn state(&self) -> ModuleState;
+    /// Restores a saved state (returns `false` if the kind does not match).
+    fn set_state(&mut self, state: &ModuleState) -> bool;
+    /// Prepares for processing (sample rate / max block size, resets internal state).
+    fn configure(&mut self, sample_rate: f64, max_block_size: usize) -> Result<()>;
+    /// Processes one block. Returns `false` on invalid buffers/sizes.
+    fn process(&mut self, context: &mut ModuleProcessContext<'_, '_, '_, '_, '_>) -> bool;
+    /// Releases held notes / resets transient state when playback stops or the graph is replaced.
+    fn all_notes_off(&mut self);
+    /// Reported latency in samples (0 for all built-in modules).
+    fn latency_samples(&self) -> u32 {
+        0
+    }
+}
+
+fn validate_configure(sample_rate: f64, max_block_size: usize) -> Result<()> {
+    if !sample_rate.is_finite() || sample_rate <= 0.0 {
+        return Err(HostError::InvalidState("invalid sample rate for built-in module"));
+    }
+    if max_block_size == 0 || max_block_size > (1 << 20) {
+        return Err(HostError::InvalidState("invalid block size for built-in module"));
+    }
+    Ok(())
+}
+
+#[inline]
+fn module_sanitize(value: f32) -> f32 {
+    if value.is_finite() && (value == 0.0 || value.abs() >= f32::MIN_POSITIVE) {
+        value
+    } else {
+        0.0
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// LFO
+// ---------------------------------------------------------------------------------------------
+
+/// Synchronisation divisions of the LFO in quarter notes (1/4 = 1 beat).
+const LFO_DIVISION_BEATS: [f64; 19] = [
+    1.0,       // 1/4
+    0.5,       // 1/8
+    0.25,      // 1/16
+    2.0,       // 1/2
+    4.0,       // 1 measure (4/4)
+    2.0 / 3.0, // 1/4T
+    1.0 / 3.0, // 1/8T
+    1.0 / 6.0, // 1/16T
+    3.0,       // 1/2.
+    1.5,       // 1/4.
+    0.75,      // 1/8.
+    0.375,     // 1/16.
+    6.0,       // 1 measure dot (4/4)
+    0.125,     // 1/32
+    0.0625,    // 1/64
+    0.1875,    // 1/32.
+    0.09375,   // 1/64.
+    1.0 / 12.0, // 1/32T
+    1.0 / 24.0, // 1/64T
+];
+
+struct LfoModule {
+    control: Arc<ModuleControl>,
+    sample_rate: f64,
+    phase: f64,
+    rng: u32,
+    random_value: f32,
+    smooth_from: f32,
+    smooth_to: f32,
+}
+
+impl LfoModule {
+    fn new(control: Arc<ModuleControl>) -> Self {
+        let phase = f64::from(param(&control.state().params, 5)); // phase de départ (id 5)
+        let mut lfo = Self {
+            control,
+            sample_rate: 48_000.0,
+            phase: phase.rem_euclid(1.0),
+            rng: 0x1234_5678,
+            random_value: 0.0,
+            smooth_from: 0.0,
+            smooth_to: 0.0,
+        };
+        lfo.reset_random();
+        lfo
+    }
+
+    fn reset_random(&mut self) {
+        self.rng = 0x1234_5678;
+        self.random_value = self.next_random();
+        self.smooth_from = self.random_value;
+        self.smooth_to = self.next_random();
+    }
+
+    fn next_random(&mut self) -> f32 {
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.rng = x.max(1);
+        (x as f32 / u32::MAX as f32) * 2.0 - 1.0
+    }
+
+    fn waveform(&mut self, waveform: usize, phase: f64) -> f32 {
+        match waveform {
+            0 => (std::f64::consts::TAU * phase).sin() as f32,
+            1 => {
+                // Triangle: -1 at phase 0, +1 at phase 0.5.
+                1.0 - 4.0 * ((phase - 0.5).abs() as f32)
+            }
+            2 => {
+                // Saw Up / Ramp: climbs linearly then jumps back to the minimum.
+                (2.0 * phase - 1.0) as f32
+            }
+            3 => {
+                // Saw Down / Reverse Ramp: jumps to the maximum then falls linearly.
+                (1.0 - 2.0 * phase) as f32
+            }
+            4 => {
+                // Square / Pulse: alternates between +1 and -1 every half cycle.
+                if phase < 0.5 {
+                    1.0
+                } else {
+                    -1.0
+                }
+            }
+            5 => {
+                // Sample & Hold: holds a random value for the whole cycle.
+                self.random_value
+            }
+            _ => {
+                // Smooth Random / Noise: smoothly interpolates between random values.
+                let t = phase.clamp(0.0, 1.0) as f32;
+                let smooth = t * t * (3.0 - 2.0 * t);
+                self.smooth_from + (self.smooth_to - self.smooth_from) * smooth
+            }
+        }
+    }
+
+    fn period_seconds(&self, parameters: &[f32], tempo: f64) -> f64 {
+        if toggle(parameters, 2) {
+            let division = discrete(parameters, 4, LFO_DIVISION_BEATS.len());
+            let beats = LFO_DIVISION_BEATS.get(division).copied().unwrap_or(1.0);
+            let tempo = if tempo.is_finite() && tempo > 0.0 { tempo } else { 120.0 };
+            (60.0 / tempo) * beats
+        } else {
+            let descriptor = &LFO_PARAMS[2];
+            let hz = descriptor.normalized_to_plain(param(parameters, 3));
+            if hz.is_finite() && hz > 0.0 {
+                1.0 / hz
+            } else {
+                1.0 / 2.0
+            }
+        }
+    }
+}
+
+impl BuiltinModule for LfoModule {
+    fn kind(&self) -> ModuleKind {
+        ModuleKind::Lfo
+    }
+
+    fn control(&self) -> Arc<ModuleControl> {
+        Arc::clone(&self.control)
+    }
+
+    fn state(&self) -> ModuleState {
+        self.control.state()
+    }
+
+    fn set_state(&mut self, state: &ModuleState) -> bool {
+        if !self.control.set_state(state) {
+            return false;
+        }
+        self.phase = f64::from(param(&state.params, 5)).rem_euclid(1.0);
+        true
+    }
+
+    fn configure(&mut self, sample_rate: f64, max_block_size: usize) -> Result<()> {
+        validate_configure(sample_rate, max_block_size)?;
+        self.sample_rate = sample_rate;
+        let state = self.control.state();
+        self.phase = f64::from(param(&state.params, 5)).rem_euclid(1.0);
+        self.reset_random();
+        Ok(())
+    }
+
+    fn process(&mut self, context: &mut ModuleProcessContext<'_, '_, '_, '_, '_>) -> bool {
+        if context.num_samples == 0 {
+            return true;
+        }
+        if !self.sample_rate.is_finite() || self.sample_rate <= 0.0 {
+            return false;
+        }
+        let parameters = context.parameters;
+        let retrigger = toggle(parameters, 8);
+        if retrigger {
+            if let Some(midi_in) = context.midi_in.first() {
+                let has_note_on = midi_in.iter().any(|event| {
+                    matches!(
+                        *event,
+                        MidiEvent::NoteOn {
+                            velocity,
+                            ..
+                        } if velocity > 0.0
+                    )
+                });
+                if has_note_on {
+                    self.phase = f64::from(param(parameters, 5)).rem_euclid(1.0);
+                }
+            }
+        }
+        let waveform = discrete(parameters, 1, LFO_WAVEFORM_LABELS.en.len());
+        let polarity_bipolar = toggle(parameters, 7);
+        let depth = param(parameters, 6);
+        let tempo = context.transport.tempo;
+        let period = self.period_seconds(parameters, tempo).max(1.0 / self.sample_rate);
+        let delta = context.num_samples as f64 / (period * self.sample_rate);
+
+        // Compute the output for the current phase before advancing for this block.
+        let raw = self.waveform(waveform, self.phase) * depth;
+        let normalized = if polarity_bipolar {
+            0.5 + 0.5 * raw
+        } else {
+            (0.5 + 0.5 * raw) * depth
+        };
+        self.control.set_modulation(normalized);
+
+        let mut new_phase = self.phase + delta;
+        if new_phase >= 1.0 {
+            let wraps = new_phase.floor() as i64;
+            new_phase -= wraps as f64;
+            if waveform == 5 || waveform == 6 {
+                for _ in 0..wraps.min(64) {
+                    if waveform == 5 {
+                        self.random_value = self.next_random();
+                    } else {
+                        self.smooth_from = self.smooth_to;
+                        self.smooth_to = self.next_random();
+                    }
+                }
+            }
+        }
+        self.phase = new_phase.rem_euclid(1.0);
+        self.control.set_phase(self.phase as f32);
+        true
+    }
+
+    fn all_notes_off(&mut self) {
+        let state = self.control.state();
+        self.phase = f64::from(param(&state.params, 5)).rem_euclid(1.0);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Step sequencer modulator
+// ---------------------------------------------------------------------------------------------
+
+/// Maps an absolute step counter to a step index for the selected direction. All modes are pure
+/// functions of the counter, so transport jumps/loops re-sync cleanly and the audio thread keeps
+/// no heap state.
+fn step_sequencer_step_index(counter: u64, count: usize, direction: usize) -> usize {
+    let count = count.clamp(1, MODULE_SEQUENCER_MAX_STEPS) as u64;
+    match direction {
+        0 => (counter % count) as usize,
+        1 => (count - 1 - (counter % count)) as usize,
+        2 => {
+            if count <= 1 {
+                0
+            } else {
+                let period = 2 * count - 2;
+                let position = counter % period;
+                if position < count {
+                    position as usize
+                } else {
+                    (period - position) as usize
+                }
+            }
+        }
+        _ => {
+            // Deterministic per-step hash so Random works across transport jumps and loops.
+            let mut x = counter
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(0xD1B5_4A32_D192_ED03);
+            x ^= x >> 30;
+            x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x ^= x >> 27;
+            x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+            x ^= x >> 31;
+            (x % count) as usize
+        }
+    }
+}
+
+struct StepSequencerModule {
+    control: Arc<ModuleControl>,
+    sample_rate: f64,
+    /// Free-running step clock (in steps) used when the DAW transport is stopped.
+    free_clock: f64,
+}
+
+impl StepSequencerModule {
+    fn new(control: Arc<ModuleControl>) -> Self {
+        Self {
+            control,
+            sample_rate: 48_000.0,
+            free_clock: 0.0,
+        }
+    }
+}
+
+impl BuiltinModule for StepSequencerModule {
+    fn kind(&self) -> ModuleKind {
+        ModuleKind::StepSequencer
+    }
+
+    fn control(&self) -> Arc<ModuleControl> {
+        Arc::clone(&self.control)
+    }
+
+    fn state(&self) -> ModuleState {
+        self.control.state()
+    }
+
+    fn set_state(&mut self, state: &ModuleState) -> bool {
+        self.control.set_state(state)
+    }
+
+    fn configure(&mut self, sample_rate: f64, max_block_size: usize) -> Result<()> {
+        validate_configure(sample_rate, max_block_size)?;
+        self.sample_rate = sample_rate;
+        self.free_clock = 0.0;
+        self.control.set_modulation(0.0);
+        self.control.set_phase(0.0);
+        Ok(())
+    }
+
+    fn process(&mut self, context: &mut ModuleProcessContext<'_, '_, '_, '_, '_>) -> bool {
+        let n = context.num_samples;
+        if n == 0 {
+            return true;
+        }
+        if !self.sample_rate.is_finite() || self.sample_rate <= 0.0 {
+            return false;
+        }
+        let parameters = context.parameters;
+        let division = discrete(parameters, 1, LFO_DIVISION_BEATS.len());
+        let step_beats = LFO_DIVISION_BEATS.get(division).copied().unwrap_or(0.25);
+        let tempo = if context.transport.tempo.is_finite() && context.transport.tempo > 0.0 {
+            context.transport.tempo
+        } else {
+            120.0
+        };
+        let step_seconds = (60.0 / tempo) * step_beats;
+        let step_samples = (step_seconds * self.sample_rate).max(1.0);
+        let step_count = STEP_SEQUENCER_PARAMS[1]
+            .normalized_to_plain(param(parameters, 2))
+            .round()
+            .clamp(1.0, MODULE_SEQUENCER_MAX_STEPS as f64) as usize;
+        let direction = discrete(parameters, 3, STEP_SEQUENCER_DIRECTION_LABELS.en.len());
+        let smooth = param(parameters, 4);
+        let amount = param(parameters, 5);
+
+        let clock = if context.transport.playing {
+            // Grid-synced to the DAW transport position (in quarter notes).
+            (context.transport.pos_beats / step_beats).max(0.0)
+        } else {
+            let clock = self.free_clock.max(0.0);
+            self.free_clock = clock + n as f64 / step_samples;
+            clock
+        };
+        let whole = clock.floor();
+        let fraction = (clock - whole).clamp(0.0, 1.0) as f32;
+        let counter = whole.max(0.0) as u64;
+        let step_index = step_sequencer_step_index(counter, step_count, direction);
+        let previous_index =
+            step_sequencer_step_index(counter.saturating_sub(1), step_count, direction);
+        let current_value = self.control.sequencer_step(step_index);
+        let previous_value = self.control.sequencer_step(previous_index);
+        let smoothed = if smooth <= 1e-6 {
+            current_value
+        } else {
+            let t = (fraction / smooth).clamp(0.0, 1.0);
+            previous_value + (current_value - previous_value) * t
+        };
+        let output = module_sanitize((smoothed * amount).clamp(0.0, 1.0));
+        self.control.set_modulation(output);
+        self.control
+            .set_phase((step_index as f32 + 0.5) / MODULE_SEQUENCER_MAX_STEPS as f32);
+        true
+    }
+
+    fn all_notes_off(&mut self) {
+        self.free_clock = 0.0;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// ADSR envelope
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnvelopeStage {
+    Idle,
+    Attack,
+    Decay,
+    Sustain,
+    Release,
+}
+
+struct EnvelopeModule {
+    control: Arc<ModuleControl>,
+    sample_rate: f64,
+    stage: EnvelopeStage,
+    level: f32,
+    release_step: f32,
+    held_notes: u16,
+    attack_curve: f32,
+    decay_curve: f32,
+    release_curve: f32,
+    sustain: f32,
+}
+
+impl EnvelopeModule {
+    fn new(control: Arc<ModuleControl>) -> Self {
+        Self {
+            control,
+            sample_rate: 48_000.0,
+            stage: EnvelopeStage::Idle,
+            level: 0.0,
+            release_step: 0.0,
+            held_notes: 0,
+            attack_curve: 1.0,
+            decay_curve: 1.0,
+            release_curve: 1.0,
+            sustain: 0.7,
+        }
+    }
+
+    fn curve_exponent(normalized: f32) -> f32 {
+        4.0f32.powf(2.0 * (sanitize_normalized(normalized) - 0.5)).clamp(0.2, 5.0)
+    }
+
+    fn output(&self) -> f32 {
+        match self.stage {
+            EnvelopeStage::Idle => 0.0,
+            EnvelopeStage::Attack => self.level.clamp(0.0, 1.0).powf(self.attack_curve),
+            EnvelopeStage::Decay => {
+                let sustain = self.sustain.clamp(0.0, 1.0);
+                let span = 1.0 - sustain;
+                if span <= 1e-6 {
+                    sustain
+                } else {
+                    let ratio = ((self.level - sustain) / span).clamp(0.0, 1.0);
+                    sustain + span * ratio.powf(self.decay_curve)
+                }
+            }
+            EnvelopeStage::Sustain => self.sustain.clamp(0.0, 1.0),
+            EnvelopeStage::Release => {
+                self.level.clamp(0.0, 1.0).powf(self.release_curve)
+            }
+        }
+    }
+
+    fn handle_event(&mut self, event: &MidiEvent, release_samples: f32) {
+        match *event {
+            MidiEvent::NoteOn { velocity, .. } if velocity > 0.0 => {
+                self.held_notes = self.held_notes.saturating_add(1);
+                self.stage = EnvelopeStage::Attack;
+            }
+            MidiEvent::NoteOn { .. } | MidiEvent::NoteOff { .. } => {
+                self.held_notes = self.held_notes.saturating_sub(1);
+                if self.held_notes == 0
+                    && matches!(
+                        self.stage,
+                        EnvelopeStage::Attack | EnvelopeStage::Decay | EnvelopeStage::Sustain
+                    )
+                {
+                    self.stage = EnvelopeStage::Release;
+                    self.release_step = if release_samples > 0.0 {
+                        self.level.max(0.0) / release_samples
+                    } else {
+                        1.0
+                    };
+                    if self.level <= 0.0 {
+                        self.stage = EnvelopeStage::Idle;
+                    }
+                }
+            }
+            MidiEvent::ControlChange {
+                controller: 120 | 123,
+                ..
+            } => {
+                self.held_notes = 0;
+                if self.stage != EnvelopeStage::Idle {
+                    self.stage = EnvelopeStage::Release;
+                    self.release_step = if release_samples > 0.0 {
+                        self.level.max(0.0) / release_samples
+                    } else {
+                        1.0
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl BuiltinModule for EnvelopeModule {
+    fn kind(&self) -> ModuleKind {
+        ModuleKind::Envelope
+    }
+
+    fn control(&self) -> Arc<ModuleControl> {
+        Arc::clone(&self.control)
+    }
+
+    fn state(&self) -> ModuleState {
+        self.control.state()
+    }
+
+    fn set_state(&mut self, state: &ModuleState) -> bool {
+        self.control.set_state(state)
+    }
+
+    fn configure(&mut self, sample_rate: f64, max_block_size: usize) -> Result<()> {
+        validate_configure(sample_rate, max_block_size)?;
+        self.sample_rate = sample_rate;
+        self.stage = EnvelopeStage::Idle;
+        self.level = 0.0;
+        self.release_step = 0.0;
+        self.held_notes = 0;
+        self.control.set_modulation(0.0);
+        self.control.set_phase(0.0);
+        Ok(())
+    }
+
+    fn process(&mut self, context: &mut ModuleProcessContext<'_, '_, '_, '_, '_>) -> bool {
+        let n = context.num_samples;
+        if n == 0 {
+            return true;
+        }
+        if !self.sample_rate.is_finite() || self.sample_rate <= 0.0 {
+            return false;
+        }
+        let sr = self.sample_rate as f32;
+        let parameters = context.parameters;
+        let attack = ENVELOPE_PARAMS[0].normalized_to_plain(param(parameters, 1)) as f32;
+        let decay = ENVELOPE_PARAMS[1].normalized_to_plain(param(parameters, 2)) as f32;
+        let sustain = param(parameters, 3);
+        let release = ENVELOPE_PARAMS[3].normalized_to_plain(param(parameters, 4)) as f32;
+        self.sustain = sustain;
+        self.attack_curve = Self::curve_exponent(param(parameters, 5));
+        self.decay_curve = Self::curve_exponent(param(parameters, 6));
+        self.release_curve = Self::curve_exponent(param(parameters, 7));
+
+        let attack_samples = (attack.max(0.001) * sr).max(1.0);
+        let decay_samples = (decay.max(0.001) * sr).max(1.0);
+        let release_samples = (release.max(0.001) * sr).max(1.0);
+        let attack_step = 1.0 / attack_samples;
+        let decay_step = (1.0 - sustain) / decay_samples;
+
+        let midi_in = context.midi_in.first().map(Vec::as_slice).unwrap_or(&[]);
+        let mut event_index = 0usize;
+        for sample in 0..n {
+            while let Some(event) = midi_in.get(event_index) {
+                if event.offset() as usize > sample {
+                    break;
+                }
+                self.handle_event(event, release_samples);
+                event_index += 1;
+            }
+            match self.stage {
+                EnvelopeStage::Idle => {}
+                EnvelopeStage::Attack => {
+                    self.level += attack_step;
+                    if self.level >= 1.0 {
+                        self.level = 1.0;
+                        self.stage = EnvelopeStage::Decay;
+                    }
+                }
+                EnvelopeStage::Decay => {
+                    self.level -= decay_step;
+                    if self.level <= sustain {
+                        self.level = sustain;
+                        self.stage = EnvelopeStage::Sustain;
+                    }
+                }
+                EnvelopeStage::Sustain => {
+                    self.level = sustain;
+                }
+                EnvelopeStage::Release => {
+                    self.level -= self.release_step;
+                    if self.level <= 0.0 {
+                        self.level = 0.0;
+                        self.stage = EnvelopeStage::Idle;
+                    }
+                }
+            }
+        }
+        // Handle events whose offset equals the block end (clamped by the graph to n - 1, but keep
+        // robust against direct callers).
+        while let Some(event) = midi_in.get(event_index) {
+            self.handle_event(event, release_samples);
+            event_index += 1;
+        }
+        let output = module_sanitize(self.output());
+        self.control.set_modulation(output);
+        self.control.set_phase(self.level.clamp(0.0, 1.0));
+        true
+    }
+
+    fn all_notes_off(&mut self) {
+        self.held_notes = 0;
+        if matches!(
+            self.stage,
+            EnvelopeStage::Attack | EnvelopeStage::Decay | EnvelopeStage::Sustain
+        ) {
+            self.stage = EnvelopeStage::Release;
+            self.release_step = if self.sample_rate > 0.0 {
+                self.level.max(0.0) / (0.01 * self.sample_rate as f32)
+            } else {
+                1.0
+            };
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Filter
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Default)]
+struct BiquadState {
+    z1: f32,
+    z2: f32,
+}
+
+impl BiquadState {
+    #[inline]
+    fn process(&mut self, coeffs: &BiquadCoeffs, input: f32) -> f32 {
+        let output = coeffs.b0 * input + self.z1;
+        self.z1 = coeffs.b1 * input - coeffs.a1 * output + self.z2;
+        self.z2 = coeffs.b2 * input - coeffs.a2 * output;
+        output
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct BiquadCoeffs {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+}
+
+impl BiquadCoeffs {
+    fn design(kind: usize, cutoff_hz: f32, q: f32, sample_rate: f32) -> Self {
+        let cutoff = cutoff_hz.clamp(10.0, sample_rate * 0.49);
+        let w0 = std::f32::consts::TAU * cutoff / sample_rate;
+        let cos = w0.cos();
+        let sin = w0.sin();
+        let q = q.max(0.05);
+        let alpha = sin / (2.0 * q);
+        let (b0, b1, b2) = match kind {
+            1 => {
+                // High-pass
+                let b0 = (1.0 + cos) * 0.5;
+                (b0, -(1.0 + cos), b0)
+            }
+            2 => {
+                // Band-pass (constant 0 dB peak gain)
+                (alpha, 0.0, -alpha)
+            }
+            3 => {
+                // Notch
+                (1.0, -2.0 * cos, 1.0)
+            }
+            _ => {
+                // Low-pass
+                let b0 = (1.0 - cos) * 0.5;
+                (b0, 1.0 - cos, b0)
+            }
+        };
+        let a0 = 1.0 + alpha;
+        let a1 = -2.0 * cos;
+        let a2 = 1.0 - alpha;
+        Self {
+            b0: b0 / a0,
+            b1: b1 / a0,
+            b2: b2 / a0,
+            a1: a1 / a0,
+            a2: a2 / a0,
+        }
+    }
+}
+
+const FILTER_TYPE_COUNT: usize = 15;
+const FILTER_TYPE_LOW_PASS: usize = 0;
+const FILTER_TYPE_ANALOG: usize = 4;
+const FILTER_TYPE_DIRTY: usize = 5;
+const FILTER_TYPE_LADDER: usize = 6;
+const FILTER_TYPE_DIGITAL: usize = 7;
+const FILTER_TYPE_NOTCH_BLEND: usize = 8;
+const FILTER_TYPE_BPN: usize = 9;
+const FILTER_TYPE_DIODE: usize = 10;
+const FILTER_TYPE_FORMANT: usize = 11;
+const FILTER_TYPE_COMB: usize = 12;
+const FILTER_TYPE_PHASER: usize = 13;
+const FILTER_TYPE_SPECTRAL: usize = 14;
+const FILTER_COMB_MAX_DELAY: usize = 4096;
+
+#[inline]
+fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+fn formant_vowel(vowel_set: usize, vowel: usize) -> ([f32; 4], [f32; 4]) {
+    const A_F: [f32; 4] = [800.0, 1150.0, 2900.0, 3900.0];
+    const A_G: [f32; 4] = [1.0, 0.7, 0.35, 0.22];
+    const O_F: [f32; 4] = [450.0, 800.0, 2830.0, 3800.0];
+    const O_G: [f32; 4] = [1.0, 0.75, 0.28, 0.18];
+    const I_F: [f32; 4] = [325.0, 700.0, 2530.0, 3500.0];
+    const I_G: [f32; 4] = [1.0, 0.5, 0.32, 0.18];
+    const E_F: [f32; 4] = [400.0, 1600.0, 2700.0, 3300.0];
+    const E_G: [f32; 4] = [1.0, 0.65, 0.35, 0.2];
+    const U_F: [f32; 4] = [350.0, 600.0, 2700.0, 3300.0];
+    const U_G: [f32; 4] = [1.0, 0.55, 0.24, 0.14];
+    match (vowel_set, vowel) {
+        (0, 0) | (1, 0) => (A_F, A_G),
+        (0, 1) => (O_F, O_G),
+        (0, 2) => (I_F, I_G),
+        (0, 3) => (E_F, E_G),
+        (1, 1) => (I_F, I_G),
+        (1, 2) => (U_F, U_G),
+        _ => (O_F, O_G),
+    }
+}
+
+/// Band-Pass / Peak / Notch morphing biquad with a shared denominator so intermediate morph
+/// positions never lose volume. `morph` goes from 0 (band-pass) through 0.5 (peak) to 1 (notch).
+fn design_bpn(morph: f32, cutoff_hz: f32, q: f32, sample_rate: f32) -> BiquadCoeffs {
+    let cutoff = cutoff_hz.clamp(10.0, sample_rate * 0.49);
+    let w0 = std::f32::consts::TAU * cutoff / sample_rate;
+    let cos = w0.cos();
+    let sin = w0.sin();
+    let q = q.max(0.05);
+    let alpha = sin / (2.0 * q);
+    let a0 = 1.0 + alpha;
+    let a1 = -2.0 * cos / a0;
+    let a2 = (1.0 - alpha) / a0;
+    let bp_b0 = alpha / a0;
+    let bp_b1 = 0.0;
+    let bp_b2 = -alpha / a0;
+    let notch_b0 = 1.0 / a0;
+    let notch_b1 = a1;
+    let notch_b2 = 1.0 / a0;
+    let peak_gain = (0.4 + q * 0.9).min(9.0);
+    // Peak = dry + gain * band-pass, expressed over the same normalized denominator.
+    let peak_b0 = 1.0 + peak_gain * bp_b0;
+    let peak_b1 = a1;
+    let peak_b2 = a2 + peak_gain * bp_b2;
+    let morph = sanitize_normalized(morph);
+    let (b0, b1, b2) = if morph <= 0.5 {
+        let t = morph / 0.5;
+        (
+            lerp_f32(bp_b0, peak_b0, t),
+            lerp_f32(bp_b1, peak_b1, t),
+            lerp_f32(bp_b2, peak_b2, t),
+        )
+    } else {
+        let t = (morph - 0.5) / 0.5;
+        (
+            lerp_f32(peak_b0, notch_b0, t),
+            lerp_f32(peak_b1, notch_b1, t),
+            lerp_f32(peak_b2, notch_b2, t),
+        )
+    };
+    BiquadCoeffs {
+        b0,
+        b1,
+        b2,
+        a1,
+        a2,
+    }
+}
+
+struct FilterModule {
+    control: Arc<ModuleControl>,
+    sample_rate: f64,
+    /// Per-channel biquad states (up to four poles per channel for cascaded modes).
+    state: [[BiquadState; 4]; 2],
+    ladder_state: [[f32; 4]; 2],
+    diode_state: [[f32; 4]; 2],
+    formant_state: [[BiquadState; 4]; 2],
+    comb_buffer: [Vec<f32>; 2],
+    comb_write: [usize; 2],
+    phaser_state: [[f32; 8]; 2],
+    phaser_feedback: [f32; 2],
+    spectral_state: [[BiquadState; 4]; 2],
+    current_cutoff: f32,
+    current_resonance: f32,
+    current_drive: f32,
+    current_morph: f32,
+    current_spread: f32,
+    current_transpose: f32,
+    current_mix: f32,
+    initialized: bool,
+}
+
+impl FilterModule {
+    fn new(control: Arc<ModuleControl>) -> Self {
+        Self {
+            control,
+            sample_rate: 48_000.0,
+            state: [[BiquadState::default(); 4]; 2],
+            ladder_state: [[0.0; 4]; 2],
+            diode_state: [[0.0; 4]; 2],
+            formant_state: [[BiquadState::default(); 4]; 2],
+            comb_buffer: [
+                vec![0.0; FILTER_COMB_MAX_DELAY],
+                vec![0.0; FILTER_COMB_MAX_DELAY],
+            ],
+            comb_write: [0; 2],
+            phaser_state: [[0.0; 8]; 2],
+            phaser_feedback: [0.0; 2],
+            spectral_state: [[BiquadState::default(); 4]; 2],
+            current_cutoff: 0.5,
+            current_resonance: 0.1,
+            current_drive: 0.2,
+            current_morph: 0.5,
+            current_spread: 0.5,
+            current_transpose: 0.5,
+            current_mix: 0.5,
+            initialized: false,
+        }
+    }
+
+    fn reset_state(&mut self) {
+        self.state = [[BiquadState::default(); 4]; 2];
+        self.ladder_state = [[0.0; 4]; 2];
+        self.diode_state = [[0.0; 4]; 2];
+        self.formant_state = [[BiquadState::default(); 4]; 2];
+        for buffer in &mut self.comb_buffer {
+            buffer.fill(0.0);
+        }
+        self.comb_write = [0; 2];
+        self.phaser_state = [[0.0; 8]; 2];
+        self.phaser_feedback = [0.0; 2];
+        self.spectral_state = [[BiquadState::default(); 4]; 2];
+    }
+}
+
+impl BuiltinModule for FilterModule {
+    fn kind(&self) -> ModuleKind {
+        ModuleKind::Filter
+    }
+
+    fn control(&self) -> Arc<ModuleControl> {
+        Arc::clone(&self.control)
+    }
+
+    fn state(&self) -> ModuleState {
+        self.control.state()
+    }
+
+    fn set_state(&mut self, state: &ModuleState) -> bool {
+        self.control.set_state(state)
+    }
+
+    fn configure(&mut self, sample_rate: f64, max_block_size: usize) -> Result<()> {
+        validate_configure(sample_rate, max_block_size)?;
+        self.sample_rate = sample_rate;
+        self.reset_state();
+        self.initialized = false;
+        Ok(())
+    }
+
+    fn process(&mut self, context: &mut ModuleProcessContext<'_, '_, '_, '_, '_>) -> bool {
+        let n = context.num_samples;
+        if n == 0 {
+            return true;
+        }
+        if context.outputs.is_empty() || !self.sample_rate.is_finite() || self.sample_rate <= 0.0 {
+            return false;
+        }
+        let parameters = context.parameters;
+        let filter_kind = discrete(parameters, 1, FILTER_TYPE_COUNT);
+        let cutoff_norm = param(parameters, 2);
+        let resonance_norm = param(parameters, 3);
+        let slope_24 = toggle(parameters, 4);
+        let drive_norm = param(parameters, 5);
+        let morph_norm = param(parameters, 6);
+        let spread_norm = param(parameters, 7);
+        let transpose_norm = param(parameters, 8);
+        let mix_norm = param(parameters, 9);
+        let vowel_set = discrete(parameters, 10, 2);
+        let diode_variant = discrete(parameters, 11, 2);
+        let phaser_variant = discrete(parameters, 12, 2);
+        if !self.initialized {
+            self.current_cutoff = cutoff_norm;
+            self.current_resonance = resonance_norm;
+            self.current_drive = drive_norm;
+            self.current_morph = morph_norm;
+            self.current_spread = spread_norm;
+            self.current_transpose = transpose_norm;
+            self.current_mix = mix_norm;
+            self.initialized = true;
+        } else {
+            // One-pole smoothing at control rate avoids clicks when parameters are modulated.
+            self.current_cutoff += (cutoff_norm - self.current_cutoff) * 0.25;
+            self.current_resonance += (resonance_norm - self.current_resonance) * 0.25;
+            self.current_drive += (drive_norm - self.current_drive) * 0.25;
+            self.current_morph += (morph_norm - self.current_morph) * 0.25;
+            self.current_spread += (spread_norm - self.current_spread) * 0.25;
+            self.current_transpose += (transpose_norm - self.current_transpose) * 0.25;
+            self.current_mix += (mix_norm - self.current_mix) * 0.25;
+        }
+        let sr = self.sample_rate as f32;
+        let cutoff_hz = FILTER_PARAMS[1].normalized_to_plain(self.current_cutoff) as f32;
+        let resonance = sanitize_normalized(self.current_resonance);
+        let q = (0.5 * 40.0f32.powf(resonance)).max(0.05);
+        let drive = sanitize_normalized(self.current_drive);
+        let morph = sanitize_normalized(self.current_morph);
+        let spread = sanitize_normalized(self.current_spread);
+        let transpose_semitones =
+            FILTER_PARAMS[7].normalized_to_plain(self.current_transpose) as f32;
+        let transpose_factor = 2.0f32.powf(transpose_semitones / 12.0);
+        let mix = sanitize_normalized(self.current_mix);
+        let stages = if slope_24 { 2usize } else { 1usize };
+        let input_channels = context.inputs.first().map(|bus| bus.channels).unwrap_or(&[]);
+        let Some(output_bus) = context.outputs.first_mut() else {
+            return false;
+        };
+        let output_channels = output_bus.channels.len();
+
+        match filter_kind {
+            FILTER_TYPE_ANALOG => {
+                let coeffs = BiquadCoeffs::design(
+                    FILTER_TYPE_LOW_PASS,
+                    cutoff_hz,
+                    q * 0.9,
+                    sr,
+                );
+                let pre_gain = 1.0 + drive * 1.5;
+                for sample in 0..n {
+                    for channel in 0..output_channels {
+                        let input = input_channels
+                            .get(channel)
+                            .and_then(|data| data.get(sample))
+                            .copied()
+                            .unwrap_or(0.0);
+                        let ch = channel.min(1);
+                        let mut value = (input * pre_gain).tanh();
+                        for state in self.state[ch].iter_mut().take(stages) {
+                            value = state.process(&coeffs, value);
+                        }
+                        if let Some(destination) = output_bus
+                            .channels
+                            .get_mut(channel)
+                            .and_then(|data| data.get_mut(sample))
+                        {
+                            *destination = module_sanitize(value);
+                        }
+                    }
+                }
+            }
+            FILTER_TYPE_DIRTY => {
+                let coeffs = BiquadCoeffs::design(
+                    FILTER_TYPE_LOW_PASS,
+                    cutoff_hz,
+                    q * 1.15,
+                    sr,
+                );
+                let pre_gain = 1.0 + drive * 8.0;
+                for sample in 0..n {
+                    for channel in 0..output_channels {
+                        let input = input_channels
+                            .get(channel)
+                            .and_then(|data| data.get(sample))
+                            .copied()
+                            .unwrap_or(0.0);
+                        let ch = channel.min(1);
+                        let clipped = (input * pre_gain).tanh();
+                        let mut value = (clipped + 0.35 * clipped * clipped * clipped)
+                            .clamp(-1.2, 1.2);
+                        for state in self.state[ch].iter_mut().take(stages) {
+                            value = state.process(&coeffs, value);
+                        }
+                        value = (value * (1.0 + drive * 1.5)).tanh();
+                        if let Some(destination) = output_bus
+                            .channels
+                            .get_mut(channel)
+                            .and_then(|data| data.get_mut(sample))
+                        {
+                            *destination = module_sanitize(value);
+                        }
+                    }
+                }
+            }
+            FILTER_TYPE_LADDER => {
+                let fc = cutoff_hz.clamp(10.0, sr * 0.45);
+                let g = (1.0 - (-std::f32::consts::TAU * fc / sr).exp()).clamp(0.001, 0.99);
+                let pole_count = if slope_24 { 4usize } else { 2usize };
+                let feedback_gain = resonance * 4.2;
+                let pre_gain = 1.0 + drive * 2.0;
+                for sample in 0..n {
+                    for channel in 0..output_channels {
+                        let input = input_channels
+                            .get(channel)
+                            .and_then(|data| data.get(sample))
+                            .copied()
+                            .unwrap_or(0.0);
+                        let ch = channel.min(1);
+                        let last = self.ladder_state[ch][pole_count - 1];
+                        let mut value = (input * pre_gain - last * feedback_gain).tanh();
+                        for state in self.ladder_state[ch].iter_mut().take(pole_count) {
+                            *state += g * (value - *state);
+                            value = *state;
+                        }
+                        if let Some(destination) = output_bus
+                            .channels
+                            .get_mut(channel)
+                            .and_then(|data| data.get_mut(sample))
+                        {
+                            *destination = module_sanitize(value);
+                        }
+                    }
+                }
+            }
+            FILTER_TYPE_DIGITAL => {
+                let coeffs = BiquadCoeffs::design(
+                    FILTER_TYPE_LOW_PASS,
+                    cutoff_hz,
+                    (q * 1.15).min(30.0),
+                    sr,
+                );
+                for sample in 0..n {
+                    for channel in 0..output_channels {
+                        let input = input_channels
+                            .get(channel)
+                            .and_then(|data| data.get(sample))
+                            .copied()
+                            .unwrap_or(0.0);
+                        let ch = channel.min(1);
+                        let mut value = input;
+                        for state in self.state[ch].iter_mut().take(stages) {
+                            value = state.process(&coeffs, value);
+                        }
+                        if let Some(destination) = output_bus
+                            .channels
+                            .get_mut(channel)
+                            .and_then(|data| data.get_mut(sample))
+                        {
+                            *destination = module_sanitize(value);
+                        }
+                    }
+                }
+            }
+            FILTER_TYPE_NOTCH_BLEND => {
+                let coeffs_lp = BiquadCoeffs::design(FILTER_TYPE_LOW_PASS, cutoff_hz, q, sr);
+                let coeffs_hp = BiquadCoeffs::design(1, cutoff_hz, q, sr);
+                let blend = 0.5 * morph;
+                for sample in 0..n {
+                    for channel in 0..output_channels {
+                        let input = input_channels
+                            .get(channel)
+                            .and_then(|data| data.get(sample))
+                            .copied()
+                            .unwrap_or(0.0);
+                        let ch = channel.min(1);
+                        let mut lp = input;
+                        for state in self.state[ch].iter_mut().take(stages) {
+                            lp = state.process(&coeffs_lp, lp);
+                        }
+                        let mut hp = input;
+                        for state in self.state[ch][2..2 + stages].iter_mut() {
+                            hp = state.process(&coeffs_hp, hp);
+                        }
+                        let notch = lp + hp;
+                        let value = notch * (1.0 - blend) + input * blend;
+                        if let Some(destination) = output_bus
+                            .channels
+                            .get_mut(channel)
+                            .and_then(|data| data.get_mut(sample))
+                        {
+                            *destination = module_sanitize(value);
+                        }
+                    }
+                }
+            }
+            FILTER_TYPE_BPN => {
+                let coeffs = design_bpn(morph, cutoff_hz, q, sr);
+                for sample in 0..n {
+                    for channel in 0..output_channels {
+                        let input = input_channels
+                            .get(channel)
+                            .and_then(|data| data.get(sample))
+                            .copied()
+                            .unwrap_or(0.0);
+                        let ch = channel.min(1);
+                        let value = self.state[ch][0].process(&coeffs, input);
+                        if let Some(destination) = output_bus
+                            .channels
+                            .get_mut(channel)
+                            .and_then(|data| data.get_mut(sample))
+                        {
+                            *destination = module_sanitize(value);
+                        }
+                    }
+                }
+            }
+            FILTER_TYPE_DIODE => {
+                let fc = cutoff_hz.clamp(10.0, sr * 0.45);
+                let g = (1.0 - (-std::f32::consts::TAU * fc / sr).exp()).clamp(0.001, 0.99);
+                let pole_count = if slope_24 { 4usize } else { 2usize };
+                let feedback_gain = resonance * if diode_variant == 0 { 3.8 } else { 4.4 };
+                let saturation = 1.0 + drive * 2.5;
+                for sample in 0..n {
+                    for channel in 0..output_channels {
+                        let input = input_channels
+                            .get(channel)
+                            .and_then(|data| data.get(sample))
+                            .copied()
+                            .unwrap_or(0.0);
+                        let ch = channel.min(1);
+                        let last = self.diode_state[ch][pole_count - 1];
+                        let fb = (last * saturation).tanh();
+                        let mut value = (input - fb * feedback_gain).tanh();
+                        for state in self.diode_state[ch].iter_mut().take(pole_count) {
+                            *state += g * (value - *state);
+                            value = *state;
+                        }
+                        let value = if diode_variant == 0 {
+                            value * 1.1 + input * 0.35
+                        } else {
+                            value
+                        };
+                        if let Some(destination) = output_bus
+                            .channels
+                            .get_mut(channel)
+                            .and_then(|data| data.get_mut(sample))
+                        {
+                            *destination = module_sanitize(value);
+                        }
+                    }
+                }
+            }
+            FILTER_TYPE_FORMANT => {
+                let position = morph * 3.0;
+                let vowel_a = position.floor().min(2.0) as usize;
+                let frac = position - vowel_a as f32;
+                let (freq_a, gain_a) = formant_vowel(vowel_set, vowel_a);
+                let (freq_b, gain_b) = formant_vowel(vowel_set, (vowel_a + 1).min(3));
+                let cutoff_factor = (cutoff_hz / 1000.0).clamp(0.25, 4.0);
+                let spacing = 0.6 + spread * 0.8;
+                let mut coeffs = [[BiquadCoeffs::default(); 4]; 2];
+                let mut gains = [0.0f32; 4];
+                for index in 0..4 {
+                    gains[index] = lerp_f32(gain_a[index], gain_b[index], frac);
+                    let mut frequency = lerp_f32(freq_a[index], freq_b[index], frac);
+                    frequency = 1000.0 + (frequency - 1000.0) * spacing;
+                    frequency = (frequency * cutoff_factor * transpose_factor).clamp(60.0, sr * 0.45);
+                    let formant_q = (3.0 + resonance * 22.0).clamp(0.5, 30.0);
+                    for (ch, channel_coeffs) in coeffs.iter_mut().enumerate() {
+                        let stereo = if ch == 1 {
+                            1.0 + (spread - 0.5) * 0.04
+                        } else {
+                            1.0
+                        };
+                        channel_coeffs[index] =
+                            BiquadCoeffs::design(2, frequency * stereo, formant_q, sr);
+                    }
+                }
+                for sample in 0..n {
+                    for channel in 0..output_channels {
+                        let input = input_channels
+                            .get(channel)
+                            .and_then(|data| data.get(sample))
+                            .copied()
+                            .unwrap_or(0.0);
+                        let ch = channel.min(1);
+                        let mut value = 0.0f32;
+                        for ((state, coeffs), gain) in self.formant_state[ch]
+                            .iter_mut()
+                            .zip(coeffs[ch].iter())
+                            .zip(gains.iter())
+                        {
+                            value += state.process(coeffs, input) * gain;
+                        }
+                        let value = value * 1.5 + input * 0.05;
+                        if let Some(destination) = output_bus
+                            .channels
+                            .get_mut(channel)
+                            .and_then(|data| data.get_mut(sample))
+                        {
+                            *destination = module_sanitize(value);
+                        }
+                    }
+                }
+            }
+            FILTER_TYPE_COMB => {
+                let buffer_len = FILTER_COMB_MAX_DELAY;
+                let base_delay =
+                    (sr / cutoff_hz.max(20.0)).clamp(2.0, (buffer_len - 2) as f32);
+                let feedback = resonance * 0.92;
+                for sample in 0..n {
+                    for channel in 0..output_channels {
+                        let input = input_channels
+                            .get(channel)
+                            .and_then(|data| data.get(sample))
+                            .copied()
+                            .unwrap_or(0.0);
+                        let ch = channel.min(1);
+                        let stereo = if ch == 1 {
+                            1.0 + (spread - 0.5) * 0.05
+                        } else {
+                            1.0
+                        };
+                        let delay = (base_delay * stereo).clamp(2.0, (buffer_len - 2) as f32);
+                        let write_index = self.comb_write[ch];
+                        let mut read_position = write_index as f32 - delay;
+                        if read_position < 0.0 {
+                            read_position += buffer_len as f32;
+                        }
+                        let i0 = (read_position.floor() as usize) % buffer_len;
+                        let i1 = (i0 + 1) % buffer_len;
+                        let frac = read_position - read_position.floor();
+                        let delayed = {
+                            let buffer = &self.comb_buffer[ch];
+                            buffer[i0] * (1.0 - frac) + buffer[i1] * frac
+                        };
+                        let write_value = module_sanitize(input + delayed * feedback);
+                        self.comb_buffer[ch][write_index] = write_value;
+                        self.comb_write[ch] = (write_index + 1) % buffer_len;
+                        let value = input * (1.0 - mix * 0.5) + delayed * mix;
+                        if let Some(destination) = output_bus
+                            .channels
+                            .get_mut(channel)
+                            .and_then(|data| data.get_mut(sample))
+                        {
+                            *destination = module_sanitize(value);
+                        }
+                    }
+                }
+            }
+            FILTER_TYPE_PHASER => {
+                let pole_count = if slope_24 { 8usize } else { 4usize };
+                let feedback = (resonance * 0.85).min(0.85);
+                let mut coeffs = [0.0f32; 2];
+                let base_fc = cutoff_hz.clamp(20.0, sr * 0.45);
+                for (ch, coeff) in coeffs.iter_mut().enumerate() {
+                    let stereo = if ch == 1 {
+                        1.0 + (spread - 0.5) * 0.15
+                    } else {
+                        1.0
+                    };
+                    let fc = (base_fc * stereo).clamp(20.0, sr * 0.46);
+                    let t = (std::f32::consts::PI * fc / sr).tan();
+                    *coeff = (t - 1.0) / (t + 1.0);
+                }
+                let polarity = if phaser_variant == 0 { 1.0f32 } else { -1.0f32 };
+                for sample in 0..n {
+                    for channel in 0..output_channels {
+                        let input = input_channels
+                            .get(channel)
+                            .and_then(|data| data.get(sample))
+                            .copied()
+                            .unwrap_or(0.0);
+                        let ch = channel.min(1);
+                        let a = coeffs[ch];
+                        let feedback_signal = (self.phaser_feedback[ch] * feedback).tanh();
+                        let mut value = input + feedback_signal;
+                        for state in self.phaser_state[ch].iter_mut().take(pole_count) {
+                            let output = -a * value + *state;
+                            *state = value + a * output;
+                            value = output;
+                        }
+                        self.phaser_feedback[ch] = value;
+                        let wet = value * polarity;
+                        let value = input * (1.0 - mix * 0.5) + wet * mix;
+                        if let Some(destination) = output_bus
+                            .channels
+                            .get_mut(channel)
+                            .and_then(|data| data.get_mut(sample))
+                        {
+                            *destination = module_sanitize(value);
+                        }
+                    }
+                }
+            }
+            FILTER_TYPE_SPECTRAL => {
+                let base = (cutoff_hz * transpose_factor).clamp(40.0, sr * 0.3);
+                let spacing = 0.7 + spread * 0.6;
+                let tilt = (morph - 0.5) * 2.0;
+                let band_q = (2.0 + resonance * 10.0).clamp(0.7, 14.0);
+                let mut coeffs = [[BiquadCoeffs::default(); 4]; 2];
+                let mut weights = [0.0f32; 4];
+                for index in 0..4 {
+                    let exponent = (index as f32 - 1.5) * spacing;
+                    let ratio = 2.0f32.powf(exponent);
+                    let weight =
+                        (0.75 + tilt * (index as f32 - 1.5) / 1.5 * 0.65).clamp(0.15, 1.4);
+                    weights[index] = weight;
+                    for (ch, channel_coeffs) in coeffs.iter_mut().enumerate() {
+                        let stereo = if ch == 1 {
+                            1.0 + (spread - 0.5) * 0.04
+                        } else {
+                            1.0
+                        };
+                        let center = (base * ratio * stereo).clamp(20.0, sr * 0.46);
+                        channel_coeffs[index] =
+                            BiquadCoeffs::design(2, center, band_q, sr);
+                    }
+                }
+                for sample in 0..n {
+                    for channel in 0..output_channels {
+                        let input = input_channels
+                            .get(channel)
+                            .and_then(|data| data.get(sample))
+                            .copied()
+                            .unwrap_or(0.0);
+                        let ch = channel.min(1);
+                        let mut wet = 0.0f32;
+                        for ((state, coeffs), weight) in self.spectral_state[ch]
+                            .iter_mut()
+                            .zip(coeffs[ch].iter())
+                            .zip(weights.iter())
+                        {
+                            wet += state.process(coeffs, input) * weight;
+                        }
+                        let value = input * (1.0 - mix) + wet * mix * 1.5;
+                        if let Some(destination) = output_bus
+                            .channels
+                            .get_mut(channel)
+                            .and_then(|data| data.get_mut(sample))
+                        {
+                            *destination = module_sanitize(value);
+                        }
+                    }
+                }
+            }
+            _ => {
+                let coeffs = BiquadCoeffs::design(filter_kind, cutoff_hz, q, sr);
+                for sample in 0..n {
+                    for channel in 0..output_channels {
+                        let input = input_channels
+                            .get(channel)
+                            .and_then(|data| data.get(sample))
+                            .copied()
+                            .unwrap_or(0.0);
+                        let ch = channel.min(1);
+                        let mut value = input;
+                        for state in self.state[ch].iter_mut().take(stages) {
+                            value = state.process(&coeffs, value);
+                        }
+                        if let Some(destination) = output_bus
+                            .channels
+                            .get_mut(channel)
+                            .and_then(|data| data.get_mut(sample))
+                        {
+                            *destination = module_sanitize(value);
+                        }
+                    }
+                }
+            }
+        }
+        let _ = &self.control;
+        true
+    }
+
+    fn all_notes_off(&mut self) {
+        // Filter state is continuous; nothing note-related to reset.
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Utility (Ableton Live style: phase L/R, channel mode, width, mono, bass mono, balance, DC)
+// ---------------------------------------------------------------------------------------------
+
+struct UtilityModule {
+    control: Arc<ModuleControl>,
+    sample_rate: f64,
+    current_gain_l: f32,
+    current_gain_r: f32,
+    bass_low_l: f32,
+    bass_low_r: f32,
+    dc_prev_in_l: f32,
+    dc_prev_in_r: f32,
+    dc_prev_out_l: f32,
+    dc_prev_out_r: f32,
+    initialized: bool,
+}
+
+impl UtilityModule {
+    fn new(control: Arc<ModuleControl>) -> Self {
+        Self {
+            control,
+            sample_rate: 48_000.0,
+            current_gain_l: 1.0,
+            current_gain_r: 1.0,
+            bass_low_l: 0.0,
+            bass_low_r: 0.0,
+            dc_prev_in_l: 0.0,
+            dc_prev_in_r: 0.0,
+            dc_prev_out_l: 0.0,
+            dc_prev_out_r: 0.0,
+            initialized: false,
+        }
+    }
+}
+
+impl BuiltinModule for UtilityModule {
+    fn kind(&self) -> ModuleKind {
+        ModuleKind::Utility
+    }
+
+    fn control(&self) -> Arc<ModuleControl> {
+        Arc::clone(&self.control)
+    }
+
+    fn state(&self) -> ModuleState {
+        self.control.state()
+    }
+
+    fn set_state(&mut self, state: &ModuleState) -> bool {
+        self.control.set_state(state)
+    }
+
+    fn configure(&mut self, sample_rate: f64, max_block_size: usize) -> Result<()> {
+        validate_configure(sample_rate, max_block_size)?;
+        self.sample_rate = sample_rate;
+        self.initialized = false;
+        self.bass_low_l = 0.0;
+        self.bass_low_r = 0.0;
+        self.dc_prev_in_l = 0.0;
+        self.dc_prev_in_r = 0.0;
+        self.dc_prev_out_l = 0.0;
+        self.dc_prev_out_r = 0.0;
+        Ok(())
+    }
+
+    fn process(&mut self, context: &mut ModuleProcessContext<'_, '_, '_, '_, '_>) -> bool {
+        let n = context.num_samples;
+        if n == 0 {
+            return true;
+        }
+        if context.outputs.is_empty() {
+            return false;
+        }
+        let parameters = context.parameters;
+        let gain_db = UTILITY_PARAMS[0].normalized_to_plain(param(parameters, 1)) as f32;
+        let gain = 10.0f32.powf(gain_db / 20.0);
+        let balance = (param(parameters, 2) * 2.0 - 1.0).clamp(-1.0, 1.0);
+        let phase_l = if toggle(parameters, 3) { -1.0 } else { 1.0 };
+        let phase_r = if toggle(parameters, 6) { -1.0 } else { 1.0 };
+        let mono = toggle(parameters, 4);
+        let mute = toggle(parameters, 5);
+        let channel_mode = discrete(parameters, 7, UTILITY_CHANNEL_MODE_LABELS.en.len());
+        let width = UTILITY_PARAMS[7].normalized_to_plain(param(parameters, 8)) as f32;
+        let bass_mono = toggle(parameters, 9);
+        let bass_frequency =
+            UTILITY_PARAMS[9].normalized_to_plain(param(parameters, 10)) as f32;
+        let bass_audition = toggle(parameters, 11);
+        let dc_filter = toggle(parameters, 12);
+        let left_balance = if balance > 0.0 { 1.0 - balance } else { 1.0 };
+        let right_balance = if balance < 0.0 { 1.0 + balance } else { 1.0 };
+        let target_gain_l = if mute { 0.0 } else { gain * left_balance };
+        let target_gain_r = if mute { 0.0 } else { gain * right_balance };
+        if !self.initialized {
+            self.current_gain_l = target_gain_l;
+            self.current_gain_r = target_gain_r;
+            self.initialized = true;
+        }
+        let start_l = self.current_gain_l;
+        let start_r = self.current_gain_r;
+        let step_l = (target_gain_l - start_l) / n as f32;
+        let step_r = (target_gain_r - start_r) / n as f32;
+        let sr = if self.sample_rate.is_finite() && self.sample_rate > 0.0 {
+            self.sample_rate as f32
+        } else {
+            48_000.0
+        };
+        let bass_cutoff = bass_frequency.clamp(50.0, 500.0).min(sr * 0.45);
+        let bass_coeff = 1.0 - (-std::f32::consts::TAU * bass_cutoff / sr).exp();
+        let dc_coeff = (-std::f32::consts::TAU * 5.0 / sr).exp();
+        if !dc_filter {
+            self.dc_prev_in_l = 0.0;
+            self.dc_prev_in_r = 0.0;
+            self.dc_prev_out_l = 0.0;
+            self.dc_prev_out_r = 0.0;
+        }
+        let input_channels = context.inputs.first().map(|bus| bus.channels).unwrap_or(&[]);
+        let output_channels = &mut context.outputs[0].channels;
+        let mut gain_l = start_l;
+        let mut gain_r = start_r;
+        for sample in 0..n {
+            gain_l += step_l;
+            gain_r += step_r;
+            let mut left = input_channels
+                .first()
+                .and_then(|data| data.get(sample))
+                .copied()
+                .unwrap_or(0.0);
+            let mut right = input_channels
+                .get(1)
+                .and_then(|data| data.get(sample))
+                .copied()
+                .unwrap_or(left);
+            // Input phase inversion (left/right separately), then channel mode selection.
+            left *= phase_l;
+            right *= phase_r;
+            match channel_mode {
+                1 => right = left, // Left -> both outputs
+                2 => left = right, // Right -> both outputs
+                3 => std::mem::swap(&mut left, &mut right), // Swap
+                _ => {}
+            }
+            // Stereo width (inactive when Left/Right channel mode is selected).
+            if channel_mode == 0 || channel_mode == 3 {
+                let mid = (left + right) * 0.5;
+                let side = (left - right) * 0.5;
+                let mid_gain = if width <= 1.0 { 1.0 } else { (2.0 - width).max(0.0) };
+                left = mid * mid_gain + side * width;
+                right = mid * mid_gain - side * width;
+            }
+            if mono {
+                let summed = (left + right) * 0.5;
+                left = summed;
+                right = summed;
+            }
+            // Bass mono low-band split. The filter always runs so toggling is click-free.
+            self.bass_low_l += bass_coeff * (left - self.bass_low_l);
+            self.bass_low_r += bass_coeff * (right - self.bass_low_r);
+            if bass_audition {
+                let low_mid = (self.bass_low_l + self.bass_low_r) * 0.5;
+                left = low_mid;
+                right = low_mid;
+            } else if bass_mono {
+                let low_mid = (self.bass_low_l + self.bass_low_r) * 0.5;
+                left = (left - self.bass_low_l) + low_mid;
+                right = (right - self.bass_low_r) + low_mid;
+            }
+            if dc_filter {
+                let out_l = left - self.dc_prev_in_l + dc_coeff * self.dc_prev_out_l;
+                self.dc_prev_in_l = left;
+                self.dc_prev_out_l = out_l;
+                let out_r = right - self.dc_prev_in_r + dc_coeff * self.dc_prev_out_r;
+                self.dc_prev_in_r = right;
+                self.dc_prev_out_r = out_r;
+                left = out_l;
+                right = out_r;
+            }
+            if let Some(channel) = output_channels.first_mut() {
+                if let Some(slot) = channel.get_mut(sample) {
+                    *slot = module_sanitize(left * gain_l);
+                }
+            }
+            if let Some(channel) = output_channels.get_mut(1) {
+                if let Some(slot) = channel.get_mut(sample) {
+                    *slot = module_sanitize(right * gain_r);
+                }
+            }
+        }
+        self.current_gain_l = target_gain_l;
+        self.current_gain_r = target_gain_r;
+        let _ = &self.control;
+        true
+    }
+
+    fn all_notes_off(&mut self) {}
+}
+
+// ---------------------------------------------------------------------------------------------
+// MIDI channel selector
+// ---------------------------------------------------------------------------------------------
+
+struct MidiChannelSelectorModule {
+    control: Arc<ModuleControl>,
+    sample_rate: f64,
+}
+
+impl MidiChannelSelectorModule {
+    fn new(control: Arc<ModuleControl>) -> Self {
+        Self {
+            control,
+            sample_rate: 48_000.0,
+        }
+    }
+}
+
+impl BuiltinModule for MidiChannelSelectorModule {
+    fn kind(&self) -> ModuleKind {
+        ModuleKind::MidiChannelSelector
+    }
+
+    fn control(&self) -> Arc<ModuleControl> {
+        Arc::clone(&self.control)
+    }
+
+    fn state(&self) -> ModuleState {
+        self.control.state()
+    }
+
+    fn set_state(&mut self, state: &ModuleState) -> bool {
+        self.control.set_state(state)
+    }
+
+    fn configure(&mut self, sample_rate: f64, max_block_size: usize) -> Result<()> {
+        validate_configure(sample_rate, max_block_size)?;
+        self.sample_rate = sample_rate;
+        Ok(())
+    }
+
+    fn process(&mut self, context: &mut ModuleProcessContext<'_, '_, '_, '_, '_>) -> bool {
+        if context.num_samples == 0 {
+            return true;
+        }
+        if context.midi_out.is_empty() {
+            return false;
+        }
+        let parameters = context.parameters;
+        let remap_mode = toggle(parameters, 1);
+        let remap_in = discrete(parameters, 2, 16) as u8;
+        let remap_out = discrete(parameters, 3, 16) as u8;
+        let mask = self.control.channel_mask();
+        let input = context.midi_in.first().map(Vec::as_slice).unwrap_or(&[]);
+        let output = &mut context.midi_out[0];
+        for &event in input {
+            if output.len() >= MODULE_MIDI_CAPACITY || output.len() >= output.capacity() {
+                break;
+            }
+            let channel = event.channel().min(15);
+            if remap_mode {
+                let mapped = if channel == remap_in {
+                    event.with_channel(remap_out)
+                } else {
+                    event
+                };
+                output.push(mapped);
+            } else if mask & (1u16 << channel) != 0 {
+                output.push(event);
+            }
+        }
+        true
+    }
+
+    fn all_notes_off(&mut self) {}
+}
+
+// ---------------------------------------------------------------------------------------------
+// MIDI splitter
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Default)]
+struct NoteRoute {
+    active: bool,
+    channel: u8,
+    key: u8,
+    /// Bitmask over the 5 outputs (bits 0..3 rules, bit 4 rest).
+    outputs: u8,
+}
+
+struct MidiSplitterModule {
+    control: Arc<ModuleControl>,
+    sample_rate: f64,
+    routes: [NoteRoute; SPLITTER_NOTE_SLOTS],
+}
+
+impl MidiSplitterModule {
+    fn new(control: Arc<ModuleControl>) -> Self {
+        Self {
+            control,
+            sample_rate: 48_000.0,
+            routes: [NoteRoute::default(); SPLITTER_NOTE_SLOTS],
+        }
+    }
+
+    fn store_route(&mut self, channel: u8, key: u8, outputs: u8) {
+        let channel = channel.min(15);
+        let key = key.min(127);
+        // Prefer an existing slot for the same key, otherwise a free slot, otherwise overwrite
+        // the oldest/first slot (bounded fixed table, never allocates).
+        let mut chosen = None;
+        for (index, entry) in self.routes.iter().enumerate() {
+            if entry.active && entry.channel == channel && entry.key == key {
+                chosen = Some(index);
+                break;
+            }
+        }
+        if chosen.is_none() {
+            chosen = self.routes.iter().position(|entry| !entry.active);
+        }
+        let index = chosen.unwrap_or(0);
+        self.routes[index] = NoteRoute {
+            active: outputs != 0,
+            channel,
+            key,
+            outputs,
+        };
+    }
+
+    fn take_route(&mut self, channel: u8, key: u8) -> Option<u8> {
+        let channel = channel.min(15);
+        let key = key.min(127);
+        for entry in self.routes.iter_mut() {
+            if entry.active && entry.channel == channel && entry.key == key {
+                entry.active = false;
+                return Some(entry.outputs);
+            }
+        }
+        None
+    }
+
+    fn route_mask(&self, rules: &[SplitterRule; MODULE_SPLITTER_RULE_COUNT], rest: bool, event: &MidiEvent) -> u8 {
+        let mut mask = 0u8;
+        for (index, rule) in rules.iter().enumerate() {
+            if rule.matches(event) {
+                mask |= 1u8 << index;
+            }
+        }
+        if mask == 0 && rest {
+            mask |= 1u8 << MODULE_SPLITTER_RULE_COUNT;
+        }
+        mask
+    }
+
+    fn push_to_outputs(outputs: &mut [Vec<MidiEvent>], mask: u8, event: MidiEvent) {
+        for port in 0..MODULE_SPLITTER_OUTPUT_COUNT {
+            if mask & (1u8 << port) == 0 {
+                continue;
+            }
+            if let Some(buffer) = outputs.get_mut(port) {
+                if buffer.len() < MODULE_MIDI_CAPACITY && buffer.len() < buffer.capacity() {
+                    buffer.push(event);
+                }
+            }
+        }
+    }
+}
+
+impl BuiltinModule for MidiSplitterModule {
+    fn kind(&self) -> ModuleKind {
+        ModuleKind::MidiSplitter
+    }
+
+    fn control(&self) -> Arc<ModuleControl> {
+        Arc::clone(&self.control)
+    }
+
+    fn state(&self) -> ModuleState {
+        self.control.state()
+    }
+
+    fn set_state(&mut self, state: &ModuleState) -> bool {
+        self.control.set_state(state)
+    }
+
+    fn configure(&mut self, sample_rate: f64, max_block_size: usize) -> Result<()> {
+        validate_configure(sample_rate, max_block_size)?;
+        self.sample_rate = sample_rate;
+        self.routes = [NoteRoute::default(); SPLITTER_NOTE_SLOTS];
+        Ok(())
+    }
+
+    fn process(&mut self, context: &mut ModuleProcessContext<'_, '_, '_, '_, '_>) -> bool {
+        if context.num_samples == 0 {
+            return true;
+        }
+        if context.midi_out.len() < MODULE_SPLITTER_OUTPUT_COUNT {
+            return false;
+        }
+        let rest_enabled = self.control.splitter_rest_enabled() || toggle(context.parameters, 1);
+        let rules: [SplitterRule; MODULE_SPLITTER_RULE_COUNT] =
+            std::array::from_fn(|index| self.control.splitter_rule(index));
+        let input = context.midi_in.first().map(Vec::as_slice).unwrap_or(&[]);
+        let outputs = &mut *context.midi_out;
+        for &event in input {
+            match event {
+                MidiEvent::NoteOn {
+                    channel,
+                    key,
+                    velocity,
+                    ..
+                } if velocity > 0.0 => {
+                    let mask = self.route_mask(&rules, rest_enabled, &event);
+                    self.store_route(channel, key, mask);
+                    Self::push_to_outputs(outputs, mask, event);
+                }
+                MidiEvent::NoteOn { channel, key, .. } => {
+                    // Velocity-zero note-on behaves as a note-off.
+                    if let Some(mask) = self.take_route(channel, key) {
+                        Self::push_to_outputs(outputs, mask, event);
+                    }
+                }
+                MidiEvent::NoteOff { channel, key, .. } => {
+                    if let Some(mask) = self.take_route(channel, key) {
+                        Self::push_to_outputs(outputs, mask, event);
+                    } else {
+                        // No recorded note-on (e.g. graph started while key was held): still
+                        // route note-offs to matching outputs so no plugin keeps a stuck note.
+                        let mut mask = 0u8;
+                        for (index, rule) in rules.iter().enumerate() {
+                            if rule.enabled
+                                && rule.notes
+                                && rule.channel_mask & (1u16 << channel.min(15)) != 0
+                                && key >= rule.key_min
+                                && key <= rule.key_max
+                            {
+                                mask |= 1u8 << index;
+                            }
+                        }
+                        if mask == 0 && rest_enabled {
+                            mask |= 1u8 << MODULE_SPLITTER_RULE_COUNT;
+                        }
+                        Self::push_to_outputs(outputs, mask, event);
+                    }
+                }
+                _ => {
+                    let mask = self.route_mask(&rules, rest_enabled, &event);
+                    Self::push_to_outputs(outputs, mask, event);
+                }
+            }
+        }
+        true
+    }
+
+    fn all_notes_off(&mut self) {
+        self.routes = [NoteRoute::default(); SPLITTER_NOTE_SLOTS];
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// MIDI transpose / velocity
+// ---------------------------------------------------------------------------------------------
+
+struct MidiTransposeVelocityModule {
+    control: Arc<ModuleControl>,
+    sample_rate: f64,
+}
+
+impl MidiTransposeVelocityModule {
+    fn new(control: Arc<ModuleControl>) -> Self {
+        Self {
+            control,
+            sample_rate: 48_000.0,
+        }
+    }
+}
+
+impl BuiltinModule for MidiTransposeVelocityModule {
+    fn kind(&self) -> ModuleKind {
+        ModuleKind::MidiTransposeVelocity
+    }
+
+    fn control(&self) -> Arc<ModuleControl> {
+        Arc::clone(&self.control)
+    }
+
+    fn state(&self) -> ModuleState {
+        self.control.state()
+    }
+
+    fn set_state(&mut self, state: &ModuleState) -> bool {
+        self.control.set_state(state)
+    }
+
+    fn configure(&mut self, sample_rate: f64, max_block_size: usize) -> Result<()> {
+        validate_configure(sample_rate, max_block_size)?;
+        self.sample_rate = sample_rate;
+        Ok(())
+    }
+
+    fn process(&mut self, context: &mut ModuleProcessContext<'_, '_, '_, '_, '_>) -> bool {
+        if context.num_samples == 0 {
+            return true;
+        }
+        if context.midi_out.is_empty() {
+            return false;
+        }
+        let parameters = context.parameters;
+        let semitones = MIDI_TRANSPOSE_VELOCITY_PARAMS[0]
+            .normalized_to_plain(param(parameters, 1))
+            .round() as i32;
+        let octaves = MIDI_TRANSPOSE_VELOCITY_PARAMS[1]
+            .normalized_to_plain(param(parameters, 2))
+            .round() as i32;
+        let key_min = MIDI_TRANSPOSE_VELOCITY_PARAMS[2]
+            .normalized_to_plain(param(parameters, 3))
+            .round()
+            .clamp(0.0, 127.0) as i32;
+        let key_max = MIDI_TRANSPOSE_VELOCITY_PARAMS[3]
+            .normalized_to_plain(param(parameters, 4))
+            .round()
+            .clamp(0.0, 127.0) as i32;
+        let (key_min, key_max) = if key_min <= key_max {
+            (key_min, key_max)
+        } else {
+            (key_max, key_min)
+        };
+        let velocity_curve = param(parameters, 5);
+        let velocity_exponent =
+            4.0f32.powf(2.0 * (velocity_curve - 0.5)).clamp(0.2, 5.0);
+        let offset = semitones + octaves * 12;
+        let input = context.midi_in.first().map(Vec::as_slice).unwrap_or(&[]);
+        let output = &mut context.midi_out[0];
+        for &event in input {
+            if output.len() >= MODULE_MIDI_CAPACITY || output.len() >= output.capacity() {
+                break;
+            }
+            if let Some(key) = event.key() {
+                let input_key = i32::from(key.min(127));
+                if input_key < key_min || input_key > key_max {
+                    continue;
+                }
+                let new_key = (input_key + offset).clamp(0, 127) as u8;
+                let transformed = match event {
+                    MidiEvent::NoteOn { velocity, .. } => {
+                        let velocity = if velocity.is_finite() {
+                            velocity.clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        event
+                            .with_key(new_key)
+                            .with_velocity(velocity.powf(velocity_exponent))
+                    }
+                    _ => event.with_key(new_key),
+                };
+                output.push(transformed);
+            } else {
+                output.push(event);
+            }
+        }
+        true
+    }
+
+    fn all_notes_off(&mut self) {}
+}
+
+// ---------------------------------------------------------------------------------------------
+// MIDI arpeggiator
+// ---------------------------------------------------------------------------------------------
+
+/// Step lengths in quarter-note beats for the Rate list (8/1 down to 1/128).
+const ARP_RATE_BEATS: [f64; 11] = [
+    32.0, 16.0, 8.0, 4.0, 2.0, 1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125,
+];
+const ARP_MAX_CHORD: usize = 16;
+const ARP_MAX_OCTAVES: usize = 8;
+const ARP_MAX_SEQUENCE: usize = ARP_MAX_CHORD * ARP_MAX_OCTAVES * 2;
+const ARP_MAX_ACTIVE_NOTES: usize = 32;
+const ARP_RNG_SEED: u32 = 0x1234_5678;
+
+#[derive(Clone, Copy, Default)]
+struct ArpChordNote {
+    key: u8,
+    channel: u8,
+    velocity: f32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ArpSeqNote {
+    key: u8,
+    channel: u8,
+    velocity: f32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ActiveNote {
+    active: bool,
+    channel: u8,
+    key: u8,
+    /// Absolute internal sample time at which the matching note-off must be emitted.
+    end_time: f64,
+}
+
+/// Structural key of a generated sequence. A change forces an immediate rebuild; random
+/// permutations are redrawn at cycle boundaries according to the once/non-once mode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ArpSeqKey {
+    chord_version: u64,
+    note_order: u8,
+    octave_order: u8,
+    octaves: u8,
+    octaves_random: u8,
+    velocity_mode: u8,
+    velocity_fixed: u8,
+}
+
+#[derive(Clone, Copy)]
+struct ArpParams {
+    rate: usize,
+    time_type: usize,
+    note_order: usize,
+    octave_order: usize,
+    velocity_mode: usize,
+    speed: f64,
+    octaves: usize,
+    octaves_random: usize,
+    velocity_scale: f64,
+    velocity_random: f64,
+    gate: f64,
+    gate_random: f64,
+    shift: f64,
+    shift_random: f64,
+    swing: f64,
+    swing_random: f64,
+    note_probability: f64,
+    velocity_fixed: u8,
+    transpose: i32,
+    rest: usize,
+    restart: bool,
+    latch: bool,
+}
+
+impl ArpParams {
+    fn from_parameters(parameters: &[f32]) -> Self {
+        let speed = ARP_PARAMS[5]
+            .normalized_to_plain(param(parameters, 6))
+            .clamp(0.25, 4.0);
+        let octaves = ARP_PARAMS[6]
+            .normalized_to_plain(param(parameters, 7))
+            .round()
+            .clamp(1.0, 5.0) as usize;
+        let octaves_random = ARP_PARAMS[7]
+            .normalized_to_plain(param(parameters, 8))
+            .round()
+            .clamp(0.0, 4.0) as usize;
+        let velocity_scale = ARP_PARAMS[8]
+            .normalized_to_plain(param(parameters, 9))
+            .clamp(-1.0, 1.0);
+        let velocity_random = ARP_PARAMS[9]
+            .normalized_to_plain(param(parameters, 10))
+            .clamp(0.0, 1.0);
+        let gate = ARP_PARAMS[10]
+            .normalized_to_plain(param(parameters, 11))
+            .clamp(0.01, 2.0);
+        let gate_random = ARP_PARAMS[11]
+            .normalized_to_plain(param(parameters, 12))
+            .clamp(0.0, 1.0);
+        let shift = ARP_PARAMS[12]
+            .normalized_to_plain(param(parameters, 13))
+            .clamp(-0.5, 0.5);
+        let shift_random = ARP_PARAMS[13]
+            .normalized_to_plain(param(parameters, 14))
+            .clamp(0.0, 1.0);
+        let swing = ARP_PARAMS[14]
+            .normalized_to_plain(param(parameters, 15))
+            .clamp(0.0, 1.0);
+        let swing_random = ARP_PARAMS[15]
+            .normalized_to_plain(param(parameters, 16))
+            .clamp(0.0, 1.0);
+        let note_probability = ARP_PARAMS[16]
+            .normalized_to_plain(param(parameters, 17))
+            .clamp(0.0, 1.0);
+        let velocity_fixed = ARP_PARAMS[17]
+            .normalized_to_plain(param(parameters, 18))
+            .round()
+            .clamp(0.0, 127.0) as u8;
+        let transpose = ARP_PARAMS[18]
+            .normalized_to_plain(param(parameters, 19))
+            .round()
+            .clamp(-36.0, 36.0) as i32;
+        let rest = ARP_PARAMS[19]
+            .normalized_to_plain(param(parameters, 20))
+            .round()
+            .clamp(0.0, 16.0) as usize;
+        Self {
+            rate: discrete(parameters, 1, ARP_RATE_BEATS.len()),
+            time_type: discrete(parameters, 2, 3),
+            note_order: discrete(parameters, 3, 18),
+            octave_order: discrete(parameters, 4, 8),
+            velocity_mode: discrete(parameters, 5, 7),
+            speed,
+            octaves,
+            octaves_random,
+            velocity_scale,
+            velocity_random,
+            gate,
+            gate_random,
+            shift,
+            shift_random,
+            swing,
+            swing_random,
+            note_probability,
+            velocity_fixed,
+            transpose,
+            rest,
+            restart: toggle(parameters, 21),
+            latch: toggle(parameters, 22),
+        }
+    }
+
+    /// Step duration in quarter-note beats (before conversion to samples).
+    fn step_beats(&self) -> f64 {
+        let base = ARP_RATE_BEATS.get(self.rate).copied().unwrap_or(0.25);
+        let type_multiplier = match self.time_type {
+            1 => 1.5,
+            2 => 2.0 / 3.0,
+            _ => 1.0,
+        };
+        (base * type_multiplier / self.speed.clamp(0.25, 4.0)).max(1.0e-5)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ArpTiming {
+    block_clock: f64,
+    block_start_beat: f64,
+    beats_per_sample: f64,
+    tempo: f64,
+    sample_rate: f64,
+}
+
+impl ArpTiming {
+    fn step_samples(&self, params: &ArpParams) -> f64 {
+        params.step_beats() / self.beats_per_sample
+    }
+}
+
+struct ArpModule {
+    control: Arc<ModuleControl>,
+    sample_rate: f64,
+    rng: u32,
+    /// Physically held keys (`128` bits as two 64-bit words) and how many are down.
+    physical_low: u64,
+    physical_high: u64,
+    physical_count: usize,
+    /// Active chord in played order (insertion order = As Played order).
+    chord: [ArpChordNote; ARP_MAX_CHORD],
+    chord_len: usize,
+    chord_version: u64,
+    prev_latch: bool,
+    /// Sequencer state.
+    running: bool,
+    seq_pos: usize,
+    rest_remaining: usize,
+    cycle_ready: bool,
+    sequence: [ArpSeqNote; ARP_MAX_SEQUENCE],
+    sequence_len: usize,
+    sequence_key: Option<ArpSeqKey>,
+    sequence_built: bool,
+    actual_octaves: usize,
+    /// Timing state (`next_grid_time` is in beats when `sync_beats` else absolute samples).
+    clock_samples: f64,
+    sync_beats: bool,
+    next_grid_time: f64,
+    next_grid_parity: bool,
+    next_step_prepared: bool,
+    next_step_time: f64,
+    next_step_swing_shorten_secs: f64,
+    /// Transport discontinuity tracking.
+    prev_playing: bool,
+    prev_transport_pos_end: f64,
+    /// Notes currently sounding and their scheduled note-off time.
+    active: [ActiveNote; ARP_MAX_ACTIVE_NOTES],
+}
+
+impl ArpModule {
+    fn new(control: Arc<ModuleControl>) -> Self {
+        let mut module = Self {
+            control,
+            sample_rate: 48_000.0,
+            rng: ARP_RNG_SEED,
+            physical_low: 0,
+            physical_high: 0,
+            physical_count: 0,
+            chord: [ArpChordNote::default(); ARP_MAX_CHORD],
+            chord_len: 0,
+            chord_version: 0,
+            prev_latch: false,
+            running: false,
+            seq_pos: 0,
+            rest_remaining: 0,
+            cycle_ready: false,
+            sequence: [ArpSeqNote::default(); ARP_MAX_SEQUENCE],
+            sequence_len: 0,
+            sequence_key: None,
+            sequence_built: false,
+            actual_octaves: 1,
+            clock_samples: 0.0,
+            sync_beats: false,
+            next_grid_time: 0.0,
+            next_grid_parity: false,
+            next_step_prepared: false,
+            next_step_time: 0.0,
+            next_step_swing_shorten_secs: 0.0,
+            prev_playing: false,
+            prev_transport_pos_end: 0.0,
+            active: [ActiveNote::default(); ARP_MAX_ACTIVE_NOTES],
+        };
+        module.reset_runtime();
+        module
+    }
+
+    fn reset_runtime(&mut self) {
+        self.physical_low = 0;
+        self.physical_high = 0;
+        self.physical_count = 0;
+        self.chord = [ArpChordNote::default(); ARP_MAX_CHORD];
+        self.chord_len = 0;
+        self.chord_version = self.chord_version.wrapping_add(1);
+        self.prev_latch = false;
+        self.running = false;
+        self.seq_pos = 0;
+        self.rest_remaining = 0;
+        self.cycle_ready = false;
+        self.sequence_len = 0;
+        self.sequence_key = None;
+        self.sequence_built = false;
+        self.actual_octaves = 1;
+        self.clock_samples = 0.0;
+        self.sync_beats = false;
+        self.next_grid_time = 0.0;
+        self.next_grid_parity = false;
+        self.next_step_prepared = false;
+        self.next_step_time = 0.0;
+        self.next_step_swing_shorten_secs = 0.0;
+        self.prev_playing = false;
+        self.prev_transport_pos_end = 0.0;
+        self.active = [ActiveNote::default(); ARP_MAX_ACTIVE_NOTES];
+    }
+
+    fn next_random_u32(&mut self) -> u32 {
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.rng = if x == 0 { 0x9E37_79B9 } else { x };
+        x
+    }
+
+    fn random_unit(&mut self) -> f64 {
+        f64::from(self.next_random_u32()) / f64::from(u32::MAX)
+    }
+
+    fn random_below(&mut self, bound: usize) -> usize {
+        if bound <= 1 {
+            0
+        } else {
+            (self.next_random_u32() as usize) % bound
+        }
+    }
+
+    fn physical(&self, key: usize) -> bool {
+        if key < 64 {
+            self.physical_low & (1u64 << key) != 0
+        } else if key < 128 {
+            self.physical_high & (1u64 << (key - 64)) != 0
+        } else {
+            false
+        }
+    }
+
+    fn set_physical(&mut self, key: usize, down: bool) {
+        if key >= 128 {
+            return;
+        }
+        let was_down = self.physical(key);
+        if was_down == down {
+            return;
+        }
+        if key < 64 {
+            if down {
+                self.physical_low |= 1u64 << key;
+            } else {
+                self.physical_low &= !(1u64 << key);
+            }
+        } else if down {
+            self.physical_high |= 1u64 << (key - 64);
+        } else {
+            self.physical_high &= !(1u64 << (key - 64));
+        }
+        if down {
+            self.physical_count += 1;
+        } else {
+            self.physical_count = self.physical_count.saturating_sub(1);
+        }
+    }
+
+    fn current_seq_key(&self, params: &ArpParams) -> ArpSeqKey {
+        ArpSeqKey {
+            chord_version: self.chord_version,
+            note_order: params.note_order as u8,
+            octave_order: params.octave_order as u8,
+            octaves: params.octaves as u8,
+            octaves_random: params.octaves_random as u8,
+            velocity_mode: params.velocity_mode as u8,
+            velocity_fixed: params.velocity_fixed,
+        }
+    }
+
+    fn build_octave_order(
+        &mut self,
+        mode: usize,
+        octaves: usize,
+        out: &mut [u8; ARP_MAX_OCTAVES * 2],
+    ) -> usize {
+        let o = octaves.clamp(1, ARP_MAX_OCTAVES);
+        if o == 1 {
+            out[0] = 0;
+            return 1;
+        }
+        let mut len = 0usize;
+        let mut push = |value: usize| {
+            if len < out.len() {
+                out[len] = value as u8;
+                len += 1;
+            }
+        };
+        match mode {
+            0 => {
+                for value in 0..o {
+                    push(value);
+                }
+            }
+            1 => {
+                for value in (0..o).rev() {
+                    push(value);
+                }
+            }
+            2 => {
+                for value in 0..o {
+                    push(value);
+                }
+                for value in (1..o - 1).rev() {
+                    push(value);
+                }
+            }
+            3 => {
+                for value in 0..o {
+                    push(value);
+                }
+                for value in (0..o).rev() {
+                    push(value);
+                }
+            }
+            4 => {
+                for value in (0..o).rev() {
+                    push(value);
+                }
+                for value in 1..o - 1 {
+                    push(value);
+                }
+            }
+            5 => {
+                for value in (0..o).rev() {
+                    push(value);
+                }
+                for value in 0..o {
+                    push(value);
+                }
+            }
+            _ => {
+                // Random and Random Once: the caller decides whether a cycle reuses the old
+                // sequence or builds a fresh one (which redraws this permutation).
+                let mut perm = [0u8; ARP_MAX_OCTAVES];
+                for (index, slot) in perm.iter_mut().enumerate().take(o) {
+                    *slot = index as u8;
+                }
+                for index in (1..o).rev() {
+                    let swap = self.random_below(index + 1);
+                    perm.swap(index, swap);
+                }
+                for value in perm.iter().take(o) {
+                    push(usize::from(*value));
+                }
+            }
+        }
+        len
+    }
+
+    fn build_sequence(&mut self, params: &ArpParams) {
+        let n = self.chord_len.min(ARP_MAX_CHORD);
+        let key = self.current_seq_key(params);
+        self.sequence_len = 0;
+        self.sequence_key = Some(key);
+        if n == 0 {
+            return;
+        }
+        let chord = self.chord;
+        let octaves = if params.octaves_random > 0 {
+            (params.octaves + self.random_below(params.octaves_random + 1))
+                .clamp(1, ARP_MAX_OCTAVES)
+        } else {
+            params.octaves.clamp(1, ARP_MAX_OCTAVES)
+        };
+        self.actual_octaves = octaves;
+
+        let mode_velocity = match params.velocity_mode {
+            1 => chord[0].velocity,
+            2 => chord[n - 1].velocity,
+            3 => chord[..n]
+                .iter()
+                .map(|note| note.velocity)
+                .fold(0.0f32, f32::max),
+            4 => chord[..n]
+                .iter()
+                .map(|note| note.velocity)
+                .fold(1.0f32, f32::min),
+            5 => {
+                let sum: f32 = chord[..n].iter().map(|note| note.velocity).sum();
+                sum / n as f32
+            }
+            6 => f32::from(params.velocity_fixed) / 127.0,
+            _ => 0.0,
+        };
+        let mut sorted = [0usize; ARP_MAX_CHORD];
+        for (index, slot) in sorted.iter_mut().enumerate().take(n) {
+            *slot = index;
+        }
+        // Insertion sort by MIDI key (the chord is tiny and this never allocates).
+        for index in 1..n {
+            let mut cursor = index;
+            while cursor > 0 && chord[sorted[cursor - 1]].key > chord[sorted[cursor]].key {
+                sorted.swap(cursor - 1, cursor);
+                cursor -= 1;
+            }
+        }
+
+        let mut oct_seq = [0u8; ARP_MAX_OCTAVES * 2];
+        let oct_len = self.build_octave_order(params.octave_order, octaves, &mut oct_seq);
+        let mut seq = [ArpSeqNote::default(); ARP_MAX_SEQUENCE];
+        let mut len = 0usize;
+        macro_rules! push_note {
+            ($chord_index:expr, $octave:expr) => {{
+                let chord_index = $chord_index;
+                let midi_key = i32::from(chord[chord_index].key) + 12 * i32::from($octave);
+                if midi_key <= 127 && len < ARP_MAX_SEQUENCE {
+                    let velocity = if params.velocity_mode == 0 {
+                        chord[chord_index].velocity
+                    } else {
+                        mode_velocity
+                    };
+                    seq[len] = ArpSeqNote {
+                        key: midi_key as u8,
+                        channel: chord[chord_index].channel & 0x0F,
+                        velocity: velocity.clamp(0.0, 1.0),
+                    };
+                    len += 1;
+                }
+            }};
+        }
+        macro_rules! push_global {
+            ($index:expr) => {{
+                let global_index = $index;
+                push_note!(sorted[global_index % n], (global_index / n) as u8);
+            }};
+        }
+
+        let total_global = n * octaves;
+        match params.note_order {
+            0 => {
+                // As Played: played order within each octave, octaves in Octave Order.
+                for &octave in oct_seq.iter().take(oct_len) {
+                    for chord_index in 0..n {
+                        push_note!(chord_index, octave);
+                    }
+                }
+            }
+            1 => {
+                for &octave in oct_seq.iter().take(oct_len) {
+                    for &chord_index in sorted.iter().take(n) {
+                        push_note!(chord_index, octave);
+                    }
+                }
+            }
+            2 => {
+                for &octave in oct_seq.iter().take(oct_len) {
+                    for &chord_index in sorted.iter().take(n).rev() {
+                        push_note!(chord_index, octave);
+                    }
+                }
+            }
+            3 => {
+                // Up->Down across all octaves (ignores Octave Order).
+                for global in 0..total_global {
+                    push_global!(global);
+                }
+                if total_global > 2 {
+                    for global in (1..total_global - 1).rev() {
+                        push_global!(global);
+                    }
+                }
+            }
+            4 => {
+                // Up->Down 2: both endpoints repeated.
+                for global in 0..total_global {
+                    push_global!(global);
+                }
+                for global in (0..total_global).rev() {
+                    push_global!(global);
+                }
+            }
+            5 => {
+                // Up->Down Oct: up then down inside each octave.
+                for &octave in oct_seq.iter().take(oct_len) {
+                    for &chord_index in sorted.iter().take(n) {
+                        push_note!(chord_index, octave);
+                    }
+                    if n > 2 {
+                        for &chord_index in sorted[1..n - 1].iter().rev() {
+                            push_note!(chord_index, octave);
+                        }
+                    }
+                }
+            }
+            6 => {
+                // Up-><-Down: alternating lowest, highest, next lowest...
+                let mut low = 0i32;
+                let mut high = total_global as i32 - 1;
+                while low <= high {
+                    push_global!(low as usize);
+                    if low == high {
+                        break;
+                    }
+                    push_global!(high as usize);
+                    low += 1;
+                    if low > high {
+                        break;
+                    }
+                    high -= 1;
+                }
+            }
+            7 => {
+                // Up-><-Down Oct: alternating lowest/highest inside each octave.
+                for &octave in oct_seq.iter().take(oct_len) {
+                    let mut low = 0usize;
+                    let mut high = n - 1;
+                    while low <= high {
+                        push_note!(sorted[low], octave);
+                        if low == high {
+                            break;
+                        }
+                        push_note!(sorted[high], octave);
+                        low += 1;
+                        if low > high {
+                            break;
+                        }
+                        high -= 1;
+                    }
+                }
+            }
+            8 => {
+                // Down->Up across all octaves.
+                for global in (0..total_global).rev() {
+                    push_global!(global);
+                }
+                if total_global > 2 {
+                    for global in 1..total_global - 1 {
+                        push_global!(global);
+                    }
+                }
+            }
+            9 => {
+                // Down->Up 2: both endpoints repeated.
+                for global in (0..total_global).rev() {
+                    push_global!(global);
+                }
+                for global in 0..total_global {
+                    push_global!(global);
+                }
+            }
+            10 => {
+                // Down->Up Oct: down then up inside each octave.
+                for &octave in oct_seq.iter().take(oct_len) {
+                    for &chord_index in sorted.iter().take(n).rev() {
+                        push_note!(chord_index, octave);
+                    }
+                    if n > 2 {
+                        for &chord_index in sorted[1..n - 1].iter() {
+                            push_note!(chord_index, octave);
+                        }
+                    }
+                }
+            }
+            11 => {
+                // Down-><-Up: alternating highest, lowest, next highest...
+                let mut high = total_global as i32 - 1;
+                let mut low = 0i32;
+                while low <= high {
+                    push_global!(high as usize);
+                    if low == high {
+                        break;
+                    }
+                    push_global!(low as usize);
+                    high -= 1;
+                    if high < low {
+                        break;
+                    }
+                    low += 1;
+                }
+            }
+            12 => {
+                // Down-><-Up Oct: alternating highest/lowest inside each octave.
+                for &octave in oct_seq.iter().take(oct_len) {
+                    let mut high = n - 1;
+                    let mut low = 0usize;
+                    while low <= high {
+                        push_note!(sorted[high], octave);
+                        if low == high {
+                            break;
+                        }
+                        push_note!(sorted[low], octave);
+                        if high == 0 {
+                            break;
+                        }
+                        high -= 1;
+                        if high < low {
+                            break;
+                        }
+                        low += 1;
+                    }
+                }
+            }
+            13 => {
+                // Xross: combined up/down cross pattern in an X shape.
+                let mut low = 0i32;
+                let mut high = total_global as i32 - 1;
+                while low <= high {
+                    push_global!(low as usize);
+                    low += 1;
+                    if low > high {
+                        break;
+                    }
+                    push_global!(high as usize);
+                    high -= 1;
+                    if low > high {
+                        break;
+                    }
+                    push_global!(high as usize);
+                    high -= 1;
+                    if low > high {
+                        break;
+                    }
+                    push_global!(low as usize);
+                    low += 1;
+                }
+            }
+            14 | 15 => {
+                // Random / Random Once across all octaves.
+                let mut perm = [0u16; ARP_MAX_SEQUENCE];
+                for (index, slot) in perm.iter_mut().enumerate().take(total_global) {
+                    *slot = index as u16;
+                }
+                for index in (1..total_global).rev() {
+                    let swap = self.random_below(index + 1);
+                    perm.swap(index, swap);
+                }
+                for &entry in perm.iter().take(total_global) {
+                    push_global!(usize::from(entry));
+                }
+            }
+            _ => {
+                // Random Oct / Random Oct Once: permute the notes inside every octave.
+                let mut perm = [0usize; ARP_MAX_CHORD];
+                for (index, slot) in perm.iter_mut().enumerate().take(n) {
+                    *slot = index;
+                }
+                for index in (1..n).rev() {
+                    let swap = self.random_below(index + 1);
+                    perm.swap(index, swap);
+                }
+                for &octave in oct_seq.iter().take(oct_len) {
+                    for &sorted_pos in perm.iter().take(n) {
+                        push_note!(sorted[sorted_pos], octave);
+                    }
+                }
+            }
+        }
+        self.sequence = seq;
+        self.sequence_len = len;
+    }
+
+    fn rebuild_sequence_now(&mut self, params: &ArpParams) {
+        self.build_sequence(params);
+        self.sequence_built = true;
+        self.cycle_ready = true;
+        if self.sequence_len == 0 {
+            self.seq_pos = 0;
+        } else {
+            self.seq_pos %= self.sequence_len;
+        }
+    }
+
+    fn prepare_next_step(&mut self, params: &ArpParams, timing: &ArpTiming) {
+        if !self.running {
+            self.next_step_prepared = false;
+            return;
+        }
+        let step_beats = params.step_beats();
+        let step_samples = step_beats / timing.beats_per_sample;
+        let swing_unit = if self.next_grid_parity {
+            (params.swing + self.random_unit() * params.swing_random).clamp(0.0, 1.0) * 0.5
+        } else {
+            0.0
+        };
+        let shift = (params.shift + self.random_unit() * params.shift_random).clamp(-0.5, 0.5);
+        if self.sync_beats {
+            self.next_step_time = self.next_grid_time + (swing_unit + shift) * step_beats;
+            self.next_step_swing_shorten_secs = swing_unit * step_beats * 60.0 / timing.tempo;
+        } else {
+            self.next_step_time = self.next_grid_time + (swing_unit + shift) * step_samples;
+            self.next_step_swing_shorten_secs = swing_unit * step_samples / timing.sample_rate;
+        }
+        self.next_step_prepared = true;
+    }
+
+    /// Anchors the step grid at `offset` samples inside the current block and prepares step 0.
+    /// The very first step is never scheduled before the chord change that triggered it.
+    fn anchor_grid_at_time(
+        &mut self,
+        params: &ArpParams,
+        timing: &ArpTiming,
+        offset: f64,
+    ) {
+        let step_beats = params.step_beats();
+        if self.sync_beats {
+            let event_beat = timing.block_start_beat + offset * timing.beats_per_sample;
+            let grid_steps = (event_beat / step_beats - 1.0e-9).ceil().max(0.0);
+            self.next_grid_time = grid_steps * step_beats;
+        } else {
+            self.next_grid_time = timing.block_clock + offset;
+        }
+        self.next_grid_parity = false;
+        self.prepare_next_step(params, timing);
+        if self.sync_beats {
+            let event_beat = timing.block_start_beat + offset * timing.beats_per_sample;
+            if self.next_step_time < event_beat {
+                self.next_step_time = event_beat;
+            }
+        } else {
+            let event_sample = timing.block_clock + offset;
+            if self.next_step_time < event_sample {
+                self.next_step_time = event_sample;
+            }
+        }
+    }
+
+    fn advance_step(&mut self, params: &ArpParams, timing: &ArpTiming) {
+        if self.sync_beats {
+            self.next_grid_time += params.step_beats();
+        } else {
+            self.next_grid_time += timing.step_samples(params);
+        }
+        self.next_grid_parity = !self.next_grid_parity;
+        self.prepare_next_step(params, timing);
+    }
+
+    fn earliest_active_end(&self, block_end: f64) -> Option<f64> {
+        let mut earliest = f64::INFINITY;
+        for slot in &self.active {
+            if slot.active && slot.end_time < block_end {
+                earliest = earliest.min(slot.end_time);
+            }
+        }
+        earliest.is_finite().then_some(earliest)
+    }
+
+    fn release_active_notes(&mut self, output: &mut Vec<MidiEvent>, offset: u32) {
+        for slot in &mut self.active {
+            if slot.active {
+                arp_push_event(output, MidiEvent::note_off(offset, slot.channel, slot.key));
+                slot.active = false;
+            }
+        }
+    }
+
+    fn emit_due_note_offs(
+        &mut self,
+        earliest: f64,
+        output: &mut Vec<MidiEvent>,
+        offset: u32,
+    ) {
+        for slot in &mut self.active {
+            if slot.active && slot.end_time <= earliest + 1.0e-6 {
+                arp_push_event(output, MidiEvent::note_off(offset, slot.channel, slot.key));
+                slot.active = false;
+            }
+        }
+    }
+
+    fn stop_sequence(&mut self, output: &mut Vec<MidiEvent>, offset: u32) {
+        self.release_active_notes(output, offset);
+        self.running = false;
+        self.next_step_prepared = false;
+        self.seq_pos = 0;
+        self.rest_remaining = 0;
+        self.cycle_ready = false;
+        self.sequence_built = false;
+        self.sequence_key = None;
+    }
+
+    fn emit_step(
+        &mut self,
+        timing: &ArpTiming,
+        params: &ArpParams,
+        offset: u32,
+        output: &mut Vec<MidiEvent>,
+    ) {
+        if !self.running || self.chord_len == 0 {
+            return;
+        }
+        if self.rest_remaining > 0 {
+            self.rest_remaining -= 1;
+            return;
+        }
+        if !self.cycle_ready {
+            // Cycle start: reuse a deterministic/once pattern when possible, otherwise draw a
+            // fresh octave count and/or random permutation.
+            let key = self.current_seq_key(params);
+            let non_once_random = matches!(params.note_order, 14 | 16) || params.octave_order == 6;
+            let reusable = !non_once_random
+                && params.octaves_random == 0
+                && self.sequence_built
+                && self.sequence_key == Some(key);
+            if !reusable {
+                self.build_sequence(params);
+            }
+            self.sequence_built = true;
+            self.cycle_ready = true;
+        }
+        if self.sequence_len == 0 {
+            return;
+        }
+        if self.seq_pos >= self.sequence_len {
+            self.seq_pos = 0;
+        }
+        let note = self.sequence[self.seq_pos];
+        self.seq_pos += 1;
+        if self.seq_pos >= self.sequence_len {
+            self.seq_pos = 0;
+            self.cycle_ready = false;
+            self.rest_remaining = params.rest;
+        }
+        if params.note_probability < 1.0 {
+            let roll = self.random_unit();
+            if roll >= params.note_probability {
+                return;
+            }
+        }
+        let velocity_scale = (params.velocity_scale
+            + self.random_unit() * params.velocity_random)
+            .clamp(-1.0, 1.0) as f32;
+        let base_velocity = note.velocity.clamp(0.0, 1.0);
+        let scaled_velocity = if velocity_scale >= 0.0 {
+            base_velocity + (1.0 - base_velocity) * velocity_scale
+        } else {
+            base_velocity * (1.0 + velocity_scale)
+        }
+        .clamp(0.0, 1.0);
+        let gate =
+            (params.gate + self.random_unit() * params.gate_random).clamp(0.01, 4.0);
+        let step_samples = timing.step_samples(params);
+        let swing_shorten = self.next_step_swing_shorten_secs * timing.sample_rate;
+        let duration = (gate * step_samples - swing_shorten).max(1.0);
+        let key = (i32::from(note.key) + params.transpose).clamp(0, 127) as u8;
+        let channel = note.channel & 0x0F;
+
+        // Retriggering the same pitch ends the previous note first (no overlapping same-key
+        // notes with ambiguous note-offs).
+        for slot in &mut self.active {
+            if slot.active && slot.channel == channel && slot.key == key {
+                arp_push_event(output, MidiEvent::note_off(offset, slot.channel, slot.key));
+                slot.active = false;
+            }
+        }
+        let mut free_slot = self.active.iter().position(|slot| !slot.active);
+        if free_slot.is_none() {
+            // Steal the active note that would have ended first.
+            let mut victim = 0usize;
+            let mut earliest = f64::INFINITY;
+            for (index, slot) in self.active.iter().enumerate() {
+                if slot.active && slot.end_time < earliest {
+                    earliest = slot.end_time;
+                    victim = index;
+                }
+            }
+            let stolen = self.active[victim];
+            if stolen.active {
+                arp_push_event(output, MidiEvent::note_off(offset, stolen.channel, stolen.key));
+            }
+            self.active[victim] = ActiveNote::default();
+            free_slot = Some(victim);
+        }
+        if let Some(index) = free_slot {
+            let event = MidiEvent::NoteOn {
+                offset,
+                channel,
+                key,
+                velocity: scaled_velocity,
+                note_id: None,
+            };
+            if arp_push_event(output, event) {
+                self.active[index] = ActiveNote {
+                    active: true,
+                    channel,
+                    key,
+                    end_time: timing.block_clock + f64::from(offset) + duration,
+                };
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn input_note_on(
+        &mut self,
+        key: u8,
+        channel: u8,
+        velocity: f32,
+        offset: u32,
+        params: &ArpParams,
+        timing: &ArpTiming,
+        output: &mut Vec<MidiEvent>,
+    ) {
+        let key = key.min(127);
+        let key_index = usize::from(key);
+        let was_any_physical = self.physical_count > 0;
+        if params.latch && !was_any_physical && self.chord_len > 0 {
+            // A new chord gesture while latched replaces the held chord.
+            self.chord_len = 0;
+            self.chord_version = self.chord_version.wrapping_add(1);
+            self.sequence_built = false;
+            self.cycle_ready = false;
+        }
+        self.set_physical(key_index, true);
+        let channel = channel & 0x0F;
+        let velocity = if velocity.is_finite() {
+            velocity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if let Some(existing) = self.chord[..self.chord_len]
+            .iter()
+            .position(|note| note.key == key)
+        {
+            self.chord[existing].velocity = velocity;
+            self.chord[existing].channel = channel;
+        } else if self.chord_len < ARP_MAX_CHORD {
+            self.chord[self.chord_len] = ArpChordNote {
+                key,
+                channel,
+                velocity,
+            };
+            self.chord_len += 1;
+        } else {
+            // Chord table is full: the note is tracked physically for latch handling but is not
+            // added to the arpeggio.
+            return;
+        }
+        self.chord_version = self.chord_version.wrapping_add(1);
+        self.sequence_built = false;
+
+        if !self.running {
+            self.running = true;
+            self.seq_pos = 0;
+            self.rest_remaining = 0;
+            self.cycle_ready = false;
+            self.sequence_key = None;
+            self.anchor_grid_at_time(params, timing, f64::from(offset));
+        } else if params.restart {
+            self.release_active_notes(output, offset);
+            self.seq_pos = 0;
+            self.rest_remaining = 0;
+            self.cycle_ready = false;
+            self.sequence_key = None;
+            self.anchor_grid_at_time(params, timing, f64::from(offset));
+        } else {
+            self.rebuild_sequence_now(params);
+        }
+    }
+
+    fn input_note_off(
+        &mut self,
+        key: u8,
+        offset: u32,
+        params: &ArpParams,
+        output: &mut Vec<MidiEvent>,
+    ) {
+        let key_index = usize::from(key.min(127));
+        self.set_physical(key_index, false);
+        if params.latch {
+            return;
+        }
+        let Some(existing) = self.chord[..self.chord_len]
+            .iter()
+            .position(|note| usize::from(note.key) == key_index)
+        else {
+            return;
+        };
+        for index in existing..self.chord_len.saturating_sub(1) {
+            self.chord[index] = self.chord[index + 1];
+        }
+        if self.chord_len > 0 {
+            self.chord_len -= 1;
+        }
+        self.chord_version = self.chord_version.wrapping_add(1);
+        self.sequence_built = false;
+        if self.chord_len == 0 {
+            self.stop_sequence(output, offset);
+        } else if self.running {
+            self.rebuild_sequence_now(params);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_input_event(
+        &mut self,
+        event: MidiEvent,
+        offset: u32,
+        params: &ArpParams,
+        timing: &ArpTiming,
+        output: &mut Vec<MidiEvent>,
+    ) {
+        match event {
+            MidiEvent::NoteOn {
+                key,
+                channel,
+                velocity,
+                ..
+            } if velocity.is_finite() && velocity > 0.0 => {
+                self.input_note_on(key, channel, velocity, offset, params, timing, output);
+            }
+            MidiEvent::NoteOn { key, .. } | MidiEvent::NoteOff { key, .. } => {
+                self.input_note_off(key, offset, params, output);
+            }
+            other => {
+                arp_push_event(output, other.with_offset(offset));
+            }
+        }
+    }
+}
+
+#[inline]
+fn arp_push_event(output: &mut Vec<MidiEvent>, event: MidiEvent) -> bool {
+    if output.len() < MODULE_MIDI_CAPACITY && output.len() < output.capacity() {
+        output.push(event);
+        true
+    } else {
+        false
+    }
+}
+
+impl BuiltinModule for ArpModule {
+    fn kind(&self) -> ModuleKind {
+        ModuleKind::Arp
+    }
+
+    fn control(&self) -> Arc<ModuleControl> {
+        Arc::clone(&self.control)
+    }
+
+    fn state(&self) -> ModuleState {
+        self.control.state()
+    }
+
+    fn set_state(&mut self, state: &ModuleState) -> bool {
+        self.control.set_state(state)
+    }
+
+    fn configure(&mut self, sample_rate: f64, max_block_size: usize) -> Result<()> {
+        validate_configure(sample_rate, max_block_size)?;
+        self.sample_rate = sample_rate;
+        self.rng = ARP_RNG_SEED;
+        self.reset_runtime();
+        Ok(())
+    }
+
+    fn process(&mut self, context: &mut ModuleProcessContext<'_, '_, '_, '_, '_>) -> bool {
+        let n = context.num_samples;
+        if n == 0 {
+            return true;
+        }
+        if !self.sample_rate.is_finite() || self.sample_rate <= 0.0 {
+            return false;
+        }
+        if context.midi_out.is_empty() {
+            return false;
+        }
+        let params = ArpParams::from_parameters(context.parameters);
+        let tempo = if context.transport.tempo.is_finite() && context.transport.tempo > 0.0 {
+            context.transport.tempo.clamp(1.0, 999.0)
+        } else {
+            120.0
+        };
+        let playing = context.transport.playing;
+        let block_start_beat = if context.transport.pos_beats.is_finite() {
+            context.transport.pos_beats.max(0.0)
+        } else {
+            0.0
+        };
+        let timing = ArpTiming {
+            block_clock: self.clock_samples,
+            block_start_beat,
+            beats_per_sample: tempo / (60.0 * self.sample_rate),
+            tempo,
+            sample_rate: self.sample_rate,
+        };
+        let sync_beats = playing && (params.speed - 1.0).abs() < 1.0e-4;
+        let input: &[MidiEvent] = context
+            .midi_in
+            .first()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let output = &mut context.midi_out[0];
+        output.clear();
+
+        // Turning Latch off drops latched notes that are no longer physically held.
+        if self.prev_latch && !params.latch {
+            let mut write = 0usize;
+            let mut changed = false;
+            for read in 0..self.chord_len {
+                let note = self.chord[read];
+                if self.physical(usize::from(note.key)) {
+                    self.chord[write] = note;
+                    write += 1;
+                } else {
+                    changed = true;
+                }
+            }
+            if changed {
+                self.chord_len = write;
+                self.chord_version = self.chord_version.wrapping_add(1);
+                self.sequence_built = false;
+                if self.running {
+                    if self.chord_len == 0 {
+                        self.stop_sequence(output, 0);
+                    } else {
+                        self.rebuild_sequence_now(&params);
+                    }
+                }
+            }
+        }
+        self.prev_latch = params.latch;
+
+        // Transport continuity: detect start and loop/locate jumps.
+        let transport_started = playing && !self.prev_playing;
+        let mut transport_jumped = false;
+        if playing {
+            if self.prev_playing {
+                let diff = (block_start_beat - self.prev_transport_pos_end).abs();
+                if diff > 0.02 {
+                    transport_jumped = true;
+                }
+            }
+            self.prev_transport_pos_end = block_start_beat + n as f64 * timing.beats_per_sample;
+        } else {
+            self.prev_transport_pos_end = 0.0;
+        }
+        self.prev_playing = playing;
+
+        if self.running {
+            if transport_jumped {
+                self.release_active_notes(output, 0);
+                self.seq_pos = 0;
+                self.rest_remaining = 0;
+                self.cycle_ready = false;
+                self.sync_beats = sync_beats;
+                self.anchor_grid_at_time(&params, &timing, 0.0);
+            } else if transport_started && sync_beats {
+                // A chord held while the transport was stopped resumes on the host grid.
+                self.release_active_notes(output, 0);
+                self.seq_pos = 0;
+                self.rest_remaining = 0;
+                self.cycle_ready = false;
+                self.sync_beats = true;
+                self.anchor_grid_at_time(&params, &timing, 0.0);
+            } else if self.sync_beats != sync_beats {
+                // Switching between host-synchronised and free-running (Speed moved off 1.0x).
+                self.sync_beats = sync_beats;
+                self.anchor_grid_at_time(&params, &timing, 0.0);
+            }
+        } else {
+            self.sync_beats = sync_beats;
+        }
+
+        // Live parameter edits (order, octaves, velocity mode...) rebuild the running pattern.
+        if self.running && self.chord_len > 0 {
+            let key = self.current_seq_key(&params);
+            if self.sequence_built && self.sequence_key != Some(key) {
+                self.rebuild_sequence_now(&params);
+            }
+            if !self.next_step_prepared {
+                self.prepare_next_step(&params, &timing);
+            }
+        } else if self.running && self.chord_len == 0 {
+            self.stop_sequence(output, 0);
+        }
+
+        // Merge input events, scheduled note-offs and arp steps in sample-offset order.
+        let input_len = input.len();
+        let mut input_index = 0usize;
+        let max_offset = n.saturating_sub(1) as u32;
+        let block_end = timing.block_clock + n as f64;
+        loop {
+            let step_offset = if self.running && self.next_step_prepared {
+                let raw = if self.sync_beats {
+                    (self.next_step_time - timing.block_start_beat) / timing.beats_per_sample
+                } else {
+                    self.next_step_time - timing.block_clock
+                };
+                if raw < n as f64 - 1.0e-7 {
+                    Some(raw.max(0.0))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let input_offset = if input_index < input_len {
+                Some(input[input_index].offset().min(max_offset) as f64)
+            } else {
+                None
+            };
+            let active_end = self.earliest_active_end(block_end - 1.0e-7);
+            let active_offset =
+                active_end.map(|end| (end - timing.block_clock).max(0.0));
+
+            let active_time = active_offset.unwrap_or(f64::INFINITY);
+            let input_time = input_offset.unwrap_or(f64::INFINITY);
+            let step_time = step_offset.unwrap_or(f64::INFINITY);
+            if !active_time.is_finite() && !input_time.is_finite() && !step_time.is_finite() {
+                break;
+            }
+            if active_time <= input_time + 1.0e-9 && active_time <= step_time + 1.0e-9 {
+                let offset = active_time.round().clamp(0.0, f64::from(max_offset)) as u32;
+                if let Some(earliest) = active_end {
+                    self.emit_due_note_offs(earliest, output, offset);
+                }
+            } else if input_time <= step_time + 1.0e-9 {
+                let offset = input_offset.unwrap_or(0.0).round().clamp(0.0, f64::from(max_offset)) as u32;
+                let event = input[input_index];
+                input_index += 1;
+                self.handle_input_event(event, offset, &params, &timing, output);
+            } else {
+                let offset = step_time.round().clamp(0.0, f64::from(max_offset)) as u32;
+                self.emit_step(&timing, &params, offset, output);
+                if self.running {
+                    self.advance_step(&params, &timing);
+                } else {
+                    self.next_step_prepared = false;
+                }
+            }
+        }
+
+        self.clock_samples += n as f64;
+        true
+    }
+
+    fn all_notes_off(&mut self) {
+        self.reset_runtime();
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Audio Sidechain (audio level follower / envelope detector)
+// ---------------------------------------------------------------------------------------------
+
+struct AudioSidechainModule {
+    control: Arc<ModuleControl>,
+    sample_rate: f64,
+    envelope: f32,
+    rms_power: f32,
+}
+
+impl AudioSidechainModule {
+    fn new(control: Arc<ModuleControl>) -> Self {
+        Self {
+            control,
+            sample_rate: 48_000.0,
+            envelope: 0.0,
+            rms_power: 0.0,
+        }
+    }
+
+    fn reset_state(&mut self) {
+        self.envelope = 0.0;
+        self.rms_power = 0.0;
+        self.control.set_modulation(0.0);
+        self.control.set_phase(0.0);
+    }
+}
+
+impl BuiltinModule for AudioSidechainModule {
+    fn kind(&self) -> ModuleKind {
+        ModuleKind::AudioSidechain
+    }
+
+    fn control(&self) -> Arc<ModuleControl> {
+        Arc::clone(&self.control)
+    }
+
+    fn state(&self) -> ModuleState {
+        self.control.state()
+    }
+
+    fn set_state(&mut self, state: &ModuleState) -> bool {
+        self.control.set_state(state)
+    }
+
+    fn configure(&mut self, sample_rate: f64, max_block_size: usize) -> Result<()> {
+        validate_configure(sample_rate, max_block_size)?;
+        self.sample_rate = sample_rate;
+        self.reset_state();
+        Ok(())
+    }
+
+    fn process(&mut self, context: &mut ModuleProcessContext<'_, '_, '_, '_, '_>) -> bool {
+        let n = context.num_samples;
+        if n == 0 {
+            return true;
+        }
+        if !self.sample_rate.is_finite() || self.sample_rate <= 0.0 {
+            return false;
+        }
+        let sr = self.sample_rate as f32;
+        let parameters = context.parameters;
+        let attack = AUDIO_SIDECHAIN_PARAMS[0]
+            .normalized_to_plain(param(parameters, 1)) as f32;
+        let release = AUDIO_SIDECHAIN_PARAMS[1]
+            .normalized_to_plain(param(parameters, 2)) as f32;
+        let gain_db = AUDIO_SIDECHAIN_PARAMS[2]
+            .normalized_to_plain(param(parameters, 3)) as f32;
+        let gain = 10.0f32.powf(gain_db / 20.0);
+        let gain = if gain.is_finite() {
+            gain.clamp(1.0e-4, 1.0e4)
+        } else {
+            1.0
+        };
+        let use_rms = toggle(parameters, 4);
+        let attack_coeff = if attack.is_finite() && attack > 0.0 {
+            1.0 - (-1.0 / (attack * sr)).exp()
+        } else {
+            1.0
+        };
+        let release_coeff = if release.is_finite() && release > 0.0 {
+            1.0 - (-1.0 / (release * sr)).exp()
+        } else {
+            1.0
+        };
+        // Short 10 ms power average for the RMS detection mode.
+        let rms_coeff = 1.0 - (-1.0 / (0.01 * sr)).exp();
+        let input_channels = context.inputs.first().map(|bus| bus.channels).unwrap_or(&[]);
+        let left = input_channels.first().copied();
+        let right = input_channels.get(1).copied();
+        let mut envelope = self.envelope;
+        let mut rms_power = self.rms_power;
+        for sample in 0..n {
+            let left_sample = left
+                .and_then(|data| data.get(sample))
+                .copied()
+                .unwrap_or(0.0);
+            let right_sample = right
+                .and_then(|data| data.get(sample))
+                .copied()
+                .unwrap_or(0.0);
+            let target = if use_rms {
+                let left_scaled = left_sample * gain;
+                let right_scaled = right_sample * gain;
+                let power = 0.5 * (left_scaled * left_scaled + right_scaled * right_scaled);
+                rms_power += rms_coeff * (power - rms_power);
+                if rms_power.is_finite() && rms_power > 0.0 {
+                    rms_power.sqrt().clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            } else {
+                (left_sample.abs().max(right_sample.abs()) * gain)
+                    .clamp(0.0, 1.0)
+            };
+            let coeff = if target > envelope {
+                attack_coeff
+            } else {
+                release_coeff
+            };
+            envelope += coeff * (target - envelope);
+            if !envelope.is_finite() || envelope < 0.0 {
+                envelope = 0.0;
+            } else if envelope > 1.0 {
+                envelope = 1.0;
+            }
+            if !rms_power.is_finite() || rms_power < 0.0 {
+                rms_power = 0.0;
+            } else if rms_power > 16.0 {
+                rms_power = 16.0;
+            }
+        }
+        self.envelope = envelope;
+        self.rms_power = rms_power;
+        let output = module_sanitize(envelope.clamp(0.0, 1.0));
+        self.control.set_modulation(output);
+        self.control.set_phase(output);
+        true
+    }
+
+    fn all_notes_off(&mut self) {
+        self.reset_state();
+    }
+}
+
+impl MidiEvent {
+    /// Returns the same event with a new normalized velocity (no-op for events without velocity).
+    pub fn with_velocity(mut self, new_velocity: f32) -> Self {
+        let velocity = if new_velocity.is_finite() {
+            new_velocity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        match &mut self {
+            MidiEvent::NoteOn { velocity: slot, .. } | MidiEvent::NoteOff { velocity: slot, .. } => {
+                *slot = velocity
+            }
+            _ => {}
+        }
+        self
+    }
+}
+
+/// Creates a built-in module processor backed by the shared `control` block. The caller must call
+/// [`BuiltinModule::configure`] before processing.
+pub fn create_builtin_module(
+    kind: ModuleKind,
+    control: Arc<ModuleControl>,
+) -> Box<dyn BuiltinModule> {
+    match kind {
+        ModuleKind::Lfo => Box::new(LfoModule::new(control)),
+        ModuleKind::Envelope => Box::new(EnvelopeModule::new(control)),
+        ModuleKind::StepSequencer => Box::new(StepSequencerModule::new(control)),
+        ModuleKind::AudioSidechain => Box::new(AudioSidechainModule::new(control)),
+        ModuleKind::Filter => Box::new(FilterModule::new(control)),
+        ModuleKind::Utility => Box::new(UtilityModule::new(control)),
+        ModuleKind::MidiChannelSelector => Box::new(MidiChannelSelectorModule::new(control)),
+        ModuleKind::MidiSplitter => Box::new(MidiSplitterModule::new(control)),
+        ModuleKind::MidiTransposeVelocity => Box::new(MidiTransposeVelocityModule::new(control)),
+        ModuleKind::Arp => Box::new(ArpModule::new(control)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn control_and_module(kind: ModuleKind) -> (Arc<ModuleControl>, Box<dyn BuiltinModule>) {
+        let state = ModuleState::default_for(kind);
+        let control = Arc::new(ModuleControl::new(&state));
+        let mut module = create_builtin_module(kind, Arc::clone(&control));
+        module.configure(48_000.0, 2048).expect("configure");
+        (control, module)
+    }
+
+    fn process_midi_no_audio(
+        module: &mut dyn BuiltinModule,
+        params: &[f32],
+        midi_in: &[Vec<MidiEvent>],
+        midi_out: &mut [Vec<MidiEvent>],
+        num_samples: usize,
+    ) -> bool {
+        let mut outputs: [AudioOutputBus<'_>; 0] = [];
+        let mut context = ModuleProcessContext {
+            transport: TransportState::default(),
+            sample_rate: 48_000.0,
+            num_samples,
+            parameters: params,
+            inputs: &[],
+            outputs: &mut outputs,
+            midi_in,
+            midi_out,
+        };
+        module.process(&mut context)
+    }
+
+    #[test]
+    fn lfo_synced_quarter_note_at_120_bpm_has_half_second_period() {
+        let (control, mut lfo) = control_and_module(ModuleKind::Lfo);
+        let mut params = ModuleState::default_for(ModuleKind::Lfo).params;
+        params[0] = 0.0; // sine
+        params[1] = 1.0; // sync
+        params[3] = 0.0; // 1/4
+        params[5] = 1.0; // full depth
+        params[6] = 1.0; // bipolar
+        // 0.5 s at 48 kHz = 24000 samples. Process 32-sample blocks and detect upward zero
+        // crossings of the bipolar output (normalized 0.5 centre).
+        let transport = TransportState {
+            tempo: 120.0,
+            ..TransportState::default()
+        };
+        let mut crossings = Vec::new();
+        let mut previous = control.modulation();
+        let block = 32usize;
+        let total = 96_000usize; // 2 seconds: four full periods
+        let mut sample_index = 0usize;
+        while sample_index < total {
+            let mut outputs: [AudioOutputBus<'_>; 0] = [];
+            let midi_in: &[Vec<MidiEvent>] = &[];
+            let midi_out: &mut [Vec<MidiEvent>] = &mut [];
+            let mut context = ModuleProcessContext {
+                transport,
+                sample_rate: 48_000.0,
+                num_samples: block,
+                parameters: &params,
+                inputs: &[],
+                outputs: &mut outputs,
+                midi_in,
+                midi_out,
+            };
+            assert!(lfo.process(&mut context));
+            let value = control.modulation();
+            if previous < 0.5 && value >= 0.5 {
+                crossings.push(sample_index + block);
+            }
+            previous = value;
+            sample_index += block;
+        }
+        assert!(crossings.len() >= 2, "expected two periods in one second: {crossings:?}");
+        let period = crossings[1] - crossings[0];
+        assert!(
+            (period as i64 - 24_000).abs() <= 64,
+            "expected ~24000 sample period, got {period}"
+        );
+    }
+
+    #[test]
+    fn lfo_free_runs_at_frequency_and_retriggers_on_note_on() {
+        let (control, mut lfo) = control_and_module(ModuleKind::Lfo);
+        let mut params = ModuleState::default_for(ModuleKind::Lfo).params;
+        let descriptor = &LFO_PARAMS[2];
+        params[2] = descriptor.plain_to_normalized(4.0); // 4 Hz -> 0.25 s period
+        let block = 32usize;
+        let transport = TransportState::default();
+        let mut crossings = Vec::new();
+        let mut previous = 0.5f32;
+        let mut sample_index = 0usize;
+        while sample_index < 96_000 {
+            let mut outputs: [AudioOutputBus<'_>; 0] = [];
+            let midi_in: &[Vec<MidiEvent>] = &[];
+            let midi_out: &mut [Vec<MidiEvent>] = &mut [];
+            let mut context = ModuleProcessContext {
+                transport,
+                sample_rate: 48_000.0,
+                num_samples: block,
+                parameters: &params,
+                inputs: &[],
+                outputs: &mut outputs,
+                midi_in,
+                midi_out,
+            };
+            assert!(lfo.process(&mut context));
+            let value = control.modulation();
+            if previous < 0.5 && value >= 0.5 {
+                crossings.push(sample_index + block);
+            }
+            previous = value;
+            sample_index += block;
+        }
+        assert!(crossings.len() >= 4, "4 Hz should give ~4 periods: {crossings:?}");
+        let period = crossings[1] - crossings[0];
+        assert!((period as i64 - 12_000).abs() <= 64, "period {period}");
+
+        // Retrigger on note-on resets the phase to the start phase.
+        params[7] = 1.0;
+        let midi_in = [vec![MidiEvent::NoteOn {
+            offset: 0,
+            channel: 0,
+            key: 60,
+            velocity: 0.8,
+            note_id: None,
+        }]];
+        let mut outputs: [AudioOutputBus<'_>; 0] = [];
+        let midi_out: &mut [Vec<MidiEvent>] = &mut [];
+        let mut context = ModuleProcessContext {
+            transport,
+            sample_rate: 48_000.0,
+            num_samples: block,
+            parameters: &params,
+            inputs: &[],
+            outputs: &mut outputs,
+            midi_in: &midi_in,
+            midi_out,
+        };
+        assert!(lfo.process(&mut context));
+        assert!((control.modulation() - 0.5).abs() < 0.05, "sine starts at centre");
+    }
+
+    #[test]
+    fn lfo_divisions_include_32nd_64th_dotted_and_triplet_variants() {
+        let expected = [
+            (13usize, 0.125_f64),    // 1/32
+            (14, 0.0625),            // 1/64
+            (15, 0.1875),            // 1/32.
+            (16, 0.09375),           // 1/64.
+            (17, 1.0 / 12.0),        // 1/32T
+            (18, 1.0 / 24.0),        // 1/64T
+        ];
+        for (index, beats) in expected {
+            assert!(
+                (LFO_DIVISION_BEATS[index] - beats).abs() < 1e-12,
+                "division {index} should last {beats} quarter notes"
+            );
+        }
+    }
+
+    #[test]
+    fn lfo_extended_waveforms_include_saw_down_sample_hold_and_smooth_random() {
+        let (control, mut lfo) = control_and_module(ModuleKind::Lfo);
+        let mut params = ModuleState::default_for(ModuleKind::Lfo).params;
+        params[5] = 1.0; // full depth
+        params[6] = 1.0; // bipolar
+        params[4] = 0.25; // start phase 25%
+        control.set_parameter(5, 0.25);
+        let run_sample = |lfo: &mut Box<dyn BuiltinModule>, params: &[f32]| -> f32 {
+            let mut outputs: [AudioOutputBus<'_>; 0] = [];
+            let midi_in: &[Vec<MidiEvent>] = &[];
+            let mut midi_out: [Vec<MidiEvent>; 0] = [];
+            let mut context = ModuleProcessContext {
+                transport: TransportState::default(),
+                sample_rate: 48_000.0,
+                num_samples: 1,
+                parameters: params,
+                inputs: &[],
+                outputs: &mut outputs,
+                midi_in,
+                midi_out: &mut midi_out,
+            };
+            assert!(lfo.process(&mut context));
+            control.modulation()
+        };
+
+        // Saw Up: -0.5 at 25% phase -> bipolar normalized 0.25.
+        params[0] = 2.0 / 6.0;
+        lfo.all_notes_off();
+        let saw_up = run_sample(&mut lfo, &params);
+        assert!((saw_up - 0.25).abs() < 1e-3, "saw up at 25%: {saw_up}");
+
+        // Saw Down: +0.5 at 25% phase -> bipolar normalized 0.75.
+        params[0] = 3.0 / 6.0;
+        lfo.all_notes_off();
+        let saw_down = run_sample(&mut lfo, &params);
+        assert!((saw_down - 0.75).abs() < 1e-3, "saw down at 25%: {saw_down}");
+
+        // Sample & Hold keeps the same stepped value within one cycle.
+        params[0] = 5.0 / 6.0;
+        lfo.all_notes_off();
+        let hold_a = run_sample(&mut lfo, &params);
+        control.set_parameter(5, 0.75);
+        lfo.all_notes_off();
+        let hold_b = run_sample(&mut lfo, &params);
+        assert!(
+            (hold_a - hold_b).abs() < 1e-6,
+            "S&H should hold its random value across the cycle: {hold_a} vs {hold_b}"
+        );
+
+        // Smooth Random moves continuously between random targets instead of stepping.
+        params[0] = 6.0 / 6.0;
+        control.set_parameter(5, 0.25);
+        lfo.all_notes_off();
+        let smooth_a = run_sample(&mut lfo, &params);
+        control.set_parameter(5, 0.75);
+        lfo.all_notes_off();
+        let smooth_b = run_sample(&mut lfo, &params);
+        assert!(smooth_a.is_finite() && smooth_b.is_finite());
+        assert!(
+            (smooth_a - smooth_b).abs() > 1e-4,
+            "smooth random should change continuously across phases: {smooth_a} vs {smooth_b}"
+        );
+    }
+
+    #[test]
+    fn envelope_attack_and_release_follow_configured_times() {
+        let (control, mut envelope) = control_and_module(ModuleKind::Envelope);
+        let mut params = ModuleState::default_for(ModuleKind::Envelope).params;
+        params[0] = ENVELOPE_PARAMS[0].plain_to_normalized(0.1); // attack 0.1 s = 4800 samples
+        params[1] = ENVELOPE_PARAMS[1].plain_to_normalized(0.05);
+        params[2] = 1.0; // sustain 100%
+        params[3] = ENVELOPE_PARAMS[3].plain_to_normalized(0.2); // release 0.2 s = 9600 samples
+        params[4] = 0.5;
+        params[5] = 0.5;
+        params[6] = 0.5;
+        let transport = TransportState::default();
+        let process_block = |envelope: &mut Box<dyn BuiltinModule>,
+                             params: &[f32],
+                             midi_in: &[Vec<MidiEvent>],
+                             samples: usize| {
+            let mut outputs: [AudioOutputBus<'_>; 0] = [];
+            let midi_out: &mut [Vec<MidiEvent>] = &mut [];
+            let mut context = ModuleProcessContext {
+                transport,
+                sample_rate: 48_000.0,
+                num_samples: samples,
+                parameters: params,
+                inputs: &[],
+                outputs: &mut outputs,
+                midi_in,
+                midi_out,
+            };
+            assert!(envelope.process(&mut context));
+        };
+        let note_on = [vec![MidiEvent::NoteOn {
+            offset: 0,
+            channel: 0,
+            key: 60,
+            velocity: 1.0,
+            note_id: None,
+        }]];
+        // Halfway through attack (2400 samples): about 50%.
+        process_block(&mut envelope, &params, &note_on, 2400);
+        let half = control.modulation();
+        assert!((half - 0.5).abs() < 0.03, "half attack: {half}");
+        // End of attack (another 2400 samples): reach 100%.
+        process_block(&mut envelope, &params, &[], 2400);
+        let full = control.modulation();
+        assert!(full > 0.98, "full attack: {full}");
+        // During sustain stays at 1.
+        process_block(&mut envelope, &params, &[], 1000);
+        assert!(control.modulation() > 0.98);
+        // Note off triggers release over 0.2 s = 9600 samples.
+        let note_off = [vec![MidiEvent::NoteOff {
+            offset: 0,
+            channel: 0,
+            key: 60,
+            velocity: 0.0,
+            note_id: None,
+        }]];
+        process_block(&mut envelope, &params, &note_off, 4800);
+        let releasing = control.modulation();
+        assert!((releasing - 0.5).abs() < 0.03, "half release: {releasing}");
+        process_block(&mut envelope, &params, &[], 4900);
+        let done = control.modulation();
+        assert!(done < 0.01, "released: {done}");
+    }
+
+    #[test]
+    fn lowpass_filter_is_minus_three_db_at_cutoff_and_attenuates_above() {
+        let (control, mut filter) = control_and_module(ModuleKind::Filter);
+        let _ = control;
+        let mut params = ModuleState::default_for(ModuleKind::Filter).params;
+        params[0] = 0.0; // low-pass
+        params[1] = FILTER_PARAMS[1].plain_to_normalized(1000.0);
+        params[2] = FILTER_PARAMS[2].default_normalized; // Butterworth Q = 0.7071
+        params[3] = 0.0; // 12 dB
+        let sample_rate = 48_000.0f32;
+        let measure = |params: &[f32], filter: &mut Box<dyn BuiltinModule>, frequency: f32| -> f32 {
+            let block = 4096usize;
+            let mut peak = 0.0f32;
+            let mut phase = 0.0f32;
+            let omega = std::f32::consts::TAU * frequency / sample_rate;
+            // Warm-up blocks to settle transients/state, then measure RMS-like amplitude.
+            for iteration in 0..8 {
+                let input: Vec<f32> = (0..block)
+                    .map(|_| {
+                        phase += omega;
+                        phase.sin()
+                    })
+                    .collect();
+                let mut out_l = vec![0.0f32; block];
+                let mut out_r = vec![0.0f32; block];
+                let inputs_bus = [AudioInputBus {
+                    channels: &[input.as_slice(), input.as_slice()],
+                }];
+                let mut output_channels: [&mut [f32]; 2] =
+                    [out_l.as_mut_slice(), out_r.as_mut_slice()];
+                let mut outputs_bus = [AudioOutputBus {
+                    channels: &mut output_channels,
+                }];
+                let midi_in: &[Vec<MidiEvent>] = &[];
+                let midi_out: &mut [Vec<MidiEvent>] = &mut [];
+                let mut context = ModuleProcessContext {
+                    transport: TransportState::default(),
+                    sample_rate: 48_000.0,
+                    num_samples: block,
+                    parameters: params,
+                    inputs: &inputs_bus,
+                    outputs: &mut outputs_bus,
+                    midi_in,
+                    midi_out,
+                };
+                assert!(filter.process(&mut context));
+                if iteration >= 4 {
+                    let rms =
+                        (out_l.iter().map(|v| v * v).sum::<f32>() / block as f32).sqrt();
+                    peak = peak.max(rms);
+                }
+            }
+            peak * std::f32::consts::SQRT_2 // sine RMS * sqrt(2) = amplitude
+        };
+        let at_cutoff = measure(&params, &mut filter, 1000.0);
+        let db = 20.0 * (at_cutoff.max(1e-9)).log10();
+        assert!(
+            (db + 3.0).abs() < 1.0,
+            "expected about -3 dB at cutoff, got {db} dB (amplitude {at_cutoff})"
+        );
+        let above = measure(&params, &mut filter, 5000.0);
+        let above_db = 20.0 * (above.max(1e-9)).log10();
+        assert!(above_db < -15.0, "5000 Hz should be attenuated: {above_db} dB");
+        // 24 dB slope attenuates more than 12 dB at 5 kHz.
+        params[3] = 1.0;
+        let steep = measure(&params, &mut filter, 5000.0);
+        let steep_db = 20.0 * (steep.max(1e-9)).log10();
+        assert!(steep_db < above_db - 8.0, "24 dB slope: {steep_db} vs {above_db}");
+    }
+
+    #[test]
+    fn extended_filter_models_run_stably_with_finite_bounded_output() {
+        let (control, mut filter) = control_and_module(ModuleKind::Filter);
+        let _ = control;
+        let mut params = ModuleState::default_for(ModuleKind::Filter).params;
+        params[1] = FILTER_PARAMS[1].plain_to_normalized(800.0);
+        params[2] = 0.55; // resonance
+        params[3] = 0.0;
+        params[4] = 0.35; // drive
+        params[5] = 0.55; // morph / X
+        params[6] = 0.5; // spread / Y
+        params[7] = 0.5; // transpose 0 semitones
+        params[8] = 0.6; // mix
+        params[9] = 0.0; // vowel set A-O-I-E
+        params[10] = 0.0; // diode low shelf
+        params[11] = 0.0; // phaser positive
+        let sample_rate = 48_000.0f32;
+        let block = 2048usize;
+        let omega = std::f32::consts::TAU * 220.0 / sample_rate;
+        for filter_type in 4..FILTER_TYPE_COUNT {
+            params[0] = filter_type as f32 / (FILTER_TYPE_COUNT - 1) as f32;
+            filter.configure(48_000.0, 2048).expect("configure");
+            let mut phase = 0.0f32;
+            let mut rms = 0.0f32;
+            for iteration in 0..4 {
+                let input: Vec<f32> = (0..block)
+                    .map(|_| {
+                        phase += omega;
+                        0.6 * phase.sin()
+                    })
+                    .collect();
+                let mut out_l = vec![0.0f32; block];
+                let mut out_r = vec![0.0f32; block];
+                let inputs_bus = [AudioInputBus {
+                    channels: &[input.as_slice(), input.as_slice()],
+                }];
+                let mut output_channels: [&mut [f32]; 2] =
+                    [out_l.as_mut_slice(), out_r.as_mut_slice()];
+                let mut outputs_bus = [AudioOutputBus {
+                    channels: &mut output_channels,
+                }];
+                let midi_in: &[Vec<MidiEvent>] = &[];
+                let midi_out: &mut [Vec<MidiEvent>] = &mut [];
+                let mut context = ModuleProcessContext {
+                    transport: TransportState::default(),
+                    sample_rate: 48_000.0,
+                    num_samples: block,
+                    parameters: &params,
+                    inputs: &inputs_bus,
+                    outputs: &mut outputs_bus,
+                    midi_in,
+                    midi_out,
+                };
+                assert!(
+                    filter.process(&mut context),
+                    "filter model {filter_type} rejected processing"
+                );
+                assert!(
+                    out_l.iter().all(|value| value.is_finite())
+                        && out_r.iter().all(|value| value.is_finite()),
+                    "filter model {filter_type} produced a non-finite sample"
+                );
+                if iteration == 3 {
+                    rms = (out_l.iter().map(|value| value * value).sum::<f32>()
+                        / block as f32)
+                        .sqrt();
+                    assert!(
+                        rms < 20.0,
+                        "filter model {filter_type} output is unbounded: rms {rms}"
+                    );
+                }
+            }
+            assert!(
+                rms > 1e-5,
+                "filter model {filter_type} should produce audible output, got rms {rms}"
+            );
+        }
+        // BPN morph: the notch position attenuates a tone right at cutoff more than band-pass.
+        let measure_cutoff = |filter: &mut Box<dyn BuiltinModule>,
+                              params: &[f32]|
+         -> f32 {
+            let mut phase = 0.0f32;
+            let mut rms = 0.0f32;
+            for iteration in 0..4 {
+                let input: Vec<f32> = (0..block)
+                    .map(|_| {
+                        phase += omega;
+                        phase.sin()
+                    })
+                    .collect();
+                let mut out_l = vec![0.0f32; block];
+                let mut out_r = vec![0.0f32; block];
+                let inputs_bus = [AudioInputBus {
+                    channels: &[input.as_slice(), input.as_slice()],
+                }];
+                let mut output_channels: [&mut [f32]; 2] =
+                    [out_l.as_mut_slice(), out_r.as_mut_slice()];
+                let mut outputs_bus = [AudioOutputBus {
+                    channels: &mut output_channels,
+                }];
+                let midi_in: &[Vec<MidiEvent>] = &[];
+                let midi_out: &mut [Vec<MidiEvent>] = &mut [];
+                let mut context = ModuleProcessContext {
+                    transport: TransportState::default(),
+                    sample_rate: 48_000.0,
+                    num_samples: block,
+                    parameters: params,
+                    inputs: &inputs_bus,
+                    outputs: &mut outputs_bus,
+                    midi_in,
+                    midi_out,
+                };
+                assert!(filter.process(&mut context));
+                if iteration == 3 {
+                    rms = (out_l.iter().map(|value| value * value).sum::<f32>()
+                        / block as f32)
+                        .sqrt();
+                }
+            }
+            rms
+        };
+        params[0] = FILTER_TYPE_BPN as f32 / (FILTER_TYPE_COUNT - 1) as f32;
+        params[1] = FILTER_PARAMS[1].plain_to_normalized(220.0);
+        params[5] = 0.0; // band-pass
+        filter.configure(48_000.0, 2048).expect("configure");
+        let bandpass = measure_cutoff(&mut filter, &params);
+        params[5] = 1.0; // notch
+        filter.configure(48_000.0, 2048).expect("configure");
+        let notch = measure_cutoff(&mut filter, &params);
+        assert!(
+            notch < bandpass * 0.5,
+            "BPN notch should attenuate the cutoff tone: bandpass {bandpass}, notch {notch}"
+        );
+    }
+
+    #[test]
+    fn step_sequencer_syncs_direction_and_step_values_to_host_transport() {
+        let (control, mut sequencer) = control_and_module(ModuleKind::StepSequencer);
+        let mut params = ModuleState::default_for(ModuleKind::StepSequencer).params;
+        params[1] = STEP_SEQUENCER_PARAMS[1].plain_to_normalized(4.0); // 4 steps
+        for (index, value) in [0.1f32, 0.2, 0.3, 0.4].into_iter().enumerate() {
+            assert!(control.set_sequencer_step(index, value));
+        }
+        // 1/16 at 120 BPM = 0.25 beat = 6000 samples.
+        let mut run = |params: &[f32], beats: &[f64]| -> Vec<f32> {
+            sequencer.configure(48_000.0, 2048).expect("configure");
+            let mut values = Vec::new();
+            for &pos_beats in beats {
+                let transport = TransportState {
+                    playing: true,
+                    tempo: 120.0,
+                    pos_beats,
+                    ..TransportState::default()
+                };
+                let mut outputs: [AudioOutputBus<'_>; 0] = [];
+                let midi_in: &[Vec<MidiEvent>] = &[];
+                let midi_out: &mut [Vec<MidiEvent>] = &mut [];
+                let mut context = ModuleProcessContext {
+                    transport,
+                    sample_rate: 48_000.0,
+                    num_samples: 1,
+                    parameters: params,
+                    inputs: &[],
+                    outputs: &mut outputs,
+                    midi_in,
+                    midi_out,
+                };
+                assert!(sequencer.process(&mut context));
+                values.push(control.modulation());
+            }
+            values
+        };
+        let beats: Vec<f64> = (0..8).map(|step| step as f64 * 0.25).collect();
+        let forward = run(&params, &beats);
+        assert_eq!(forward, vec![0.1, 0.2, 0.3, 0.4, 0.1, 0.2, 0.3, 0.4]);
+        // Direction = Reverse.
+        params[2] = 1.0 / 3.0;
+        let reverse = run(&params, &beats);
+        assert_eq!(reverse, vec![0.4, 0.3, 0.2, 0.1, 0.4, 0.3, 0.2, 0.1]);
+        // Direction = Ping-Pong (endpoints are not repeated between cycles).
+        params[2] = 2.0 / 3.0;
+        let ping_pong = run(&params, &beats);
+        assert_eq!(
+            ping_pong,
+            vec![0.1, 0.2, 0.3, 0.4, 0.3, 0.2, 0.1, 0.2]
+        );
+        // Direction = Random: deterministic and every value comes from the programmed steps.
+        params[2] = 1.0;
+        let random_a = run(&params, &beats);
+        let random_b = run(&params, &beats);
+        assert_eq!(random_a, random_b);
+        for value in random_a {
+            assert!([0.1f32, 0.2, 0.3, 0.4].contains(&value));
+        }
+    }
+
+    #[test]
+    fn step_sequencer_smoothing_amount_and_free_running_clock() {
+        let (control, mut sequencer) = control_and_module(ModuleKind::StepSequencer);
+        let mut params = ModuleState::default_for(ModuleKind::StepSequencer).params;
+        params[1] = STEP_SEQUENCER_PARAMS[1].plain_to_normalized(2.0); // 2 steps
+        assert!(control.set_sequencer_step(0, 0.0));
+        assert!(control.set_sequencer_step(1, 1.0));
+        let sample_at = |sequencer: &mut Box<dyn BuiltinModule>, params: &[f32], pos_beats: f64| {
+            let transport = TransportState {
+                playing: true,
+                tempo: 120.0,
+                pos_beats,
+                ..TransportState::default()
+            };
+            let mut outputs: [AudioOutputBus<'_>; 0] = [];
+            let midi_in: &[Vec<MidiEvent>] = &[];
+            let midi_out: &mut [Vec<MidiEvent>] = &mut [];
+            let mut context = ModuleProcessContext {
+                transport,
+                sample_rate: 48_000.0,
+                num_samples: 1,
+                parameters: params,
+                inputs: &[],
+                outputs: &mut outputs,
+                midi_in,
+                midi_out,
+            };
+            assert!(sequencer.process(&mut context));
+            control.modulation()
+        };
+        // Smooth 50 %: step 1 ramps from 0 to 1 over the first half of the step.
+        params[3] = 0.5;
+        sequencer.configure(48_000.0, 2048).expect("configure");
+        let step = 0.25; // 1/16 at 2 beats/s
+        assert!((sample_at(&mut sequencer, &params, step) - 0.0).abs() < 1e-6);
+        assert!((sample_at(&mut sequencer, &params, step * 1.25) - 0.5).abs() < 1e-5);
+        assert!((sample_at(&mut sequencer, &params, step * 1.5) - 1.0).abs() < 1e-5);
+        assert!((sample_at(&mut sequencer, &params, step * 1.9) - 1.0).abs() < 1e-5);
+        // Amount scales the modulation output.
+        params[3] = 0.0;
+        params[4] = 0.5;
+        assert!((sample_at(&mut sequencer, &params, step) - 0.5).abs() < 1e-5);
+        // Free-running when the transport is stopped: advances by block length.
+        params[4] = 1.0;
+        sequencer.configure(48_000.0, 2048).expect("configure");
+        let stopped = TransportState::default();
+        let mut values = Vec::new();
+        for _ in 0..4 {
+            let mut outputs: [AudioOutputBus<'_>; 0] = [];
+            let midi_in: &[Vec<MidiEvent>] = &[];
+            let midi_out: &mut [Vec<MidiEvent>] = &mut [];
+            let mut context = ModuleProcessContext {
+                transport: stopped,
+                sample_rate: 48_000.0,
+                num_samples: 6000, // one 1/16 step at 120 BPM
+                parameters: &params,
+                inputs: &[],
+                outputs: &mut outputs,
+                midi_in,
+                midi_out,
+            };
+            assert!(sequencer.process(&mut context));
+            values.push(control.modulation());
+        }
+        assert_eq!(values, vec![0.0, 1.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn utility_matches_ableton_controls_phase_mode_width_mono_bass_and_dc() {
+        let (control, mut utility) = control_and_module(ModuleKind::Utility);
+        let mut params = ModuleState::default_for(ModuleKind::Utility).params;
+        let run = |utility: &mut Box<dyn BuiltinModule>,
+                   params: &[f32],
+                   in_l: &[f32],
+                   in_r: &[f32]| -> (Vec<f32>, Vec<f32>) {
+            let block = in_l.len();
+            let mut out_l = vec![0.0f32; block];
+            let mut out_r = vec![0.0f32; block];
+            let inputs_bus = [AudioInputBus {
+                channels: &[in_l, in_r],
+            }];
+            let mut output_channels: [&mut [f32]; 2] =
+                [out_l.as_mut_slice(), out_r.as_mut_slice()];
+            let mut outputs_bus = [AudioOutputBus {
+                channels: &mut output_channels,
+            }];
+            let midi_in: &[Vec<MidiEvent>] = &[];
+            let midi_out: &mut [Vec<MidiEvent>] = &mut [];
+            let mut context = ModuleProcessContext {
+                transport: TransportState::default(),
+                sample_rate: 48_000.0,
+                num_samples: block,
+                parameters: params,
+                inputs: &inputs_bus,
+                outputs: &mut outputs_bus,
+                midi_in,
+                midi_out,
+            };
+            assert!(utility.process(&mut context));
+            (out_l, out_r)
+        };
+        let left = [1.0f32; 64];
+        let right = [-0.5f32; 64];
+        // Default: unity gain, centre balance, width 100 %, stereo.
+        let (l, r) = run(&mut utility, &params, &left, &right);
+        assert!((l[63] - 1.0).abs() < 1e-5 && (r[63] + 0.5).abs() < 1e-5);
+        assert_eq!(UTILITY_PARAMS[1].display(params[1]), "C");
+        // Separate left/right phase inversion.
+        params[2] = 1.0; // phase L (id 3)
+        let (l, r) = run(&mut utility, &params, &left, &right);
+        assert!((l[63] + 1.0).abs() < 1e-5 && (r[63] + 0.5).abs() < 1e-5);
+        params[5] = 1.0; // phase R (id 6)
+        let (l, r) = run(&mut utility, &params, &left, &right);
+        assert!((l[63] + 1.0).abs() < 1e-5 && (r[63] - 0.5).abs() < 1e-5);
+        params[2] = 0.0;
+        params[5] = 0.0;
+        // Channel modes: Left, Right and Swap.
+        for (mode, expected_l, expected_r) in [
+            (1.0f32 / 3.0, 1.0f32, 1.0f32),
+            (2.0 / 3.0, -0.5, -0.5),
+            (1.0, -0.5, 1.0),
+        ] {
+            params[6] = mode;
+            let (l, r) = run(&mut utility, &params, &left, &right);
+            assert!((l[63] - expected_l).abs() < 1e-5, "mode {mode} L {}", l[63]);
+            assert!((r[63] - expected_r).abs() < 1e-5, "mode {mode} R {}", r[63]);
+        }
+        params[6] = 0.0; // back to Stereo
+        // Width 0 % collapses to mono, 200 % keeps only the side signal (opposite phase).
+        params[7] = 0.0;
+        let (l, r) = run(&mut utility, &params, &left, &right);
+        assert!((l[63] - 0.25).abs() < 1e-5 && (r[63] - 0.25).abs() < 1e-5);
+        params[7] = 1.0;
+        let (l, r) = run(&mut utility, &params, &left, &right);
+        assert!((l[63] - 1.5).abs() < 1e-5 && (r[63] + 1.5).abs() < 1e-5);
+        params[7] = 0.5; // 100 %
+        // Mono button sums both channels.
+        params[3] = 1.0;
+        let (l, r) = run(&mut utility, &params, &left, &right);
+        assert!((l[63] - 0.25).abs() < 1e-5 && (r[63] - 0.25).abs() < 1e-5);
+        params[3] = 0.0;
+        // Balance right attenuates the left channel only, and gain applies +3 dB.
+        params[1] = 0.875; // +75 % -> 0.25 left balance, 1.0 right balance
+        params[0] = UTILITY_PARAMS[0].plain_to_normalized(3.0);
+        let db_gain = 10.0f32.powf(3.0 / 20.0);
+        let (l, r) = run(&mut utility, &params, &left, &right);
+        assert!((l[63] - 0.25 * db_gain).abs() < 1e-4);
+        assert!((r[63] + 0.5 * db_gain).abs() < 1e-4);
+        assert_eq!(UTILITY_PARAMS[1].display(params[1]), "R 75");
+        params[1] = 0.5;
+        params[0] = UTILITY_PARAMS[0].default_normalized;
+        // Bass Mono: a DC/low-frequency difference collapses to the same mono value on both sides.
+        params[8] = 1.0; // id 9: Bass Mono
+        utility.configure(48_000.0, 2048).expect("configure");
+        let block = 9600usize;
+        let low_l = vec![1.0f32; block];
+        let low_r = vec![0.0f32; block];
+        let (l, r) = run(&mut utility, &params, &low_l, &low_r);
+        assert!((l[block - 1] - 0.5).abs() < 0.02, "bass mono L {}", l[block - 1]);
+        assert!((r[block - 1] - 0.5).abs() < 0.02, "bass mono R {}", r[block - 1]);
+        params[8] = 0.0;
+        params[10] = 1.0; // bass mono audition
+        utility.configure(48_000.0, 2048).expect("configure");
+        let (l, r) = run(&mut utility, &params, &low_l, &low_r);
+        assert!((l[block - 1] - 0.5).abs() < 0.02, "audition L {}", l[block - 1]);
+        assert!((r[block - 1] - 0.5).abs() < 0.02, "audition R {}", r[block - 1]);
+        params[10] = 0.0;
+        // DC filter removes a constant offset over time.
+        params[11] = 1.0;
+        utility.configure(48_000.0, 2048).expect("configure");
+        let (l, r) = run(&mut utility, &params, &low_l, &low_r);
+        assert!(l[block - 1].abs() < 1e-2, "DC L {}", l[block - 1]);
+        assert!(r[block - 1].abs() < 1e-2, "DC R {}", r[block - 1]);
+        params[11] = 0.0;
+        // Mute.
+        params[4] = 1.0;
+        utility.configure(48_000.0, 2048).expect("configure");
+        let (l, r) = run(&mut utility, &params, &left, &right);
+        assert!(l[63].abs() < 1e-5, "muted left: {}", l[63]);
+        assert!(r[63].abs() < 1e-5, "muted right: {}", r[63]);
+        let _ = control;
+    }
+
+    #[test]
+    fn midi_channel_selector_filters_and_remaps_channels() {
+        let (control, mut selector) = control_and_module(ModuleKind::MidiChannelSelector);
+        let mut params = ModuleState::default_for(ModuleKind::MidiChannelSelector).params;
+        params[0] = 0.0; // filter mode
+        // Keep only channels 1 and 3 (internal 0 and 2).
+        control.set_channel_mask((1 << 0) | (1 << 2));
+        let input = vec![
+            MidiEvent::NoteOn { offset: 0, channel: 0, key: 60, velocity: 0.8, note_id: None },
+            MidiEvent::NoteOn { offset: 1, channel: 1, key: 61, velocity: 0.8, note_id: None },
+            MidiEvent::ControlChange { offset: 2, channel: 2, controller: 7, value: 100 },
+        ];
+        let midi_in = [input];
+        let mut midi_out = [Vec::with_capacity(512)];
+        assert!(process_midi_no_audio(
+            selector.as_mut(),
+            &params,
+            &midi_in,
+            &mut midi_out,
+            16
+        ));
+        assert_eq!(midi_out[0].len(), 2);
+        assert_eq!(midi_out[0][0].channel(), 0);
+        assert_eq!(midi_out[0][1].channel(), 2);
+
+        // Remap mode: channel 1 (internal 0) -> channel 5 (internal 4), others unchanged.
+        midi_out[0].clear();
+        params[0] = 1.0;
+        params[1] = 0.0;
+        params[2] = 4.0 / 15.0;
+        assert!(process_midi_no_audio(
+            selector.as_mut(),
+            &params,
+            &midi_in,
+            &mut midi_out,
+            16
+        ));
+        assert_eq!(midi_out[0].len(), 3);
+        assert_eq!(midi_out[0][0].channel(), 4);
+        assert_eq!(midi_out[0][1].channel(), 1);
+        assert_eq!(midi_out[0][2].channel(), 2);
+    }
+
+    #[test]
+    fn midi_splitter_routes_notes_and_follows_note_off_after_rule_change() {
+        let (control, mut splitter) = control_and_module(ModuleKind::MidiSplitter);
+        let params = ModuleState::default_for(ModuleKind::MidiSplitter).params;
+        // Default rules: output 0 = keys 0..=59, output 1 = keys 60..=127, outputs 2/3 off.
+        let note_on_low = vec![MidiEvent::NoteOn {
+            offset: 0,
+            channel: 0,
+            key: 48,
+            velocity: 0.8,
+            note_id: None,
+        }];
+        let midi_in = [note_on_low];
+        let mut midi_out: Vec<Vec<MidiEvent>> = (0..MODULE_SPLITTER_OUTPUT_COUNT)
+            .map(|_| Vec::with_capacity(512))
+            .collect();
+        assert!(process_midi_no_audio(
+            splitter.as_mut(),
+            &params,
+            &midi_in,
+            &mut midi_out,
+            16
+        ));
+        assert_eq!(midi_out[0].len(), 1);
+        assert!(midi_out[1].is_empty());
+
+        // High note goes to output 1.
+        let note_on_high = vec![MidiEvent::NoteOn {
+            offset: 0,
+            channel: 0,
+            key: 72,
+            velocity: 0.8,
+            note_id: None,
+        }];
+        let midi_in = [note_on_high];
+        for buffer in &mut midi_out {
+            buffer.clear();
+        }
+        assert!(process_midi_no_audio(
+            splitter.as_mut(),
+            &params,
+            &midi_in,
+            &mut midi_out,
+            16
+        ));
+        assert!(midi_out[0].is_empty());
+        assert_eq!(midi_out[1].len(), 1);
+
+        // Change the rules while the low note (48) is still held: output 0 now only accepts
+        // keys 60..=127, output 1 accepts 0..=127. The note-off must still follow the note-on
+        // route (output 0).
+        let mut rule0 = control.splitter_rule(0);
+        rule0.key_min = 60;
+        rule0.key_max = 127;
+        control.set_splitter_rule(0, rule0);
+        let note_off = vec![MidiEvent::NoteOff {
+            offset: 0,
+            channel: 0,
+            key: 48,
+            velocity: 0.0,
+            note_id: None,
+        }];
+        let midi_in = [note_off];
+        for buffer in &mut midi_out {
+            buffer.clear();
+        }
+        assert!(process_midi_no_audio(
+            splitter.as_mut(),
+            &params,
+            &midi_in,
+            &mut midi_out,
+            16
+        ));
+        assert_eq!(midi_out[0].len(), 1, "note-off follows original route");
+        assert!(midi_out[1].is_empty());
+
+        // Rest output receives events matching no rule.
+        let mut rule0 = control.splitter_rule(0);
+        rule0.enabled = false;
+        control.set_splitter_rule(0, rule0);
+        let mut rule1 = control.splitter_rule(1);
+        rule1.enabled = false;
+        control.set_splitter_rule(1, rule1);
+        control.set_splitter_rest_enabled(true);
+        let cc = vec![MidiEvent::ControlChange {
+            offset: 0,
+            channel: 4,
+            controller: 7,
+            value: 90,
+        }];
+        let midi_in = [cc];
+        for buffer in &mut midi_out {
+            buffer.clear();
+        }
+        assert!(process_midi_no_audio(
+            splitter.as_mut(),
+            &params,
+            &midi_in,
+            &mut midi_out,
+            16
+        ));
+        assert!(midi_out[0].is_empty() && midi_out[1].is_empty());
+        assert_eq!(midi_out[MODULE_SPLITTER_RULE_COUNT].len(), 1);
+    }
+
+    #[test]
+    fn transpose_and_velocity_curve_transform_notes_and_key_range_filters() {
+        let (_, mut module) = control_and_module(ModuleKind::MidiTransposeVelocity);
+        let mut params = ModuleState::default_for(ModuleKind::MidiTransposeVelocity).params;
+        params[0] = MIDI_TRANSPOSE_VELOCITY_PARAMS[0].plain_to_normalized(12.0);
+        params[1] = MIDI_TRANSPOSE_VELOCITY_PARAMS[1].plain_to_normalized(1.0); // +12 => +24
+        params[2] = 0.0;
+        params[3] = 1.0;
+        params[4] = 0.5; // linear velocity curve
+        let input = vec![
+            MidiEvent::NoteOn { offset: 0, channel: 0, key: 60, velocity: 0.5, note_id: None },
+            MidiEvent::NoteOff { offset: 1, channel: 0, key: 60, velocity: 0.0, note_id: None },
+        ];
+        let midi_in = [input];
+        let mut midi_out = [Vec::with_capacity(512)];
+        assert!(process_midi_no_audio(
+            module.as_mut(),
+            &params,
+            &midi_in,
+            &mut midi_out,
+            16
+        ));
+        assert_eq!(midi_out[0].len(), 2);
+        assert_eq!(midi_out[0][0].key(), Some(84));
+        assert_eq!(midi_out[0][1].key(), Some(84));
+        match midi_out[0][0] {
+            MidiEvent::NoteOn { velocity, .. } => assert!((velocity - 0.5).abs() < 1e-3),
+            _ => panic!("expected note on"),
+        }
+        // Key range limits drop notes outside 70..=80 (input key 60 is outside).
+        params[2] = MIDI_TRANSPOSE_VELOCITY_PARAMS[2].plain_to_normalized(70.0);
+        params[3] = MIDI_TRANSPOSE_VELOCITY_PARAMS[3].plain_to_normalized(80.0);
+        midi_out[0].clear();
+        assert!(process_midi_no_audio(
+            module.as_mut(),
+            &params,
+            &midi_in,
+            &mut midi_out,
+            16
+        ));
+        assert!(midi_out[0].is_empty());
+    }
+
+    #[test]
+    fn module_state_roundtrips_through_control_and_sanitizes_values() {
+        let mut state = ModuleState::default_for(ModuleKind::Lfo);
+        state.params[0] = 2.0; // clamps
+        state.set_parameter(4, 5.0 / 7.0);
+        let sanitized = state.clone().sanitized();
+        assert_eq!(sanitized.params[0], 1.0);
+        assert!((sanitized.parameter(4) - 5.0 / 7.0).abs() < 1e-6);
+        let control = ModuleControl::new(&ModuleState::default_for(ModuleKind::Lfo));
+        assert!(control.set_state(&sanitized));
+        assert!(!control.set_state(&ModuleState::default_for(ModuleKind::Envelope)));
+        let restored = control.state();
+        assert_eq!(restored.kind, ModuleKind::Lfo);
+        assert_eq!(restored.params, sanitized.params);
+        // Specialized state fields round-trip too.
+        let mut selector = ModuleState::default_for(ModuleKind::MidiChannelSelector);
+        selector.channel_mask = 0b1010_0101;
+        let control = ModuleControl::new(&selector);
+        assert_eq!(control.channel_mask(), 0b1010_0101);
+        assert_eq!(control.state().channel_mask, 0b1010_0101);
+        let mut splitter = ModuleState::default_for(ModuleKind::MidiSplitter);
+        splitter.splitter_rules[2] = SplitterRule {
+            enabled: true,
+            key_min: 40,
+            key_max: 30, // swapped by sanitize
+            velocity_min: 100,
+            velocity_max: 20,
+            channel_mask: 0b11,
+            notes: true,
+            cc: false,
+            pitch_bend: true,
+        };
+        let control = ModuleControl::new(&splitter);
+        let rule = control.splitter_rule(2);
+        assert_eq!((rule.key_min, rule.key_max), (30, 40));
+        assert_eq!((rule.velocity_min, rule.velocity_max), (20, 100));
+    }
+
+    #[test]
+    fn audio_sidechain_tracks_audio_level_with_attack_release_gain_and_rms() {
+        let (control, mut sidechain) = control_and_module(ModuleKind::AudioSidechain);
+        let ports = ModuleKind::AudioSidechain.ports();
+        assert_eq!(ports.audio_inputs, &[2]);
+        assert!(ports.audio_outputs.is_empty());
+        assert!(ModuleKind::AudioSidechain.is_modulator());
+        let mut params = ModuleState::default_for(ModuleKind::AudioSidechain).params;
+        // Peak detection, 0 dB gain, default fast attack (~5 ms) and ~158 ms release.
+        params[3] = 0.0;
+        let run = |module: &mut Box<dyn BuiltinModule>,
+                   params: &[f32],
+                   left: &[f32],
+                   right: &[f32]| {
+            let mut out_l = vec![0.0f32; left.len()];
+            let mut out_r = vec![0.0f32; right.len()];
+            let mut outputs: [AudioOutputBus<'_>; 0] = [];
+            let inputs = [AudioInputBus {
+                channels: &[left, right],
+            }];
+            let midi_in: &[Vec<MidiEvent>] = &[];
+            let midi_out: &mut [Vec<MidiEvent>] = &mut [];
+            let mut context = ModuleProcessContext {
+                transport: TransportState::default(),
+                sample_rate: 48_000.0,
+                num_samples: left.len(),
+                parameters: params,
+                inputs: &inputs,
+                outputs: &mut outputs,
+                midi_in,
+                midi_out,
+            };
+            let _ = (&mut out_l, &mut out_r);
+            assert!(module.process(&mut context));
+        };
+
+        // A 0.5 peak on the right channel alone rises quickly to ~0.5.
+        let active: Vec<f32> = vec![0.5; 4800];
+        let silence: Vec<f32> = vec![0.0; 48_000];
+        let zeros: Vec<f32> = vec![0.0; 4800];
+        run(&mut sidechain, &params, &zeros, &active);
+        let level = control.modulation();
+        assert!(
+            (level - 0.5).abs() < 0.02,
+            "peak follower should reach 0.5, got {level}"
+        );
+        // Removing the input makes the envelope release toward zero.
+        run(&mut sidechain, &params, &silence, &silence);
+        let released = control.modulation();
+        assert!(
+            released < level * 0.1 && released >= 0.0,
+            "release should decay the envelope: {released} from {level}"
+        );
+        // Input gain amplifies the tracked level (and saturates at 1.0).
+        params[2] = AUDIO_SIDECHAIN_PARAMS[2].plain_to_normalized(12.0);
+        let half: Vec<f32> = vec![0.25; 4800];
+        run(&mut sidechain, &params, &half, &half);
+        let boosted = control.modulation();
+        assert!(
+            boosted > 0.95,
+            "0.25 input with +12 dB gain should approach saturation, got {boosted}"
+        );
+        // RMS mode measures the energy of a sine (0.5 amplitude => ~0.354 RMS).
+        params[2] = AUDIO_SIDECHAIN_PARAMS[2].plain_to_normalized(0.0);
+        params[3] = 1.0;
+        run(&mut sidechain, &params, &silence, &silence);
+        let mut phase = 0.0f32;
+        let sine: Vec<f32> = (0..4800)
+            .map(|_| {
+                phase += std::f32::consts::TAU * 100.0 / 48_000.0;
+                0.5 * phase.sin()
+            })
+            .collect();
+        run(&mut sidechain, &params, &sine, &sine);
+        let rms_level = control.modulation();
+        assert!(
+            (rms_level - 0.3536).abs() < 0.03,
+            "RMS follower should track ~0.354 for a 0.5 sine, got {rms_level}"
+        );
+        // Stopping/resetting clears the modulation output.
+        sidechain.all_notes_off();
+        assert_eq!(control.modulation(), 0.0);
+    }
+
+    fn arp_plain(id: ParamId, plain: f64) -> f32 {
+        ARP_PARAMS[id as usize - 1].plain_to_normalized(plain)
+    }
+
+    fn arp_choice(_id: ParamId, index: usize, count: usize) -> f32 {
+        index as f32 / (count - 1) as f32
+    }
+
+    fn arp_note_on(offset: u32, channel: u8, key: u8, velocity: f32) -> MidiEvent {
+        MidiEvent::NoteOn {
+            offset,
+            channel,
+            key,
+            velocity,
+            note_id: None,
+        }
+    }
+
+    fn arp_note_off(offset: u32, channel: u8, key: u8) -> MidiEvent {
+        MidiEvent::note_off(offset, channel, key)
+    }
+
+    fn run_arp_block(
+        module: &mut dyn BuiltinModule,
+        params: &[f32],
+        transport: TransportState,
+        num_samples: usize,
+        midi_in: Vec<MidiEvent>,
+    ) -> Vec<MidiEvent> {
+        let input_buffers = [midi_in];
+        let mut output_buffers = [Vec::with_capacity(MODULE_MIDI_CAPACITY)];
+        let mut outputs: [AudioOutputBus<'_>; 0] = [];
+        let mut context = ModuleProcessContext {
+            transport,
+            sample_rate: 48_000.0,
+            num_samples,
+            parameters: params,
+            inputs: &[],
+            outputs: &mut outputs,
+            midi_in: &input_buffers,
+            midi_out: &mut output_buffers,
+        };
+        assert!(module.process(&mut context));
+        output_buffers[0].clone()
+    }
+
+    fn make_arp() -> (Arc<ModuleControl>, ArpModule) {
+        let state = ModuleState::default_for(ModuleKind::Arp);
+        let control = Arc::new(ModuleControl::new(&state));
+        let mut arp = ArpModule::new(Arc::clone(&control));
+        arp.configure(48_000.0, 2048).expect("configure arp");
+        (control, arp)
+    }
+
+    fn arp_set_chord(arp: &mut ArpModule, notes: &[(u8, f32)]) {
+        for (index, &(key, velocity)) in notes.iter().enumerate() {
+            arp.chord[index] = ArpChordNote {
+                key,
+                channel: 0,
+                velocity,
+            };
+        }
+        arp.chord_len = notes.len();
+        arp.chord_version = arp.chord_version.wrapping_add(1);
+    }
+
+    #[test]
+    fn arpeggiator_syncs_up_notes_to_host_transport_with_gate() {
+        let (_, mut arp) = control_and_module(ModuleKind::Arp);
+        let mut params = ModuleState::default_for(ModuleKind::Arp).params;
+        params[10] = arp_plain(11, 0.5); // gate 50 %
+        let block = 480usize;
+        let mut transport = TransportState {
+            playing: true,
+            tempo: 120.0,
+            pos_beats: 0.0,
+            ..TransportState::default()
+        };
+        let mut onsets = Vec::new();
+        let mut keys = Vec::new();
+        let mut offsets = Vec::new();
+        for block_index in 0..50usize {
+            let input = if block_index == 0 {
+                vec![
+                    arp_note_on(0, 0, 60, 0.8),
+                    arp_note_on(0, 0, 64, 0.7),
+                    arp_note_on(0, 0, 67, 0.6),
+                ]
+            } else {
+                Vec::new()
+            };
+            for event in run_arp_block(&mut *arp, &params, transport, block, input) {
+                let absolute = block_index * block + event.offset() as usize;
+                match event {
+                    MidiEvent::NoteOn { key, .. } => {
+                        onsets.push(absolute);
+                        keys.push(key);
+                    }
+                    MidiEvent::NoteOff { .. } => offsets.push(absolute),
+                    _ => {}
+                }
+            }
+            transport.pos_beats =
+                ((block_index + 1) * block) as f64 * 120.0 / (60.0 * 48_000.0);
+        }
+        assert_eq!(keys, vec![60, 64, 67, 60]);
+        assert_eq!(onsets, vec![0, 6000, 12_000, 18_000]);
+        assert_eq!(offsets, vec![3000, 9000, 15_000, 21_000]);
+    }
+
+    #[test]
+    fn arpeggiator_note_and_octave_orders_match_the_expected_patterns() {
+        let (_, mut arp) = make_arp();
+        arp_set_chord(&mut arp, &[(64, 0.7), (67, 0.7), (60, 0.7)]); // played E, G, C
+        let sequence = |arp: &mut ArpModule,
+                        note_order: usize,
+                        octave_order: usize,
+                        octaves: usize|
+         -> Vec<u8> {
+            let mut params = ModuleState::default_for(ModuleKind::Arp).params;
+            params[2] = arp_choice(3, note_order, 18);
+            params[3] = arp_choice(4, octave_order, 8);
+            params[6] = arp_plain(7, octaves as f64);
+            arp.build_sequence(&ArpParams::from_parameters(&params));
+            arp.sequence[..arp.sequence_len]
+                .iter()
+                .map(|note| note.key)
+                .collect()
+        };
+        // 0 As Played (octave Up): played order inside each octave.
+        assert_eq!(sequence(&mut arp, 0, 0, 2), vec![64, 67, 60, 76, 79, 72]);
+        // 1 Up / 2 Down with Octave Order Up then Down.
+        assert_eq!(sequence(&mut arp, 1, 0, 2), vec![60, 64, 67, 72, 76, 79]);
+        assert_eq!(sequence(&mut arp, 1, 1, 2), vec![72, 76, 79, 60, 64, 67]);
+        assert_eq!(sequence(&mut arp, 2, 0, 2), vec![67, 64, 60, 79, 76, 72]);
+        // 3 Up->Down, 4 Up->Down 2 (global, ignores Octave Order).
+        assert_eq!(
+            sequence(&mut arp, 3, 0, 2),
+            vec![60, 64, 67, 72, 76, 79, 76, 72, 67, 64]
+        );
+        assert_eq!(
+            sequence(&mut arp, 4, 0, 2),
+            vec![60, 64, 67, 72, 76, 79, 79, 76, 72, 67, 64, 60]
+        );
+        // 5 Up->Down Oct (within each octave).
+        assert_eq!(
+            sequence(&mut arp, 5, 0, 2),
+            vec![60, 64, 67, 64, 72, 76, 79, 76]
+        );
+        // 6 Up-><-Down, 8 Down->Up, 10 Down->Up Oct, 11 Down-><-Up, 13 Xross.
+        assert_eq!(sequence(&mut arp, 6, 0, 2), vec![60, 79, 64, 76, 67, 72]);
+        assert_eq!(
+            sequence(&mut arp, 8, 0, 2),
+            vec![79, 76, 72, 67, 64, 60, 64, 67, 72, 76]
+        );
+        assert_eq!(
+            sequence(&mut arp, 10, 0, 2),
+            vec![67, 64, 60, 64, 79, 76, 72, 76]
+        );
+        assert_eq!(sequence(&mut arp, 11, 0, 2), vec![79, 60, 76, 64, 72, 67]);
+        assert_eq!(sequence(&mut arp, 13, 0, 2), vec![60, 79, 76, 64, 67, 72]);
+        // Octave order Up->Down (endpoints not repeated) and Up->Down 2 (endpoints repeated)
+        // affect Up traversal: 3 octaves => 3 + 1 = 4 octave blocks, 2 octaves 2 => 4 blocks.
+        let up_down_octaves = sequence(&mut arp, 1, 2, 3);
+        assert_eq!(up_down_octaves.len(), 12);
+        assert_eq!(&up_down_octaves[..3], &[60, 64, 67]);
+        assert_eq!(&up_down_octaves[3..6], &[72, 76, 79]);
+        assert_eq!(&up_down_octaves[6..9], &[84, 88, 91]);
+        assert_eq!(&up_down_octaves[9..12], &[72, 76, 79]);
+        assert_eq!(sequence(&mut arp, 1, 3, 2).len(), 12);
+        // 15 Random Once repeats the same permutation on the next build only if we reuse it; a
+        // direct build is deterministic for the same RNG seed and contains every note once.
+        let random_once = sequence(&mut arp, 15, 0, 2);
+        assert_eq!(random_once.len(), 6);
+        let mut sorted = random_once.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, vec![60, 64, 67, 72, 76, 79]);
+        // 17 Random Oct permutes notes inside each octave.
+        let random_oct = sequence(&mut arp, 17, 0, 2);
+        assert_eq!(random_oct.len(), 6);
+        let mut low: Vec<u8> = random_oct.iter().copied().filter(|key| *key < 72).collect();
+        low.sort_unstable();
+        assert_eq!(low, vec![60, 64, 67]);
+    }
+
+    #[test]
+    fn arpeggiator_swing_shift_rest_and_probability_shape_free_running_timing() {
+        let (_, mut arp) = control_and_module(ModuleKind::Arp);
+        let transport = TransportState::default(); // stopped: free-running clock
+        let block = 480usize;
+        let collect_onsets = |arp: &mut Box<dyn BuiltinModule>, params: &[f32], blocks: usize| {
+            let mut onsets = Vec::new();
+            let mut keys = Vec::new();
+            for block_index in 0..blocks {
+                let input = if block_index == 0 {
+                    vec![arp_note_on(0, 0, 60, 0.8)]
+                } else {
+                    Vec::new()
+                };
+                for event in run_arp_block(&mut **arp, params, transport, block, input) {
+                    if let MidiEvent::NoteOn { key, .. } = event {
+                        onsets.push(block_index * block + event.offset() as usize);
+                        keys.push(key);
+                    }
+                }
+            }
+            (onsets, keys)
+        };
+
+        // Swing 100 % with gate 100 %: odd steps start half a step late and are shortened.
+        let mut params = ModuleState::default_for(ModuleKind::Arp).params;
+        params[14] = arp_plain(15, 1.0);
+        let (onsets, _) = collect_onsets(&mut arp, &params, 50);
+        assert_eq!(onsets, vec![0, 9000, 12_000, 21_000]);
+
+        // Shift +50 % with gate 25 %: every note moves half a step later.
+        arp.configure(48_000.0, 2048).expect("reconfigure");
+        let mut params = ModuleState::default_for(ModuleKind::Arp).params;
+        params[10] = arp_plain(11, 0.25);
+        params[12] = arp_plain(13, 0.5);
+        let (onsets, _) = collect_onsets(&mut arp, &params, 50);
+        assert_eq!(onsets, vec![3000, 9000, 15_000, 21_000]);
+
+        // Rest 2: after each single-note cycle two silent steps elapse (18 000 samples period).
+        arp.configure(48_000.0, 2048).expect("reconfigure");
+        let mut params = ModuleState::default_for(ModuleKind::Arp).params;
+        params[19] = arp_plain(20, 2.0);
+        let (onsets, _) = collect_onsets(&mut arp, &params, 100);
+        assert_eq!(onsets[..3], [0, 18_000, 36_000]);
+
+        // Note probability 0 %: the clock runs but no note is generated.
+        arp.configure(48_000.0, 2048).expect("reconfigure");
+        let mut params = ModuleState::default_for(ModuleKind::Arp).params;
+        params[16] = 0.0;
+        let (onsets, _) = collect_onsets(&mut arp, &params, 50);
+        assert!(onsets.is_empty());
+    }
+
+    #[test]
+    fn arpeggiator_latch_new_chord_gesture_and_latch_off_release() {
+        let (_, mut arp) = control_and_module(ModuleKind::Arp);
+        let transport = TransportState::default();
+        let block = 480usize;
+        let mut params = ModuleState::default_for(ModuleKind::Arp).params;
+        params[10] = arp_plain(11, 0.5); // gate 50 % so notes end before the next block group
+        params[21] = 1.0; // latch
+        let mut notes = Vec::new(); // (absolute sample, key)
+        let mut off_count_after_stop = 0usize;
+        for block_index in 0..40usize {
+            let input = match block_index {
+                0 => vec![arp_note_on(0, 0, 60, 0.8), arp_note_on(0, 0, 64, 0.8)],
+                1 => vec![arp_note_off(0, 0, 60), arp_note_off(0, 0, 64)],
+                22 => vec![arp_note_on(0, 0, 67, 0.8)],
+                23 => vec![arp_note_off(0, 0, 67)],
+                27 => {
+                    // Turning Latch off while no key is physically held must stop and release.
+                    params[21] = 0.0;
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            };
+            for event in run_arp_block(&mut *arp, &params, transport, block, input) {
+                match event {
+                    MidiEvent::NoteOn { key, .. } => {
+                        notes.push((block_index * block + event.offset() as usize, key));
+                    }
+                    MidiEvent::NoteOff { .. } if block_index == 27 => {
+                        off_count_after_stop += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // While latched, C/E keep arpeggiating after the physical note-offs.
+        assert!(
+            notes.iter().any(|&(sample, key)| sample == 6000 && key == 64),
+            "notes: {notes:?}"
+        );
+        // The new single-note gesture at block 22 replaces the chord with G.
+        let after_new = notes
+            .iter()
+            .filter(|&&(sample, _)| sample >= 22 * block)
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(!after_new.is_empty());
+        assert!(after_new.iter().all(|&(_, key)| key == 67));
+        assert!(after_new.iter().any(|&(sample, _)| sample == 12_000));
+        // Turning Latch off stops the sequence and releases the sounding note.
+        assert!(!notes.iter().any(|&(sample, _)| sample >= 27 * block));
+        assert!(off_count_after_stop >= 1);
+    }
+
+    #[test]
+    fn arpeggiator_restart_velocity_probability_passthrough_and_all_notes_off() {
+        let (_, mut arp) = control_and_module(ModuleKind::Arp);
+        let transport = TransportState::default();
+        let block = 500usize;
+
+        // Restart on chord change: at sample 7000 the sequence jumps back to the first note.
+        let mut params = ModuleState::default_for(ModuleKind::Arp).params;
+        params[10] = arp_plain(11, 0.5);
+        params[20] = 1.0; // restart
+        let mut notes = Vec::new();
+        for block_index in 0..30usize {
+            let input = match block_index {
+                0 => vec![arp_note_on(0, 0, 60, 0.8), arp_note_on(0, 0, 64, 0.7)],
+                14 => vec![arp_note_on(0, 0, 67, 0.6)], // absolute sample 7000
+                _ => Vec::new(),
+            };
+            for event in run_arp_block(&mut *arp, &params, transport, block, input) {
+                if let MidiEvent::NoteOn { key, .. } = event {
+                    notes.push((block_index * block + event.offset() as usize, key));
+                }
+            }
+        }
+        assert!(notes.contains(&(0, 60)));
+        assert!(notes.contains(&(6000, 64)));
+        // The chord change restarts at the event sample with the sorted lowest note (C).
+        assert!(notes.contains(&(7000, 60)));
+
+        // Velocity mode Average +50 % scale: (0.4+0.8)/2=0.6 -> 0.6 + 0.4*0.5 = 0.8.
+        arp.configure(48_000.0, 2048).expect("reconfigure");
+        let mut params = ModuleState::default_for(ModuleKind::Arp).params;
+        params[4] = arp_choice(5, 5, 7); // Average
+        params[8] = arp_plain(9, 0.5);
+        let events = run_arp_block(
+            &mut *arp,
+            &params,
+            transport,
+            block,
+            vec![arp_note_on(0, 0, 60, 0.4), arp_note_on(0, 0, 64, 0.8)],
+        );
+        let first_velocity = events
+            .iter()
+            .find_map(|event| match event {
+                MidiEvent::NoteOn { velocity, .. } => Some(*velocity),
+                _ => None,
+            })
+            .expect("first arpeggiated note");
+        assert!((first_velocity - 0.8).abs() < 1.0e-4, "got {first_velocity}");
+
+        // Non-note events pass through at their offsets.
+        arp.configure(48_000.0, 2048).expect("reconfigure");
+        let mut params = ModuleState::default_for(ModuleKind::Arp).params;
+        params[16] = 0.0; // no notes, only passthrough
+        let events = run_arp_block(
+            &mut *arp,
+            &params,
+            transport,
+            block,
+            vec![
+                MidiEvent::ControlChange {
+                    offset: 5,
+                    channel: 3,
+                    controller: 74,
+                    value: 100,
+                },
+                MidiEvent::PitchBend {
+                    offset: 10,
+                    channel: 3,
+                    value: 9000,
+                },
+            ],
+        );
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].offset(), 5);
+        assert_eq!(events[1].offset(), 10);
+
+        // all_notes_off clears held notes and stops output until a new chord is played.
+        arp.configure(48_000.0, 2048).expect("reconfigure");
+        let params = ModuleState::default_for(ModuleKind::Arp).params;
+        let _ = run_arp_block(
+            &mut *arp,
+            &params,
+            transport,
+            block,
+            vec![arp_note_on(0, 0, 60, 0.8)],
+        );
+        arp.all_notes_off();
+        let silent = run_arp_block(&mut *arp, &params, transport, block, Vec::new());
+        assert!(silent.is_empty());
+        // A fresh chord starts the sequence again from its first step.
+        let restarted = run_arp_block(
+            &mut *arp,
+            &params,
+            transport,
+            block,
+            vec![arp_note_on(0, 0, 62, 0.8)],
+        );
+        assert!(restarted
+            .iter()
+            .any(|event| matches!(event, MidiEvent::NoteOn { key: 62, .. })));
+    }
+
+    #[test]
+    fn arpeggiator_handles_variable_block_sizes_and_loops() {
+        let (_, mut arp) = control_and_module(ModuleKind::Arp);
+        let params = ModuleState::default_for(ModuleKind::Arp).params; // 1/16, gate 100 %
+        let block_sizes = [64usize, 512, 128, 1000, 333, 777, 256, 384];
+        let mut transport = TransportState {
+            playing: true,
+            tempo: 120.0,
+            pos_beats: 0.0,
+            ..TransportState::default()
+        };
+        let total = 24_000usize;
+        let mut processed = 0usize;
+        let mut block_index = 0usize;
+        let mut first_block = true;
+        let mut onsets = Vec::new();
+        while processed < total {
+            let size = block_sizes[block_index % block_sizes.len()].min(total - processed);
+            block_index += 1;
+            let input = if first_block {
+                first_block = false;
+                vec![arp_note_on(0, 0, 60, 0.8), arp_note_on(0, 0, 64, 0.7)]
+            } else {
+                Vec::new()
+            };
+            for event in run_arp_block(&mut *arp, &params, transport, size, input) {
+                if let MidiEvent::NoteOn { key, .. } = event {
+                    onsets.push((processed + event.offset() as usize, key));
+                }
+            }
+            processed += size;
+            transport.pos_beats = processed as f64 * 120.0 / (60.0 * 48_000.0);
+        }
+        // C at 0, E at 6000, C at 12000, E at 18000 regardless of block boundaries.
+        for (index, &(sample, key)) in onsets.iter().take(4).enumerate() {
+            assert_eq!(key, if index % 2 == 0 { 60 } else { 64 });
+            assert!(
+                (sample as i64 - (index as i64 * 6000)).abs() <= 1,
+                "step {index} landed at {sample}"
+            );
+        }
+        // A transport jump re-anchors the grid on the new position (beat 0 fires immediately).
+        transport.pos_beats = 0.0;
+        let jumped = run_arp_block(&mut *arp, &params, transport, 256, Vec::new());
+        assert!(
+            jumped
+                .iter()
+                .any(|event| matches!(event, MidiEvent::NoteOn { offset: 0, .. })),
+            "jump to beat 0 should resume on the grid"
+        );
+    }
+
+    #[test]
+    fn module_labels_and_parameter_descriptors_are_bilingual() {
+        assert_eq!(ModuleKind::Filter.label_for(Language::En), "Filter");
+        assert_eq!(ModuleKind::Filter.label_for(Language::Fr), "Filtre");
+        assert_eq!(ModuleKind::Arp.label_for(Language::En), "Arpeggiator");
+        assert_eq!(ModuleKind::Arp.label_for(Language::Fr), "Arpégiateur");
+        assert_eq!(ModuleKind::Arp.id(), "arp");
+        assert_eq!(ModuleKind::from_id("arp"), Some(ModuleKind::Arp));
+        let arp_params = ModuleKind::Arp.parameters();
+        assert_eq!(arp_params.len(), 22);
+        assert!(arp_params.len() <= MODULE_MAX_PARAMETERS);
+        match arp_params[2].format {
+            ModuleParamFormat::Enum(labels) => {
+                assert_eq!(labels.labels(Language::En).len(), 18);
+                assert!(labels.labels(Language::En).contains(&"Up-><-Down Oct"));
+                assert!(labels.labels(Language::En).contains(&"Random Oct Once"));
+                assert_eq!(labels.labels(Language::Fr).len(), 18);
+            }
+            other => panic!("expected enum format, got {other:?}"),
+        }
+        match arp_params[3].format {
+            ModuleParamFormat::Enum(labels) => {
+                assert_eq!(labels.labels(Language::En).len(), 8);
+                assert_eq!(labels.labels(Language::En)[7], "Random Once");
+            }
+            other => panic!("expected enum format, got {other:?}"),
+        }
+        match arp_params[4].format {
+            ModuleParamFormat::Enum(labels) => {
+                assert_eq!(labels.labels(Language::En).len(), 7);
+                assert_eq!(labels.labels(Language::En)[6], "Fixed");
+            }
+            other => panic!("expected enum format, got {other:?}"),
+        }
+        assert_eq!(arp_params[5].format, ModuleParamFormat::Multiplier);
+        assert_eq!(arp_params[17].format, ModuleParamFormat::Integer);
+        assert_eq!(arp_params[18].format, ModuleParamFormat::Semitones);
+        assert_eq!(
+            arp_params[5].display(0.5),
+            "1.00x",
+            "default speed displays as 1.00x"
+        );
+        assert_eq!(ModuleState::default_for(ModuleKind::Arp).params.len(), 22);
+        assert_eq!(
+            ModuleKind::StepSequencer.label_for(Language::En),
+            "Step Sequencer"
+        );
+        assert_eq!(
+            ModuleKind::StepSequencer.label_for(Language::Fr),
+            "Séquenceur pas-à-pas"
+        );
+        assert_eq!(ModuleKind::StepSequencer.id(), "step_sequencer");
+        assert_eq!(
+            ModuleKind::from_id("step_sequencer"),
+            Some(ModuleKind::StepSequencer)
+        );
+        assert!(ModuleKind::StepSequencer.is_modulator());
+        let step_params = ModuleKind::StepSequencer.parameters();
+        assert_eq!(step_params.len(), 5);
+        assert_eq!(step_params[1].format, ModuleParamFormat::Integer);
+        assert_eq!(step_params[1].normalized_to_plain(0.0), 1.0);
+        assert_eq!(step_params[1].normalized_to_plain(1.0), 64.0);
+        assert_eq!(
+            ModuleState::default_for(ModuleKind::StepSequencer)
+                .sequencer_steps
+                .len(),
+            MODULE_SEQUENCER_MAX_STEPS
+        );
+        let utility_params = ModuleKind::Utility.parameters();
+        assert_eq!(utility_params.len(), 12);
+        assert_eq!(utility_params[1].format, ModuleParamFormat::Balance);
+        assert_eq!(utility_params[1].display(0.5), "C");
+        assert_eq!(utility_params[1].display(0.25), "L 50");
+        assert_eq!(utility_params[1].display(0.75), "R 50");
+        match utility_params[6].format {
+            ModuleParamFormat::Enum(labels) => {
+                assert_eq!(labels.labels(Language::En), &["Stereo", "Left", "Right", "Swap"]);
+                assert_eq!(labels.labels(Language::Fr).len(), 4);
+            }
+            other => panic!("expected enum format, got {other:?}"),
+        }
+        assert_eq!(
+            utility_params[9].display(utility_params[9].default_normalized),
+            "120 Hz"
+        );
+        assert_eq!(ModuleState::default_for(ModuleKind::Utility).params.len(), 12);
+        // MIDI CC sources use their own tag and never collide with modulator node ids.
+        let cc = midi_cc_source_id(74);
+        assert!(is_midi_cc_source_id(cc));
+        assert!(!is_modulator_source_id(cc));
+        assert_eq!(midi_cc_source_controller(cc), Some(74));
+        assert_eq!(midi_cc_source_controller(modulator_source_id(7)), None);
+        assert_eq!(midi_cc_source_id(200), midi_cc_source_id(72));
+        assert!(!is_midi_cc_source_id(midi_cc_source_id(1) | (1 << 40)));
+        assert_eq!(
+            ModuleKind::MidiSplitter.label_for(Language::En),
+            "MIDI Splitter"
+        );
+        assert_eq!(
+            ModuleKind::MidiSplitter.label_for(Language::Fr),
+            "Séparateur MIDI"
+        );
+        let cutoff = module_parameter_descriptor(ModuleKind::Filter, 2).expect("cutoff");
+        assert_eq!(cutoff.title_en, "Cutoff frequency");
+        assert_eq!(cutoff.title_fr, "Fréquence de coupure");
+        let filter_type = module_parameter_descriptor(ModuleKind::Filter, 1).expect("filter type");
+        match filter_type.format {
+            ModuleParamFormat::Enum(labels) => {
+                assert_eq!(labels.labels(Language::En).len(), 15);
+                for expected in [
+                    "Analog",
+                    "Dirty",
+                    "Ladder",
+                    "Digital",
+                    "Notch Blend",
+                    "BPN",
+                    "Diode",
+                    "Formant",
+                    "Comb",
+                    "Phaser",
+                    "Spectral / Custom",
+                ] {
+                    assert!(labels.labels(Language::En).contains(&expected));
+                }
+                assert_eq!(labels.labels(Language::Fr)[4], "Analogique");
+            }
+            other => panic!("expected enum format, got {other:?}"),
+        }
+        assert_eq!(
+            module_parameter_descriptor(ModuleKind::Filter, 5)
+                .expect("drive")
+                .title_en,
+            "Drive"
+        );
+        assert_eq!(
+            module_parameter_descriptor(ModuleKind::Filter, 8)
+                .expect("transpose")
+                .format,
+            ModuleParamFormat::Semitones
+        );
+        let waveform = module_parameter_descriptor(ModuleKind::Lfo, 1).expect("waveform");
+        match waveform.format {
+            ModuleParamFormat::Enum(labels) => {
+                assert_eq!(labels.labels(Language::En).len(), 7);
+                assert_eq!(labels.labels(Language::En)[0], "Sine");
+                assert_eq!(labels.labels(Language::En)[3], "Saw Down (Reverse Ramp)");
+                assert_eq!(labels.labels(Language::En)[6], "Smooth Random / Noise");
+                assert_eq!(labels.labels(Language::Fr)[0], "Sinus");
+                assert_eq!(labels.labels(Language::Fr)[3], "Dent de scie descendante");
+            }
+            other => panic!("expected enum format, got {other:?}"),
+        }
+        let division = module_parameter_descriptor(ModuleKind::Lfo, 4).expect("division");
+        match division.format {
+            ModuleParamFormat::Enum(labels) => {
+                assert_eq!(labels.labels(Language::En).len(), 19);
+                assert_eq!(labels.labels(Language::En)[12], "1 bar.");
+                assert_eq!(labels.labels(Language::En)[13], "1/32");
+                assert_eq!(labels.labels(Language::En)[14], "1/64");
+                assert_eq!(labels.labels(Language::En)[15], "1/32.");
+                assert_eq!(labels.labels(Language::En)[16], "1/64.");
+                assert_eq!(labels.labels(Language::En)[17], "1/32T");
+                assert_eq!(labels.labels(Language::En)[18], "1/64T");
+            }
+            other => panic!("expected enum format, got {other:?}"),
+        }
+    }
+}

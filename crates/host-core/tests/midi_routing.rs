@@ -1,0 +1,355 @@
+//! Console integration tests for MIDI routing between the VST3 and CLAP backends, using the
+//! locally built nih-plug `midi_inverter` and `sine` examples (`target/bundled/`).
+//!
+//! The tests are skipped (with a message) when the bundles have not been built yet.
+
+#![cfg(all(feature = "vst3", feature = "clap"))]
+
+use std::path::{Path, PathBuf};
+
+use host_core::{
+    load_plugin, AudioInputBus, AudioOutputBus, MidiEvent, PluginInstance, ProcessBuffers,
+};
+
+const SAMPLE_RATE: f64 = 48_000.0;
+const BLOCK: usize = 512;
+
+fn bundled(name: &str) -> Option<PathBuf> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("target")
+        .join("bundled")
+        .join(name);
+    if path.exists() {
+        Some(path)
+    } else {
+        eprintln!("skipping MIDI integration test: '{}' not built", path.display());
+        None
+    }
+}
+
+fn find_param(plugin: &dyn PluginInstance, title: &str) -> Option<u32> {
+    (0..plugin.parameter_count()).find_map(|index| {
+        let info = plugin.parameter_info(index).ok()?;
+        (!info.hidden && info.title == title).then_some(info.id)
+    })
+}
+
+fn load_configured(name: &str, sine: bool) -> Box<dyn PluginInstance> {
+    let path = bundled(name).unwrap_or_else(|| panic!("'{name}' must be built"));
+    let mut plugin = load_plugin(&path).unwrap_or_else(|err| panic!("load {name}: {err}"));
+    if sine {
+        let use_midi = find_param(plugin.as_ref(), "Use MIDI").expect("sine 'Use MIDI' parameter");
+        let gain = find_param(plugin.as_ref(), "Gain").expect("sine 'Gain' parameter");
+        plugin.set_parameter(use_midi, 1.0).expect("enable sine MIDI");
+        plugin.set_parameter(gain, 1.0).expect("sine gain 0 dB");
+    }
+    plugin.configure(SAMPLE_RATE, BLOCK).expect("configure");
+    plugin.start().expect("start");
+    plugin
+}
+
+/// Processes a block through a plugin with no audio buses (MIDI effect).
+fn process_midi_only(
+    plugin: &mut dyn PluginInstance,
+    midi_in: &[MidiEvent],
+    midi_out: &mut Vec<MidiEvent>,
+) {
+    assert!(plugin.audio_input_buses().is_empty(), "expected no audio input bus");
+    assert!(plugin.audio_output_buses().is_empty(), "expected no audio output bus");
+    let inputs: [AudioInputBus<'_>; 0] = [];
+    let mut outputs: [AudioOutputBus<'_>; 0] = [];
+    let mut buffers = ProcessBuffers {
+        num_samples: BLOCK,
+        inputs: &inputs,
+        outputs: &mut outputs,
+        midi_in,
+        midi_out,
+        param_changes: &[],
+        transport: Default::default(),
+    };
+    plugin.process(&mut buffers).expect("process MIDI effect");
+}
+
+/// Processes a block through an instrument (no audio inputs, one or more audio outputs).
+fn process_instrument(
+    plugin: &mut dyn PluginInstance,
+    channels: &mut [Vec<f32>],
+    midi_in: &[MidiEvent],
+    midi_out: &mut Vec<MidiEvent>,
+) {
+    assert!(plugin.audio_input_buses().is_empty(), "expected no audio input bus");
+    let counts: Vec<usize> = plugin
+        .audio_output_buses()
+        .iter()
+        .map(|bus| bus.channel_count)
+        .collect();
+    assert_eq!(counts.iter().sum::<usize>(), channels.len());
+    let mut channel_slices: Vec<&mut [f32]> =
+        channels.iter_mut().map(|channel| channel.as_mut_slice()).collect();
+    let mut output_buses: Vec<AudioOutputBus<'_>> = Vec::with_capacity(counts.len());
+    let mut rest: &mut [&mut [f32]] = &mut channel_slices;
+    for count in counts {
+        let (head, tail) = rest.split_at_mut(count);
+        rest = tail;
+        output_buses.push(AudioOutputBus { channels: head });
+    }
+    let inputs: [AudioInputBus<'_>; 0] = [];
+    let mut buffers = ProcessBuffers {
+        num_samples: BLOCK,
+        inputs: &inputs,
+        outputs: &mut output_buses,
+        midi_in,
+        midi_out,
+        param_changes: &[],
+        transport: Default::default(),
+    };
+    plugin.process(&mut buffers).expect("process instrument");
+}
+
+/// Estimates the fundamental frequency of a sine-like signal from interpolated upward zero
+/// crossings.
+fn estimate_frequency(samples: &[f32], sample_rate: f64) -> f64 {
+    let mut crossings = Vec::new();
+    for index in 1..samples.len() {
+        let previous = samples[index - 1];
+        let current = samples[index];
+        if previous <= 0.0 && current > 0.0 {
+            let fraction = (-previous as f64) / (current - previous) as f64;
+            crossings.push(index as f64 - 1.0 + fraction);
+        }
+    }
+    assert!(
+        crossings.len() >= 4,
+        "not enough zero crossings to measure a frequency ({} found)",
+        crossings.len()
+    );
+    let first = crossings[0];
+    let last = *crossings.last().unwrap();
+    (crossings.len() - 1) as f64 * sample_rate / (last - first)
+}
+
+struct ChainResult {
+    frequency: f64,
+    peak_before_release: f32,
+    peak_after_release: f32,
+}
+
+/// Loads `inverter` -> `sine`, sends a held NoteOn(69) through the inverter, measures the
+/// frequency generated by the sine (which must be the inverted note 58, 233.08 Hz), then sends
+/// the matching NoteOff and checks that the sine becomes silent.
+fn run_inverter_sine_chain(inverter: &str, sine: &str) -> ChainResult {
+    let mut inverter = load_configured(inverter, false);
+    let mut sine = load_configured(sine, true);
+    assert!(!inverter.midi_input_ports().is_empty(), "inverter must have a MIDI input port");
+    assert!(!inverter.midi_output_ports().is_empty(), "inverter must have a MIDI output port");
+    assert!(!sine.midi_input_ports().is_empty(), "sine must have a MIDI input port");
+    
+
+    let note_on = [MidiEvent::NoteOn {
+        offset: 0,
+        channel: 0,
+        key: 69,
+        velocity: 0.7,
+        note_id: Some(7),
+    }];
+    let mut inverter_out = Vec::with_capacity(256);
+    process_midi_only(inverter.as_mut(), &note_on, &mut inverter_out);
+    assert!(
+        !inverter_out.is_empty(),
+        "inverter produced no MIDI event for a NoteOn"
+    );
+    let inverted_note = inverter_out.iter().find_map(|event| match *event {
+        MidiEvent::NoteOn {
+            key,
+            channel,
+            note_id,
+            ..
+        } => {
+            assert_eq!(channel, 15, "midi_inverter inverts the MIDI channel (15 - 0)");
+            Some((key, note_id))
+        }
+        _ => None,
+    });
+    let (inverted_key, inverted_note_id) = inverted_note.expect("inverted NoteOn");
+    assert_eq!(inverted_key, 127 - 69, "midi_inverter inverts the MIDI note (127 - 69)");
+
+    let channel_count: usize = sine
+        .audio_output_buses()
+        .iter()
+        .map(|bus| bus.channel_count)
+        .sum();
+    assert!(channel_count >= 1);
+    let mut channels: Vec<Vec<f32>> = (0..channel_count).map(|_| vec![0.0; BLOCK]).collect();
+    let mut sine_out = Vec::with_capacity(256);
+    let mut rendered = Vec::new();
+    const BLOCKS: usize = 24;
+    for block in 0..BLOCKS {
+        let midi_in: &[MidiEvent] = if block == 0 { inverter_out.as_slice() } else { &[] };
+        process_instrument(sine.as_mut(), &mut channels, midi_in, &mut sine_out);
+        rendered.extend_from_slice(&channels[0]);
+    }
+
+    let analysis = &rendered[BLOCK..];
+    let frequency = estimate_frequency(analysis, SAMPLE_RATE);
+    let peak_before_release = analysis
+        .iter()
+        .fold(0.0f32, |max, value| max.max(value.abs()));
+    assert!(
+        peak_before_release > 0.05,
+        "sine output should be audible while the note is held (peak {peak_before_release})"
+    );
+
+    let note_off = [MidiEvent::NoteOff {
+        offset: 0,
+        channel: 0,
+        key: 69,
+        velocity: 0.5,
+        note_id: Some(7),
+    }];
+    inverter_out.clear();
+    process_midi_only(inverter.as_mut(), &note_off, &mut inverter_out);
+    assert!(
+        inverter_out.iter().any(|event| matches!(
+            event,
+            MidiEvent::NoteOff {
+                key,
+                channel: 15,
+                ..
+            } if *key == inverted_key
+        )),
+        "inverter should forward the inverted NoteOff (got {inverter_out:?}, note_id {inverted_note_id:?})"
+    );
+    let mut peak_after_release = 0.0f32;
+    for block in 0..16 {
+        let midi_in: &[MidiEvent] = if block == 0 { inverter_out.as_slice() } else { &[] };
+        process_instrument(sine.as_mut(), &mut channels, midi_in, &mut sine_out);
+        if block >= 12 {
+            let peak = channels[0]
+                .iter()
+                .fold(0.0f32, |max, value| max.max(value.abs()));
+            peak_after_release = peak_after_release.max(peak);
+        }
+    }
+    assert!(
+        peak_after_release < 0.01,
+        "sine should be silent after the NoteOff (peak {peak_after_release})"
+    );
+
+    inverter.stop();
+    sine.stop();
+    ChainResult {
+        frequency,
+        peak_before_release,
+        peak_after_release,
+    }
+}
+
+fn assert_inverted_sine_frequency(result: &ChainResult) {
+    let expected = 440.0 * 2f64.powf((58.0 - 69.0) / 12.0);
+    assert!(
+        (result.frequency - expected).abs() < 2.0,
+        "expected an inverted note 58 ({expected:.2} Hz), measured {:.2} Hz",
+        result.frequency
+    );
+    assert!(result.peak_before_release > 0.05);
+    assert!(result.peak_after_release < 0.01);
+}
+
+#[test]
+fn vst3_to_vst3_routes_midi_through_inverter_to_sine() {
+    if bundled("midi_inverter.vst3").is_none() || bundled("sine.vst3").is_none() {
+        return;
+    }
+    let result = run_inverter_sine_chain("midi_inverter.vst3", "sine.vst3");
+    assert_inverted_sine_frequency(&result);
+}
+
+#[test]
+fn vst3_to_clap_routes_midi_through_inverter_to_sine() {
+    if bundled("midi_inverter.vst3").is_none() || bundled("sine.clap").is_none() {
+        return;
+    }
+    let result = run_inverter_sine_chain("midi_inverter.vst3", "sine.clap");
+    assert_inverted_sine_frequency(&result);
+}
+
+#[test]
+fn clap_to_clap_routes_midi_through_inverter_to_sine() {
+    if bundled("midi_inverter.clap").is_none() || bundled("sine.clap").is_none() {
+        return;
+    }
+    let result = run_inverter_sine_chain("midi_inverter.clap", "sine.clap");
+    assert_inverted_sine_frequency(&result);
+}
+
+#[test]
+fn clap_to_vst3_routes_midi_through_inverter_to_sine() {
+    if bundled("midi_inverter.clap").is_none() || bundled("sine.vst3").is_none() {
+        return;
+    }
+    let result = run_inverter_sine_chain("midi_inverter.clap", "sine.vst3");
+    assert_inverted_sine_frequency(&result);
+}
+
+fn check_controller_conversion(inverter_name: &str) {
+    let mut inverter = load_configured(inverter_name, false);
+    let events = [
+        MidiEvent::ControlChange {
+            offset: 5,
+            channel: 2,
+            controller: 7,
+            value: 100,
+        },
+        MidiEvent::PitchBend {
+            offset: 10,
+            channel: 2,
+            value: 16383,
+        },
+    ];
+    let mut output = Vec::with_capacity(256);
+    process_midi_only(inverter.as_mut(), &events, &mut output);
+    // The nih-plug CLAP wrapper emits output MIDI events at offset 0, so only the payload is
+    // asserted here (the VST3 wrapper preserves the offsets 5 and 10).
+    assert!(
+        output.iter().any(|event| matches!(
+            event,
+            MidiEvent::ControlChange {
+                channel: 13,
+                controller: 7,
+                value: 27,
+                ..
+            }
+        )),
+        "{inverter_name}: expected inverted CC value 27 on channel 13, got {output:?}"
+    );
+    assert!(
+        output.iter().any(|event| matches!(
+            event,
+            MidiEvent::PitchBend {
+                channel: 13,
+                value: 0,
+                ..
+            }
+        )),
+        "{inverter_name}: expected inverted pitch bend 0 on channel 13, got {output:?}"
+    );
+    inverter.stop();
+}
+
+#[test]
+fn vst3_midi_inverter_handles_cc_and_pitch_bend_via_midi_mapping() {
+    if bundled("midi_inverter.vst3").is_none() {
+        return;
+    }
+    check_controller_conversion("midi_inverter.vst3");
+}
+
+#[test]
+fn clap_midi_inverter_handles_raw_midi_cc_and_pitch_bend() {
+    if bundled("midi_inverter.clap").is_none() {
+        return;
+    }
+    check_controller_conversion("midi_inverter.clap");
+}

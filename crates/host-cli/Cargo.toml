@@ -1,0 +1,9 @@
+[package]
+name = "host-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Console test binary for host-core, without a DAW"
+
+[dependencies]
+host-core = { path = "../host-core", features = ["vst3", "clap"] }
