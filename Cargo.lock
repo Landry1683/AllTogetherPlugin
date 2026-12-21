@@ -2798,6 +2798,7 @@ dependencies = [
  "egui-baseview",
  "host-core",
  "image",
+ "libc",
  "nih_plug",
  "nih_plug_egui",
  "plugin-scan",

@@ -12263,7 +12263,11 @@ fn draw_scan_controls(
         None => {
             ui.label(
                 egui::RichText::new(
-                    tr("Scanner binary not found: together-plugin-scan.exe must be placed next to the plugin (cargo xtask bundle together-plugin --release) or set via TOGETHER_PLUGIN_SCAN_EXE.", "Binaire de scan introuvable : together-plugin-scan.exe doit être placé à côté du plugin (cargo xtask bundle together-plugin --release) ou désigné par TOGETHER_PLUGIN_SCAN_EXE."),
+                    tr_fmt!(
+                        "Scanner binary not found: {} must be placed next to the plugin (cargo xtask bundle together-plugin --release) or set via TOGETHER_PLUGIN_SCAN_EXE.",
+                        "Binaire de scan introuvable : {} doit être placé à côté du plugin (cargo xtask bundle together-plugin --release) ou désigné par TOGETHER_PLUGIN_SCAN_EXE.",
+                        plugin_scan::SCANNER_EXE_NAME
+                    ),
                 )
                 .small()
                 .color(ERROR_COLOR),
@@ -13618,9 +13622,10 @@ fn draw_browser_settings_view(ui: &mut Ui, state: &mut UiState) {
         .color(TEXT_DIM),
     );
     ui.label(
-        egui::RichText::new(tr(
-            "Settings saved in browser-settings.json (%APPDATA%\\AllTogetherPlugin).",
-            "Réglages enregistrés dans browser-settings.json (%APPDATA%\\AllTogetherPlugin).",
+        egui::RichText::new(tr_fmt!(
+            "Settings saved in browser-settings.json ({}).",
+            "Réglages enregistrés dans browser-settings.json ({}).",
+            plugin_scan::appdata_dir().display()
         ))
         .small()
         .color(TEXT_DIM),

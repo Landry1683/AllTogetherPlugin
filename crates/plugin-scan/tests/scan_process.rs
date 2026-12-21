@@ -249,5 +249,8 @@ fn discovery_of_bundled_directory_finds_both_formats() {
     // VST3 bundle internals must not be discovered as separate plugins.
     assert!(!discovered
         .iter()
-        .any(|plugin| plugin.path.components().any(|part| part.as_os_str() == "x86_64-win")));
+        .any(|plugin| plugin.path.components().any(|part| {
+            let dir = part.as_os_str();
+            dir == "x86_64-win" || dir == "x86_64-linux"
+        })));
 }

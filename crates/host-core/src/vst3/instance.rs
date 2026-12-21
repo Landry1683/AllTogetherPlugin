@@ -321,10 +321,10 @@ impl Vst3Instance {
         })?;
         self.processor = Some(processor);
 
-        self.input_buses = query_audio_buses(&component, BusDirections_::kInput)?;
-        self.output_buses = query_audio_buses(&component, BusDirections_::kOutput)?;
-        self.midi_input_ports = query_midi_ports(&component, BusDirections_::kInput)?;
-        self.midi_output_ports = query_midi_ports(&component, BusDirections_::kOutput)?;
+        self.input_buses = query_audio_buses(&component, BusDirections_::kInput as i32)?;
+        self.output_buses = query_audio_buses(&component, BusDirections_::kOutput as i32)?;
+        self.midi_input_ports = query_midi_ports(&component, BusDirections_::kInput as i32)?;
+        self.midi_output_ports = query_midi_ports(&component, BusDirections_::kOutput as i32)?;
         self.midi_mapping = controller.cast::<IMidiMapping>();
         self.param_cache = query_parameters(&controller)?;
 
@@ -440,7 +440,7 @@ impl Drop for Vst3Instance {
 
 fn query_audio_buses(component: &ComPtr<IComponent>, direction: BusDirection) -> Result<Vec<AudioBusInfo>> {
     // SAFETY: component is an initialized valid COM pointer.
-    let count = unsafe { component.getBusCount(MediaTypes_::kAudio, direction) };
+    let count = unsafe { component.getBusCount(MediaTypes_::kAudio as i32, direction) };
     if count < 0 {
         return Err(HostError::Other(format!(
             "IComponent::getBusCount returned {count}"
@@ -451,15 +451,16 @@ fn query_audio_buses(component: &ComPtr<IComponent>, direction: BusDirection) ->
         // SAFETY: `BusInfo` is a plain C struct valid when zero-initialized.
         let mut info: BusInfo = unsafe { zeroed() };
         // SAFETY: component is valid and `info` is writable for one BusInfo.
-        let res =
-            unsafe { component.getBusInfo(MediaTypes_::kAudio, direction, index, &mut info) };
+        let res = unsafe {
+            component.getBusInfo(MediaTypes_::kAudio as i32, direction, index, &mut info)
+        };
         if res != kResultOk {
             return Err(HostError::vst3("IComponent::getBusInfo", res));
         }
         buses.push(AudioBusInfo {
             name: wstr_to_string(&info.name),
             channel_count: info.channelCount.max(0) as usize,
-            is_main: info.busType == BusTypes_::kMain,
+            is_main: info.busType == BusTypes_::kMain as i32,
         });
     }
     Ok(buses)
@@ -470,7 +471,7 @@ fn query_midi_ports(
     direction: BusDirection,
 ) -> Result<Vec<MidiPortInfo>> {
     // SAFETY: component is an initialized valid COM pointer.
-    let count = unsafe { component.getBusCount(MediaTypes_::kEvent, direction) };
+    let count = unsafe { component.getBusCount(MediaTypes_::kEvent as i32, direction) };
     if count < 0 {
         return Err(HostError::Other(format!(
             "IComponent::getBusCount(kEvent) returned {count}"
@@ -482,14 +483,14 @@ fn query_midi_ports(
         let mut info: BusInfo = unsafe { zeroed() };
         // SAFETY: component is valid and `info` is writable for one BusInfo.
         let res = unsafe {
-            component.getBusInfo(MediaTypes_::kEvent, direction, index, &mut info)
+            component.getBusInfo(MediaTypes_::kEvent as i32, direction, index, &mut info)
         };
         if res != kResultOk {
             continue;
         }
         ports.push(MidiPortInfo {
             name: wstr_to_string(&info.name),
-            is_main: info.busType == BusTypes_::kMain || index == 0,
+            is_main: info.busType == BusTypes_::kMain as i32 || index == 0,
         });
     }
     Ok(ports)
@@ -903,7 +904,7 @@ impl PluginInstance for Vst3Instance {
             .clone();
 
         // SAFETY: processor is a valid COM pointer.
-        let res = unsafe { processor.canProcessSampleSize(SymbolicSampleSizes_::kSample32) };
+        let res = unsafe { processor.canProcessSampleSize(SymbolicSampleSizes_::kSample32 as i32) };
         if res != kResultOk {
             return Err(HostError::Unsupported(
                 "plugin does not support 32-bit float sample processing".into(),
@@ -915,7 +916,11 @@ impl PluginInstance for Vst3Instance {
             let mut arrangement: SpeakerArrangement = 0;
             // SAFETY: processor is valid and `arrangement` is writable for one value.
             let res = unsafe {
-                processor.getBusArrangement(BusDirections_::kInput, index as i32, &mut arrangement)
+                processor.getBusArrangement(
+                    BusDirections_::kInput as i32,
+                    index as i32,
+                    &mut arrangement,
+                )
             };
             if res != kResultOk || arrangement == 0 {
                 arrangement = arrangement_for_channels(bus.channel_count);
@@ -927,7 +932,11 @@ impl PluginInstance for Vst3Instance {
             let mut arrangement: SpeakerArrangement = 0;
             // SAFETY: processor is valid and `arrangement` is writable for one value.
             let res = unsafe {
-                processor.getBusArrangement(BusDirections_::kOutput, index as i32, &mut arrangement)
+                processor.getBusArrangement(
+                    BusDirections_::kOutput as i32,
+                    index as i32,
+                    &mut arrangement,
+                )
             };
             if res != kResultOk || arrangement == 0 {
                 arrangement = arrangement_for_channels(bus.channel_count);
@@ -953,12 +962,12 @@ impl PluginInstance for Vst3Instance {
         }
 
         // Negotiation may have changed channel counts; refresh bus descriptions.
-        self.input_buses = query_audio_buses(&component, BusDirections_::kInput)?;
-        self.output_buses = query_audio_buses(&component, BusDirections_::kOutput)?;
+        self.input_buses = query_audio_buses(&component, BusDirections_::kInput as i32)?;
+        self.output_buses = query_audio_buses(&component, BusDirections_::kOutput as i32)?;
 
         let mut setup = ProcessSetup {
-            processMode: ProcessModes_::kRealtime,
-            symbolicSampleSize: SymbolicSampleSizes_::kSample32,
+            processMode: ProcessModes_::kRealtime as i32,
+            symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
             maxSamplesPerBlock: max_block_size as i32,
             sampleRate: sample_rate,
         };
@@ -974,10 +983,10 @@ impl PluginInstance for Vst3Instance {
         // while nih-plug examples happen to process regardless. Activate all declared buses
         // while in the Setup Done state, before setActive(true).
         for (media, direction) in [
-            (MediaTypes_::kAudio, BusDirections_::kInput),
-            (MediaTypes_::kAudio, BusDirections_::kOutput),
-            (MediaTypes_::kEvent, BusDirections_::kInput),
-            (MediaTypes_::kEvent, BusDirections_::kOutput),
+            (MediaTypes_::kAudio as i32, BusDirections_::kInput as i32),
+            (MediaTypes_::kAudio as i32, BusDirections_::kOutput as i32),
+            (MediaTypes_::kEvent as i32, BusDirections_::kInput as i32),
+            (MediaTypes_::kEvent as i32, BusDirections_::kOutput as i32),
         ] {
             // SAFETY: component is a valid COM pointer and media/direction are valid enums.
             let count = unsafe { component.getBusCount(media, direction) };
@@ -1194,7 +1203,9 @@ impl PluginInstance for Vst3Instance {
         process_context.tempo = transport.tempo;
         process_context.timeSigNumerator = transport.time_sig_numerator as i32;
         process_context.timeSigDenominator = transport.time_sig_denominator as i32;
-        process_context.state = (ProcessContext_::StatesAndFlags_::kTempoValid
+        // On Windows the VST3 bindings type these constants as `c_int`, on Linux as `c_uint`.
+        #[allow(clippy::unnecessary_cast)]
+        let state_flags = (ProcessContext_::StatesAndFlags_::kTempoValid
             | ProcessContext_::StatesAndFlags_::kTimeSigValid
             | ProcessContext_::StatesAndFlags_::kProjectTimeMusicValid
             | ProcessContext_::StatesAndFlags_::kBarPositionValid
@@ -1209,6 +1220,7 @@ impl PluginInstance for Vst3Instance {
             } else {
                 0
             }) as u32;
+        process_context.state = state_flags;
 
         for (bus_index, bus) in inputs.iter().enumerate() {
             let ptrs = &mut scratch.in_ptrs[bus_index];
@@ -1240,8 +1252,8 @@ impl PluginInstance for Vst3Instance {
         }
 
         let mut data = ProcessData {
-            processMode: ProcessModes_::kRealtime,
-            symbolicSampleSize: SymbolicSampleSizes_::kSample32,
+            processMode: ProcessModes_::kRealtime as i32,
+            symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
             numSamples: num_samples as i32,
             numInputs: num_inputs,
             numOutputs: num_outputs,
@@ -1458,29 +1470,44 @@ impl PluginInstance for Vst3Instance {
     }
 
     fn has_editor(&self) -> bool {
-        let Ok(controller) = self.require_controller() else {
-            return false;
-        };
-        // VST3 only defines the "editor" view type (`ViewType::kEditor`); passing nullptr is not
-        // portable and makes most plug-ins (including standard SDK EditController) return null.
-        // SAFETY: controller is a valid COM pointer; kEditor is a static NUL-terminated string;
-        // createView returns a new owned IPlugView reference or null.
-        let view = unsafe { controller.createView(ViewType::kEditor) };
-        if view.is_null() {
-            return false;
+        #[cfg(windows)]
+        {
+            let Ok(controller) = self.require_controller() else {
+                return false;
+            };
+            // VST3 only defines the "editor" view type (`ViewType::kEditor`); passing nullptr is
+            // not portable and makes most plug-ins (including standard SDK EditController)
+            // return null.
+            // SAFETY: controller is a valid COM pointer; kEditor is a static NUL-terminated
+            // string; createView returns a new owned IPlugView reference or null.
+            let view = unsafe { controller.createView(ViewType::kEditor) };
+            if view.is_null() {
+                return false;
+            }
+            // SAFETY: the returned pointer is an owned IPlugView reference; wrapping it in a
+            // ComPtr<FUnknown> releases it immediately (IPlugView derives from FUnknown).
+            if let Some(view) = unsafe { ComPtr::<FUnknown>::from_raw(view as *mut FUnknown) } {
+                drop(view);
+            }
+            true
         }
-        // SAFETY: the returned pointer is an owned IPlugView reference; wrapping it in a
-        // ComPtr<FUnknown> releases it immediately (IPlugView derives from FUnknown).
-        if let Some(view) = unsafe { ComPtr::<FUnknown>::from_raw(view as *mut FUnknown) } {
-            drop(view);
+        #[cfg(not(windows))]
+        {
+            false
         }
-        true
     }
 
     fn editor(&self) -> Option<Arc<dyn PluginEditor>> {
-        self.editor
-            .as_ref()
-            .map(|editor| Arc::clone(editor) as Arc<dyn PluginEditor>)
+        #[cfg(windows)]
+        {
+            self.editor
+                .as_ref()
+                .map(|editor| Arc::clone(editor) as Arc<dyn PluginEditor>)
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
     }
 
     fn open_editor(&mut self) -> Result<()> {
@@ -1498,7 +1525,7 @@ impl PluginInstance for Vst3Instance {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 impl Vst3Instance {
     /// Test-only access to the concrete editor handle (lets editor tests inspect the HWND).
     pub(crate) fn concrete_editor(&self) -> Option<Arc<Vst3Editor>> {

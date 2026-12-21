@@ -1,8 +1,9 @@
 //! Lightweight CPU/RAM usage sampling for the footer.
 //!
-//! Sampling uses the Windows process CPU time and working-set counters (no extra crate, no
-//! background thread, no audio-thread work). Callers invoke [`ProcessUsageSampler::update`] from
-//! the editor UI thread; the sampler refreshes its cached snapshot at most every 500 ms.
+//! Sampling uses the OS process CPU time and working-set counters (Win32 APIs on Windows,
+//! `/proc/self/stat` and `/proc/self/statm` on Linux; no background thread, no audio-thread work).
+//! Callers invoke [`ProcessUsageSampler::update`] from the editor UI thread; the sampler refreshes
+//! its cached snapshot at most every 500 ms.
 
 use std::time::{Duration, Instant};
 
@@ -144,7 +145,45 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+mod imp {
+    use std::fs;
+    use std::sync::OnceLock;
+
+    /// Returns a positive `sysconf(_SC_...)` value, cached because it is constant for the process.
+    fn sysconf_value(name: libc::c_int, cache: &'static OnceLock<Option<i64>>) -> Option<i64> {
+        *cache.get_or_init(|| {
+            // SAFETY: sysconf has no precondition for these read-only process constants.
+            let value = unsafe { libc::sysconf(name) };
+            (value > 0).then_some(value)
+        })
+    }
+
+    pub(super) fn process_cpu_100ns() -> Option<u64> {
+        static TICKS_PER_SECOND: OnceLock<Option<i64>> = OnceLock::new();
+        let ticks_per_second =
+            sysconf_value(libc::_SC_CLK_TCK, &TICKS_PER_SECOND)? as u64;
+        let stat = fs::read_to_string("/proc/self/stat").ok()?;
+        // The command name is in parentheses and may contain spaces; fields after the last ')'
+        // start at field 3 (state). utime is field 14 and stime is field 15.
+        let after_comm = stat.rsplit_once(')')?.1;
+        let fields: Vec<&str> = after_comm.split_whitespace().collect();
+        let utime: u64 = fields.get(11)?.parse().ok()?;
+        let stime: u64 = fields.get(12)?.parse().ok()?;
+        Some((utime + stime).saturating_mul(10_000_000) / ticks_per_second)
+    }
+
+    pub(super) fn process_working_set_bytes() -> Option<u64> {
+        static PAGE_SIZE: OnceLock<Option<i64>> = OnceLock::new();
+        let page_size = sysconf_value(libc::_SC_PAGESIZE, &PAGE_SIZE)? as u64;
+        let statm = fs::read_to_string("/proc/self/statm").ok()?;
+        // Field 2 is the resident set size in pages.
+        let resident_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+        Some(resident_pages.saturating_mul(page_size))
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 mod imp {
     pub(super) fn process_cpu_100ns() -> Option<u64> {
         None
@@ -167,7 +206,7 @@ mod tests {
         let first = sampler.update();
         assert!(first.cpu_percent.is_finite());
         assert!(first.cpu_percent >= 0.0);
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         assert!(first.ram_bytes > 0, "working set query should succeed");
         assert_eq!(first, sampler.update(), "cached within the 500 ms window");
     }

@@ -20,7 +20,11 @@ use host_core::{plugin_format_from_path, PluginFormat};
 use serde::{Deserialize, Serialize};
 
 /// File name of the standalone scanner binary copied next to the host plugin bundle.
+#[cfg(windows)]
 pub const SCANNER_EXE_NAME: &str = "together-plugin-scan.exe";
+/// File name of the standalone scanner binary copied next to the host plugin bundle.
+#[cfg(not(windows))]
+pub const SCANNER_EXE_NAME: &str = "together-plugin-scan";
 
 /// Version of the JSON cache format.
 pub const CACHE_FORMAT_VERSION: u32 = 1;
@@ -226,13 +230,25 @@ pub enum ScanOneOutcome {
 }
 
 fn appdata_root() -> PathBuf {
-    std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .map(|profile| PathBuf::from(profile).join("AppData").join("Roaming"))
-        })
-        .unwrap_or_else(std::env::temp_dir)
+    #[cfg(windows)]
+    {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .map(|profile| PathBuf::from(profile).join("AppData").join("Roaming"))
+            })
+            .unwrap_or_else(std::env::temp_dir)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config"))
+            })
+            .unwrap_or_else(std::env::temp_dir)
+    }
 }
 
 fn copy_dir_recursive(source: &Path, destination: &Path) -> std::io::Result<()> {
@@ -250,7 +266,8 @@ fn copy_dir_recursive(source: &Path, destination: &Path) -> std::io::Result<()> 
     Ok(())
 }
 
-/// Directory containing AllTogetherPlugin's application data (`%APPDATA%\AllTogetherPlugin`).
+/// Directory containing AllTogetherPlugin's application data (`%APPDATA%\AllTogetherPlugin` on
+/// Windows, `$XDG_CONFIG_HOME/AllTogetherPlugin` or `~/.config/AllTogetherPlugin` on Linux).
 ///
 /// Older builds stored this data in `%APPDATA%\TogetherPlugin`; on first use the legacy folder is
 /// migrated (renamed, or copied recursively if renaming fails) so presets, favorites, browser
@@ -281,7 +298,8 @@ pub fn config_path_in(base: &Path) -> PathBuf {
     base.join("plugin-scan-config.json")
 }
 
-/// Standard plugin folders scanned by default: VST3 and CLAP under the common program files dir.
+/// Standard plugin folders scanned by default.
+#[cfg(windows)]
 pub fn standard_plugin_folders() -> Vec<PathBuf> {
     let common = std::env::var_os("CommonProgramFiles")
         .map(PathBuf::from)
@@ -293,6 +311,31 @@ pub fn standard_plugin_folders() -> Vec<PathBuf> {
         })
         .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Common Files"));
     vec![common.join("VST3"), common.join("CLAP")]
+}
+
+/// Standard Linux plugin folders scanned by default: user and system VST3/CLAP directories.
+#[cfg(not(windows))]
+pub fn standard_plugin_folders() -> Vec<PathBuf> {
+    let mut folders = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        folders.push(home.join(".vst3"));
+        folders.push(home.join(".clap"));
+    }
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("share"))
+        });
+    if let Some(data_home) = data_home {
+        folders.push(data_home.join("vst3"));
+        folders.push(data_home.join("clap"));
+    }
+    folders.push(PathBuf::from("/usr/local/lib/vst3"));
+    folders.push(PathBuf::from("/usr/local/lib/clap"));
+    folders.push(PathBuf::from("/usr/lib/vst3"));
+    folders.push(PathBuf::from("/usr/lib/clap"));
+    folders.push(PathBuf::from("/usr/lib/x86_64-linux-gnu/vst3"));
+    folders
 }
 
 /// Enumerates plugin modules in `folders` (recursively, ignoring non-plugin files).
@@ -737,8 +780,13 @@ mod tests {
     fn discovers_vst3_bundles_and_clap_files_recursively_without_duplicates() {
         let dir = temp_dir("discover");
         let bundle = dir.join("Vendor").join("Test.vst3");
-        fs::create_dir_all(bundle.join("Contents").join("x86_64-win")).unwrap();
-        fs::write(bundle.join("Contents").join("x86_64-win").join("Test.vst3"), b"dll").unwrap();
+        let arch_dir = bundle.join("Contents").join(if cfg!(windows) {
+            "x86_64-win"
+        } else {
+            "x86_64-linux"
+        });
+        fs::create_dir_all(&arch_dir).unwrap();
+        fs::write(arch_dir.join(if cfg!(windows) { "Test.vst3" } else { "Test.so" }), b"dll").unwrap();
         let direct = dir.join("Direct.vst3");
         fs::write(&direct, b"dll").unwrap();
         let clap_dir = dir.join("Clap");

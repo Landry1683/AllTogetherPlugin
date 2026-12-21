@@ -4,8 +4,21 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{HostError, Result};
 
-/// Directory inside a Windows VST3 bundle that holds the 64-bit binary.
-const VST3_WIN64_DIR: [&str; 2] = ["Contents", "x86_64-win"];
+/// Directory inside a VST3 bundle that holds the 64-bit binary for the target platform.
+#[cfg(target_os = "windows")]
+const VST3_ARCH_DIR: &str = "x86_64-win";
+#[cfg(target_os = "linux")]
+const VST3_ARCH_DIR: &str = "x86_64-linux";
+#[cfg(target_os = "macos")]
+const VST3_ARCH_DIR: &str = "MacOS";
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+const VST3_ARCH_DIR: &str = "x86_64-linux";
+
+/// Extension of the VST3 binary inside the bundle on this platform.
+#[cfg(target_os = "windows")]
+const VST3_BINARY_EXTENSION: &str = "vst3";
+#[cfg(not(target_os = "windows"))]
+const VST3_BINARY_EXTENSION: &str = "so";
 
 fn canonical_file(path: &Path) -> Result<PathBuf> {
     std::fs::canonicalize(path).map_err(|source| HostError::Io {
@@ -14,14 +27,15 @@ fn canonical_file(path: &Path) -> Result<PathBuf> {
     })
 }
 
-/// Resolves a user-supplied VST3 path to the DLL to load.
+/// Resolves a user-supplied VST3 path to the shared library to load.
 ///
 /// Accepted inputs:
 /// - a direct binary path (an existing file);
 /// - a bundle directory `Name.vst3`, resolved to
-///   `Name.vst3\Contents\x86_64-win\Name.vst3`;
-/// - if that exact file does not exist but the `Contents\x86_64-win` directory holds exactly one
-///   `.vst3` file, that file is used.
+///   `Name.vst3/Contents/<arch>/Name.<ext>` (for example `Contents/x86_64-win/Name.vst3` on
+///   Windows or `Contents/x86_64-linux/Name.so` on Linux);
+/// - if that exact file does not exist but the architecture directory holds exactly one
+///   matching binary, that file is used.
 pub fn resolve_vst3_binary(path: &Path) -> Result<PathBuf> {
     if path.is_file() {
         return canonical_file(path);
@@ -47,18 +61,18 @@ pub fn resolve_vst3_binary(path: &Path) -> Result<PathBuf> {
         });
     }
 
-    let win64_dir = path.join(VST3_WIN64_DIR[0]).join(VST3_WIN64_DIR[1]);
+    let arch_dir = path.join("Contents").join(VST3_ARCH_DIR);
     let stem = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let expected = win64_dir.join(format!("{stem}.vst3"));
+    let expected = arch_dir.join(format!("{stem}.{VST3_BINARY_EXTENSION}"));
     if expected.is_file() {
         return canonical_file(&expected);
     }
 
-    // Fallback: accept a single *.vst3 binary whose name differs from the bundle directory name.
-    if let Ok(entries) = std::fs::read_dir(&win64_dir) {
+    // Fallback: accept a single matching binary whose name differs from the bundle directory name.
+    if let Ok(entries) = std::fs::read_dir(&arch_dir) {
         let mut candidates: Vec<PathBuf> = entries
             .filter_map(|entry| entry.ok())
             .map(|entry| entry.path())
@@ -66,7 +80,10 @@ pub fn resolve_vst3_binary(path: &Path) -> Result<PathBuf> {
                 candidate.is_file()
                     && candidate
                         .extension()
-                        .map(|ext| ext.to_string_lossy().eq_ignore_ascii_case("vst3"))
+                        .map(|ext| {
+                            ext.to_string_lossy()
+                                .eq_ignore_ascii_case(VST3_BINARY_EXTENSION)
+                        })
                         .unwrap_or(false)
             })
             .collect();
@@ -78,8 +95,8 @@ pub fn resolve_vst3_binary(path: &Path) -> Result<PathBuf> {
             return Err(HostError::InvalidBundle {
                 path: path.to_path_buf(),
                 detail: format!(
-                    "multiple *.vst3 binaries in '{}' and none matches '{stem}.vst3'",
-                    win64_dir.display()
+                    "multiple *.{VST3_BINARY_EXTENSION} binaries in '{}' and none matches '{stem}.{VST3_BINARY_EXTENSION}'",
+                    arch_dir.display()
                 ),
             });
         }
@@ -126,9 +143,9 @@ mod tests {
 
     fn make_bundle(root: &Path, bundle_name: &str, binary_name: &str) -> PathBuf {
         let bundle = root.join(bundle_name);
-        let win64 = bundle.join("Contents").join("x86_64-win");
-        std::fs::create_dir_all(&win64).expect("create bundle dirs");
-        let binary = win64.join(binary_name);
+        let arch_dir = bundle.join("Contents").join(VST3_ARCH_DIR);
+        std::fs::create_dir_all(&arch_dir).expect("create bundle dirs");
+        let binary = arch_dir.join(binary_name);
         std::fs::write(&binary, b"not-a-real-dll").expect("write dummy binary");
         binary
     }
@@ -136,7 +153,11 @@ mod tests {
     #[test]
     fn resolves_bundle_to_inner_binary() {
         let tmp = TempDir::new("bundle");
-        let binary = make_bundle(tmp.path(), "Gain.vst3", "Gain.vst3");
+        let binary = make_bundle(
+            tmp.path(),
+            "Gain.vst3",
+            &format!("Gain.{VST3_BINARY_EXTENSION}"),
+        );
         let resolved = resolve_vst3_binary(&tmp.path().join("Gain.vst3")).expect("resolve bundle");
         assert_eq!(resolved, canonical_file(&binary).unwrap());
     }
@@ -144,7 +165,11 @@ mod tests {
     #[test]
     fn resolves_direct_binary_file() {
         let tmp = TempDir::new("direct");
-        let binary = make_bundle(tmp.path(), "Gain.vst3", "Gain.vst3");
+        let binary = make_bundle(
+            tmp.path(),
+            "Gain.vst3",
+            &format!("Gain.{VST3_BINARY_EXTENSION}"),
+        );
         let resolved = resolve_vst3_binary(&binary).expect("resolve direct file");
         assert_eq!(resolved, canonical_file(&binary).unwrap());
     }
@@ -153,7 +178,7 @@ mod tests {
     fn reports_missing_inner_binary() {
         let tmp = TempDir::new("missing-inner");
         let bundle = tmp.path().join("Empty.vst3");
-        std::fs::create_dir_all(bundle.join("Contents").join("x86_64-win")).unwrap();
+        std::fs::create_dir_all(bundle.join("Contents").join(VST3_ARCH_DIR)).unwrap();
         let err = resolve_vst3_binary(&bundle).expect_err("expected invalid bundle");
         assert!(matches!(err, HostError::InvalidBundle { .. }), "{err}");
     }

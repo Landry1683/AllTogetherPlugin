@@ -1,4 +1,5 @@
-//! Standalone executable wrapping the AllTogetherPlugin host (`AllTogetherPlugin.exe`).
+//! Standalone executable wrapping the AllTogetherPlugin host (`AllTogetherPlugin.exe` on Windows,
+//! `AllTogetherPlugin` on Linux).
 //!
 //! Uses nih-plug's standalone wrapper for the GUI, WASAPI audio (CPAL) and MIDI (midir). The
 //! session (graph, modules, macros and hosted plugin states) is automatically saved to
@@ -19,9 +20,12 @@ use together_plugin::AllTogetherPluginStandalone;
 /// Target WASAPI period, in milliseconds. Windows shared mode can return a buffer of roughly
 /// 20-22 ms regardless of the requested size; 25 ms leaves headroom before rounding up to a power
 /// of two.
+#[cfg(target_os = "windows")]
 const WASAPI_TARGET_PERIOD_MS: u32 = 25;
 /// Hard floor for the WASAPI period size (covers 44.1/48 kHz devices).
+#[cfg(target_os = "windows")]
 const WASAPI_MIN_PERIOD_SIZE: u32 = 2048;
+#[cfg(target_os = "windows")]
 const DEFAULT_SAMPLE_RATE: u32 = 48_000;
 
 fn main() {
@@ -33,6 +37,7 @@ fn main() {
 
 /// Smallest power-of-two period (at least 2048 frames) that leaves enough headroom for the
 /// CPAL/WASAPI callback at `sample_rate`.
+#[cfg(target_os = "windows")]
 fn wasapi_min_period_size(sample_rate: u32) -> u32 {
     let sample_rate = sample_rate.max(8_000) as u64;
     let target = ((sample_rate * u64::from(WASAPI_TARGET_PERIOD_MS)) / 1_000 + 1) as u32;
@@ -41,6 +46,7 @@ fn wasapi_min_period_size(sample_rate: u32) -> u32 {
 
 /// Adjusts the CLI arguments before handing them to nih-plug's standalone wrapper: injects a safe
 /// default `--period-size` for WASAPI / auto (when omitted) and raises too-small explicit values.
+#[cfg(target_os = "windows")]
 fn adjust_standalone_args(mut args: Vec<String>) -> Vec<String> {
     let mut backend = "auto".to_string();
     let mut sample_rate = DEFAULT_SAMPLE_RATE;
@@ -122,7 +128,14 @@ fn adjust_standalone_args(mut args: Vec<String>) -> Vec<String> {
     args
 }
 
-#[cfg(test)]
+/// On Linux/macOS the WASAPI-specific period workaround does not apply; keep the user's CLI
+/// arguments (and nih-plug's own backend defaults) unchanged.
+#[cfg(not(target_os = "windows"))]
+fn adjust_standalone_args(args: Vec<String>) -> Vec<String> {
+    args
+}
+
+#[cfg(all(test, target_os = "windows"))]
 mod tests {
     use super::*;
 
@@ -198,5 +211,20 @@ mod tests {
         }
         let help = adjust_standalone_args(args(&["AllTogetherPlugin.exe", "--help"]));
         assert_eq!(period_value(&help), Some(2048));
+    }
+}
+
+#[cfg(all(test, not(target_os = "windows")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_windows_arguments_are_left_untouched() {
+        let original = vec![
+            "AllTogetherPlugin".to_string(),
+            "--backend".to_string(),
+            "auto".to_string(),
+        ];
+        assert_eq!(adjust_standalone_args(original.clone()), original);
     }
 }

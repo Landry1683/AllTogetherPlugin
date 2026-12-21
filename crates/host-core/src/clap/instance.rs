@@ -575,7 +575,7 @@ impl Drop for ClapInstance {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 impl ClapInstance {
     /// Test-only access to the concrete editor handle (lets editor tests inspect the HWND).
     pub(crate) fn concrete_editor(&self) -> Option<Arc<ClapEditor>> {
@@ -1450,13 +1450,27 @@ impl PluginInstanceTrait for ClapInstance {
     }
 
     fn has_editor(&self) -> bool {
-        self.editor.is_some()
+        #[cfg(windows)]
+        {
+            self.editor.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
     }
 
     fn editor(&self) -> Option<Arc<dyn PluginEditor>> {
-        self.editor
-            .as_ref()
-            .map(|editor| Arc::clone(editor) as Arc<dyn PluginEditor>)
+        #[cfg(windows)]
+        {
+            self.editor
+                .as_ref()
+                .map(|editor| Arc::clone(editor) as Arc<dyn PluginEditor>)
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
     }
 
     fn open_editor(&mut self) -> Result<()> {

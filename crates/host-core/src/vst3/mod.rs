@@ -4,6 +4,14 @@
 //! (`libloading`, ISC). The plugin is loaded, configured and stopped on a non-audio thread;
 //! [`Vst3Instance::process`] is allocation-free and lock-free.
 
+// The `vst3` bindings type enum constants as `c_int` on Windows and `c_uint` elsewhere; explicit
+// casts to `i32` keep the calls type-correct on every target.
+#![allow(clippy::unnecessary_cast)]
+
+#[cfg(windows)]
+mod editor;
+#[cfg(not(windows))]
+#[path = "editor_stub.rs"]
 mod editor;
 mod host;
 mod instance;

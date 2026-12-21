@@ -40,6 +40,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Base64 encoding of hosted plugin state blobs in the saved JSON format (MIT OR Apache-2.0).
 base64 = "0.23.1"
+[target.'cfg(windows)'.dependencies]
 # Low-level keyboard hook used while the editor is focused so Ctrl+Z/Ctrl+Y undo/redo the
 # plugin graph instead of being consumed by REAPER (MIT OR Apache-2.0, same version as host-core).
 windows = { version = "0.44.0", features = [
@@ -51,6 +52,10 @@ windows = { version = "0.44.0", features = [
     "Win32_UI_TextServices",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(unix)'.dependencies]
+# `dladdr` to locate the directory of the loaded plugin module (where the scanner helper lives).
+libc = "0.2"
 
 [dev-dependencies]
 # Same crate/version nih-plug already uses for its `assert_process_allocs` feature (BSD-1-Clause);

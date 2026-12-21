@@ -17,6 +17,7 @@ path = "src/main.rs"
 host-core = { path = "../host-core", features = ["vst3", "clap"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+[target.'cfg(windows)'.dependencies]
 # Suppresses Windows crash dialogs in the scanner child process (MIT OR Apache-2.0).
 windows = { version = "0.44.0", features = [
     "Win32_Foundation",

@@ -5,6 +5,10 @@
 //! capture code as the VST3 backend. The plugin is loaded, configured and stopped on non-audio
 //! threads; [`ClapInstance::process`] is allocation-free and lock-free.
 
+#[cfg(windows)]
+mod editor;
+#[cfg(not(windows))]
+#[path = "editor_stub.rs"]
 mod editor;
 mod host;
 mod instance;

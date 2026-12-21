@@ -10,6 +10,8 @@
 //! them into lock-free requests polled by the egui update loop. The hook is removed when the
 //! editor closes. Nothing here touches the audio thread.
 
+#![cfg_attr(not(target_os = "windows"), allow(dead_code))]
+
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 

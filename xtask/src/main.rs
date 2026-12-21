@@ -23,7 +23,10 @@ const PLUGIN_PACKAGE: &str = "together-plugin";
 const STANDALONE_PACKAGE: &str = "together-standalone";
 const STANDALONE_BIN_NAME: &str = "AllTogetherPlugin";
 const SCANNER_PACKAGE: &str = "plugin-scan";
+#[cfg(target_os = "windows")]
 const SCANNER_EXE_NAME: &str = "together-plugin-scan.exe";
+#[cfg(not(target_os = "windows"))]
+const SCANNER_EXE_NAME: &str = "together-plugin-scan";
 const PLUGIN_LIB_NAME: &str = "together_plugin";
 /// Feature of the `together-plugin` package that exports the `AllTogetherPlugin FX` VST3/CLAP class.
 const FX_FEATURE: &str = "fx-plugin";
@@ -150,8 +153,22 @@ fn build_options(args: &[String]) -> BuildOptions {
     }
 }
 
+fn cargo_target_dir(workspace_root: &Path) -> PathBuf {
+    match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(dir) => {
+            let path = PathBuf::from(dir);
+            if path.is_absolute() {
+                path
+            } else {
+                workspace_root.join(path)
+            }
+        }
+        None => workspace_root.join("target"),
+    }
+}
+
 fn target_base(workspace_root: &Path, target: Option<&str>) -> PathBuf {
-    let mut base = workspace_root.join("target");
+    let mut base = cargo_target_dir(workspace_root);
     if let Some(target) = target {
         base = base.join(target);
     }
@@ -174,22 +191,48 @@ fn plugin_library_file_name() -> String {
 }
 
 fn fx_bundle_home(workspace_root: &Path) -> PathBuf {
-    workspace_root
-        .join("target")
+    cargo_target_dir(workspace_root)
         .join("bundled")
         .join(format!("{FX_BUNDLE_NAME}.vst3"))
+}
+
+/// Architecture directory used by VST3 bundles on the target platform.
+fn vst3_arch_dir() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "x86_64-win"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "MacOS"
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        "x86_64-linux"
+    }
+}
+
+/// File name of the VST3 binary inside a bundle on the target platform.
+fn vst3_binary_file_name(stem: &str) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        format!("{stem}.vst3")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        format!("{stem}.so")
+    }
 }
 
 fn fx_bundle_library_path(workspace_root: &Path) -> PathBuf {
     fx_bundle_home(workspace_root)
         .join("Contents")
-        .join("x86_64-win")
-        .join(format!("{FX_BUNDLE_NAME}.vst3"))
+        .join(vst3_arch_dir())
+        .join(vst3_binary_file_name(FX_BUNDLE_NAME))
 }
 
 fn fx_clap_path(workspace_root: &Path) -> PathBuf {
-    workspace_root
-        .join("target")
+    cargo_target_dir(workspace_root)
         .join("bundled")
         .join(format!("{FX_BUNDLE_NAME}.clap"))
 }
@@ -295,9 +338,13 @@ fn build_and_copy_standalone(args: &[String]) -> Result<()> {
             built.display()
         );
     }
-    let bundled_dir = workspace_root.join("target").join("bundled");
+    let bundled_dir = cargo_target_dir(&workspace_root).join("bundled");
     fs::create_dir_all(&bundled_dir).context("Could not create the bundled directory")?;
-    let destination = bundled_dir.join(format!("{}.exe", bundle_name(PLUGIN_PACKAGE)));
+    #[cfg(target_os = "windows")]
+    let standalone_destination_name = format!("{}.exe", bundle_name(PLUGIN_PACKAGE));
+    #[cfg(not(target_os = "windows"))]
+    let standalone_destination_name = bundle_name(PLUGIN_PACKAGE);
+    let destination = bundled_dir.join(standalone_destination_name);
     fs::copy(&built, &destination).with_context(|| {
         format!(
             "Could not copy standalone executable from '{}' to '{}'",
@@ -336,19 +383,18 @@ fn build_and_copy_scanner(args: &[String]) -> Result<()> {
     }
 
     let name = bundle_name(PLUGIN_PACKAGE);
-    let main_bundle_dir = workspace_root
-        .join("target")
+    let main_bundle_dir = cargo_target_dir(&workspace_root)
         .join("bundled")
         .join(format!("{name}.vst3"))
         .join("Contents")
-        .join("x86_64-win");
+        .join(vst3_arch_dir());
     let fx_bundle_dir = fx_bundle_library_path(&workspace_root)
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_default();
-    // `target\bundled` also holds the `.clap` files and the standalone executable, which all look
-    // for the scanner next to themselves when installed from this folder.
-    let bundled_dir = workspace_root.join("target").join("bundled");
+    // The bundled directory also holds the `.clap` files and the standalone executable, which all
+    // look for the scanner next to themselves when installed from this folder.
+    let bundled_dir = cargo_target_dir(&workspace_root).join("bundled");
     let destinations = vec![main_bundle_dir, fx_bundle_dir, bundled_dir];
 
     for destination_dir in destinations {

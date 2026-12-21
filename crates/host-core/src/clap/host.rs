@@ -187,9 +187,19 @@ impl HostGuiImpl for ClapHostShared {
         let height = new_size.height.clamp(1, 16384) as i32;
         // Called from the plugin's GUI thread (never the audio thread): resizing the host window
         // posts WM_SIZE to the editor window thread, which forwards it to the plugin.
-        if crate::editor::resize_window_client(hwnd, width, height) {
-            Ok(())
-        } else {
+        #[cfg(windows)]
+        {
+            if crate::editor::resize_window_client(hwnd, width, height) {
+                Ok(())
+            } else {
+                Err(ClackHostError::Message(
+                    "could not resize the hosted editor window",
+                ))
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (hwnd, width, height);
             Err(ClackHostError::Message(
                 "could not resize the hosted editor window",
             ))

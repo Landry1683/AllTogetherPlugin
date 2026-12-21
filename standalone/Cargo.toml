@@ -3,7 +3,7 @@ name = "together-standalone"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Standalone Windows executable wrapping the AllTogetherPlugin VST3/CLAP host"
+description = "Standalone executable wrapping the AllTogetherPlugin VST3/CLAP host"
 
 [[bin]]
 name = "AllTogetherPlugin"

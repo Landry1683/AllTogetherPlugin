@@ -560,7 +560,25 @@ fn current_module_dir() -> Option<PathBuf> {
     path.parent().map(Path::to_path_buf)
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn current_module_dir() -> Option<PathBuf> {
+    fn anchor() {}
+
+    let address = anchor as *const () as *const std::ffi::c_void;
+    let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a writable `Dl_info`; `dladdr` only fills it and returns 0 when the
+    // address does not belong to a loaded shared object.
+    if unsafe { libc::dladdr(address, &mut info) } == 0 || info.dli_fname.is_null() {
+        return None;
+    }
+    // SAFETY: `dli_fname` is a NUL-terminated path owned by the dynamic loader.
+    let path = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) }
+        .to_str()
+        .ok()?;
+    Path::new(path).parent().map(Path::to_path_buf)
+}
+
+#[cfg(not(any(windows, unix)))]
 fn current_module_dir() -> Option<PathBuf> {
     None
 }

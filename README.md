@@ -1,12 +1,16 @@
 # AllTogetherPlugin
 
-VST3/CLAP hosting plugin and standalone application for Windows 11 x64 (Rust + nih-plug): a node
-graph for hosting VST3 and CLAP plugins, routing audio and MIDI, displaying their interfaces, and
-saving everything with the DAW project or in a standalone session.
+VST3/CLAP hosting plugin and standalone application for Windows 11 x64 and Linux x86_64 (Rust +
+nih-plug): a node graph for hosting VST3 and CLAP plugins, routing audio and MIDI, displaying their
+interfaces, and saving everything with the DAW project or in a standalone session.
 
 ## Building
 
-Prerequisites: stable Rust (`x86_64-pc-windows-msvc`) and Visual Studio Build Tools.
+Prerequisites: stable Rust and a C toolchain with the platform audio/GUI development libraries.
+
+- **Windows** (`x86_64-pc-windows-msvc`): Visual Studio Build Tools.
+- **Linux** (Ubuntu 24.04 packages):
+  `build-essential pkg-config libasound2-dev libjack-jackd2-dev libx11-dev libx11-xcb-dev libxcb1-dev libxext-dev libxfixes-dev libxcursor-dev libxrandr-dev libxi-dev libxinerama-dev libxss-dev libxkbcommon-dev libgl1-mesa-dev libegl1-mesa-dev libwayland-dev`.
 
 ```powershell
 cargo build --workspace
@@ -14,17 +18,18 @@ cargo test --workspace
 cargo xtask bundle together-plugin --release
 ```
 
-`cargo xtask bundle together-plugin --release` produces the following in `target\bundled\`:
+`cargo xtask bundle together-plugin --release` produces the following in `target/bundled/`:
 
-- the standard VST3 bundle `AllTogetherPlugin.vst3\Contents\x86_64-win\AllTogetherPlugin.vst3` and
-  its CLAP version `AllTogetherPlugin.clap`;
-- the FX variant `AllTogetherPluginFX.vst3\Contents\x86_64-win\AllTogetherPluginFX.vst3` and its
-  CLAP version `AllTogetherPluginFX.clap`;
-- the standalone executable `AllTogetherPlugin.exe`;
-- the scan helper `together-plugin-scan.exe`, copied into each VST3 bundle and next to the CLAP
-  files / the standalone executable.
+- the standard VST3 bundle (`AllTogetherPlugin.vst3/Contents/x86_64-win/AllTogetherPlugin.vst3` on
+  Windows, `AllTogetherPlugin.vst3/Contents/x86_64-linux/AllTogetherPlugin.so` on Linux) and its
+  CLAP version `AllTogetherPlugin.clap`;
+- the FX variant `AllTogetherPluginFX.vst3` (same per-platform layout) and its CLAP version
+  `AllTogetherPluginFX.clap`;
+- the standalone executable `AllTogetherPlugin.exe` on Windows, `AllTogetherPlugin` on Linux;
+- the scan helper `together-plugin-scan.exe` on Windows, `together-plugin-scan` on Linux, copied
+  into each VST3 bundle and next to the CLAP files / the standalone executable.
 
-To install the plugins, copy the `target\bundled\AllTogetherPlugin.vst3` and/or
+**Windows installation**: copy the `target\bundled\AllTogetherPlugin.vst3` and/or
 `target\bundled\AllTogetherPluginFX.vst3` folders into `C:\Program Files\Common Files\VST3`, and/or
 copy `AllTogetherPlugin.clap`, `AllTogetherPluginFX.clap` and `together-plugin-scan.exe` into
 `C:\Program Files\Common Files\CLAP`, then reload REAPER (or your DAW). On Windows a `.clap` file
@@ -32,6 +37,14 @@ does not have a bundle folder: the scanner must be placed next to the `.clap` fi
 `%APPDATA%\AllTogetherPlugin`, or specified via `TOGETHER_PLUGIN_SCAN_EXE`). For the standalone
 version, copy `AllTogetherPlugin.exe` and `together-plugin-scan.exe` into the same folder (for
 example `C:\Program Files\AllTogetherPlugin\`).
+
+**Linux installation**: copy `AllTogetherPlugin.vst3` and/or `AllTogetherPluginFX.vst3` into
+`~/.vst3` (or `/usr/local/lib/vst3`), and copy `AllTogetherPlugin.clap`,
+`AllTogetherPluginFX.clap` and `together-plugin-scan` into `~/.clap` (or `/usr/local/lib/clap`),
+then reload REAPER (or your DAW). As on Windows, the scanner must stay next to the `.clap` file (or
+be in `$XDG_CONFIG_HOME/AllTogetherPlugin` / `~/.config/AllTogetherPlugin`, or specified via
+`TOGETHER_PLUGIN_SCAN_EXE`). For the standalone version, copy `AllTogetherPlugin` and
+`together-plugin-scan` into the same folder and keep `AllTogetherPlugin` executable.
 
 Validation:
 
@@ -41,6 +54,9 @@ pluginval.exe --strictness-level 5 --validate "target\bundled\AllTogetherPluginF
 together-plugin-scan.exe --plugin "target\bundled\AllTogetherPlugin.clap"
 together-plugin-scan.exe --plugin "target\bundled\AllTogetherPluginFX.clap"
 ```
+
+On Linux use `./together-plugin-scan --plugin target/bundled/AllTogetherPlugin.clap` (and the FX
+variant); `host-cli` can also load, list and process both the CLAP and VST3 Linux builds.
 
 `pluginval` (the JUCE version used here) only supports VST3/AU bundles; CLAP plugins are checked by
 the scanner, by `host-cli` (loading, ports, parameters and audio processing) and by manual testing
@@ -59,34 +75,50 @@ in a CLAP DAW (REAPER, Bitwig, etc.).
   variants (and both VST3/CLAP versions) can be installed side by side. A project created with one
   variant or format cannot be reopened directly in the other (distinct VST3/CLAP IDs): use
   presets/JSON export to transfer a patch.
-- **Standalone version (`AllTogetherPlugin.exe`)**: same interface and same graph engine as the
-  plugin, without a DAW, through nih-plug's *standalone* wrapper (WASAPI/CPAL audio, midir MIDI,
-  baseview window). The complete session (graph, modules, macros, hosted plugin states) is
-  automatically saved on exit to `%APPDATA%\AllTogetherPlugin\standalone-autosave.json` and restored
-  on the next launch; the interface's presets/JSON export remain available. Settings and the scan
-  cache are shared with the plugin.
-  - **Launching**: double-click `AllTogetherPlugin.exe`, or run it from the command line. `--help`
-    lists the options: `--backend auto|wasapi|jack|dummy`, `--output-device`, `--input-device`,
-    `--midi-input`, `--midi-output`, `--sample-rate` (48000 by default), `--period-size`,
-    `--dpi-scale`, `--tempo` (120 by default), `--timesig-num`, `--timesig-denom`.
-  - **Devices**: by default, the system audio output is opened in shared WASAPI mode and no audio
-    input is connected (to avoid feedback); use `--input-device` to process an audio input and
+- **Standalone version (`AllTogetherPlugin.exe` on Windows, `AllTogetherPlugin` on Linux)**: same
+  interface and same graph engine as the plugin, without a DAW, through nih-plug's *standalone*
+  wrapper (WASAPI/CPAL audio, ALSA/JACK/CPAL audio on Linux, midir MIDI, baseview window). The
+  complete session (graph, modules, macros, hosted plugin states) is automatically saved on exit to
+  `%APPDATA%\AllTogetherPlugin\standalone-autosave.json` on Windows or
+  `$XDG_CONFIG_HOME/AllTogetherPlugin/standalone-autosave.json` (`~/.config/AllTogetherPlugin/...`)
+  on Linux, and restored on the next launch; the interface's presets/JSON export remain available.
+  Settings and the scan cache are shared with the plugin.
+  - **Launching**: double-click `AllTogetherPlugin.exe`, or run the executable from the command
+    line. `--help` lists the options: `--backend auto|wasapi|alsa|jack|dummy` (Windows offers
+    `wasapi`; Linux offers `alsa`), `--output-device`, `--input-device`, `--midi-input`,
+    `--midi-output`, `--sample-rate` (48000 by default), `--period-size`, `--dpi-scale`, `--tempo`
+    (120 by default), `--timesig-num`, `--timesig-denom`.
+  - **Devices**: on Windows, by default the system audio output is opened in shared WASAPI mode and
+    no audio input is connected (to avoid feedback); on Linux `--backend auto` chooses an available
+    backend (JACK, ALSA or the dummy fallback). Use `--input-device` to process an audio input and
     `--midi-input` to play a hosted instrument. `--output-device` and `--midi-output` select the
     output devices. The DAW sidechain does not exist in standalone mode (the CPAL backend does not
     support auxiliary inputs).
-  - **WASAPI period**: nih-plug's CPAL backend crashes if Windows delivers a block larger than the
-    requested period (for example 512). The executable therefore uses a safe period by default —
-    2048 samples at 48 kHz, increased with the requested sample rate — and raises `--period-size`
-    values that are too small with a warning instead of letting the audio thread crash.
+  - **WASAPI period (Windows only)**: nih-plug's CPAL backend crashes if Windows delivers a block
+    larger than the requested period (for example 512). On Windows the executable therefore uses a
+    safe period by default — 2048 samples at 48 kHz, increased with the requested sample rate — and
+    raises `--period-size` values that are too small with a warning instead of letting the audio
+    thread crash. Linux keeps nih-plug's normal backend arguments.
 
 ## Formats and folders
 
 - 64-bit VST3 and CLAP (`.vst3`, `.clap`). 32-bit plugins are not supported.
 - Up to 64 audio input and output buses per plugin (multi-output instruments such as HALion Sonic
   or Kontakt), each bus up to 16 channels.
-- Standard folders: `C:\Program Files\Common Files\VST3` and
-  `C:\Program Files\Common Files\CLAP`, plus folders added in the scan tab.
+- Standard folders:
+  - Windows: `C:\Program Files\Common Files\VST3` and `C:\Program Files\Common Files\CLAP`;
+  - Linux: `~/.vst3`, `~/.clap`, `$XDG_DATA_HOME/vst3` (`~/.local/share/vst3`),
+    `$XDG_DATA_HOME/clap`, `/usr/local/lib/vst3`, `/usr/local/lib/clap`, `/usr/lib/vst3`,
+    `/usr/lib/clap` and `/usr/lib/x86_64-linux-gnu/vst3`;
+  - plus folders added in the scan tab.
 - Scanning runs out of process, one plugin at a time, with a JSON cache.
+- **Linux platform notes**: the host plugin's own egui interface, VST3/CLAP hosting, audio/MIDI
+  routing, parameters, state, automation and the standalone application work on Linux x86_64.
+  Hosted plugin editor windows (`IPlugView`/`clap_plugin_gui`) and thumbnail capture are currently
+  Win32-only: on Linux hosted plugins load and process normally, but they report no editor, so
+  double-clicking a hosted plugin node cannot open its native window. The low-level keyboard hook
+  used to work around REAPER/Ableton shortcut capturing on Windows is not active on Linux; normal
+  egui keyboard input works.
 
 ## Interface
 
@@ -108,7 +140,9 @@ in a CLAP DAW (REAPER, Bitwig, etc.).
   settings: **Language** (`English` by default, `Français`), VST3/CLAP duplicates, classification
   folders and list sorting. Changing the language applies immediately to the entire interface
   (labels, tooltips, dialogs, module node and parameter names, error messages) and is saved to
-  `%APPDATA%\AllTogetherPlugin\browser-settings.json` (`"language": "en"` or `"fr"`).
+  `browser-settings.json` in the application data folder (`%APPDATA%\AllTogetherPlugin` on
+  Windows, `$XDG_CONFIG_HOME/AllTogetherPlugin` or `~/.config/AllTogetherPlugin` on Linux) with
+  `"language": "en"` or `"fr"`.
 - Plugin nodes with multiple audio buses display each port in a grid with the bus name provided by
   the plugin (or `Output N` / `Input N` otherwise) and automatically grow in width and height to
   remain readable; single-bus plugins keep the usual compact layout. The `Input` and `Output`
@@ -342,9 +376,10 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
   ms)", converted using the DAW sample rate).
 - **CPU and RAM usage**: right next to latency, the footer displays `CPU X.X % | RAM N MB` (DAW
   process, CPU accumulated across all threads, 100% = one full core; resident RAM), refreshed every
-  0.5 s via Windows counters (`GetProcessTimes`, `GetProcessMemoryInfo`), with no thread or call on
-  the audio thread. When the center column is narrow, labels switch to a compact form (`Lat. N smp.`,
-  `CPU … RAM …`) and then the Audio/MIDI legend disappears so nothing overlaps.
+  0.5 s via Windows counters (`GetProcessTimes`, `GetProcessMemoryInfo`) or Linux `/proc/self/stat`
+  and `/proc/self/statm`, with no thread or call on the audio thread. When the center column is
+  narrow, labels switch to a compact form (`Lat. N smp.`, `CPU … RAM …`) and then the Audio/MIDI
+  legend disappears so nothing overlaps.
 - **Hosted plugin errors**: if a plugin returns an error during processing, its node is isolated as
   pass-through (audio and MIDI) and the rest of the graph keeps running; loading or configuration
   errors are reported without interrupting the active graph.

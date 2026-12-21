@@ -155,9 +155,17 @@ impl IPlugFrameTrait for PlugFrame {
         }
         // The synchronous `WM_SIZE` sent by `SetWindowPos` forwards the new client size to the
         // view through `IPlugView::onSize`.
-        if crate::editor::resize_window_client(hwnd, width, height) {
-            kResultOk
-        } else {
+        #[cfg(windows)]
+        {
+            if crate::editor::resize_window_client(hwnd, width, height) {
+                kResultOk
+            } else {
+                kResultFalse
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (hwnd, width, height);
             kResultFalse
         }
     }
@@ -717,7 +725,7 @@ mod tests {
 
         let mut pos = 0i64;
         // SAFETY: stream is valid and pos is a writable i64.
-        let res = unsafe { stream.seek(2, IBStream_::IStreamSeekMode_::kIBSeekSet, &mut pos) };
+        let res = unsafe { stream.seek(2, IBStream_::IStreamSeekMode_::kIBSeekSet as i32, &mut pos) };
         assert_eq!(res, kResultOk);
         assert_eq!(pos, 2);
         // SAFETY: stream is valid and pos is a writable i64.
@@ -740,7 +748,7 @@ mod tests {
         let mut pos = 0i64;
         // SAFETY: stream is valid and pos is a writable i64.
         let res = unsafe {
-            stream.seek(0, IBStream_::IStreamSeekMode_::kIBSeekEnd, &mut pos)
+            stream.seek(0, IBStream_::IStreamSeekMode_::kIBSeekEnd as i32, &mut pos)
         };
         assert_eq!(res, kResultOk);
         assert_eq!(pos, 3);
