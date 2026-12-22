@@ -1471,15 +1471,20 @@ fn run_dedicated_window(
     }
 }
 
-/// Whether a captured 32-bit DIB contains at least one non-black pixel.
+/// Whether a captured 32-bit DIB contains actual drawn content rather than a flat/blank parent
+/// background (all black or a single uniform color, e.g. the white host window behind a child
+/// plugin window when `WS_CLIPCHILDREN` excludes the child from the parent DC).
 fn dib_has_content(bits: *const c_void, byte_len: usize) -> bool {
     // SAFETY: `bits` points to a DIB section of `byte_len` readable bytes owned by the caller.
     let source = unsafe { std::slice::from_raw_parts(bits as *const u8, byte_len) };
-    source
-        .as_chunks::<4>()
-        .0
+    let pixels = source.as_chunks::<4>().0;
+    let Some(first) = pixels.first() else {
+        return false;
+    };
+    let first_color = (first[0], first[1], first[2]);
+    pixels
         .iter()
-        .any(|pixel| pixel[0] != 0 || pixel[1] != 0 || pixel[2] != 0)
+        .any(|pixel| (pixel[0], pixel[1], pixel[2]) != first_color)
 }
 
 fn capture_window(hwnd_raw: isize, path: &Path) -> Result<(), String> {
@@ -1651,6 +1656,31 @@ fn capture_window(hwnd_raw: isize, path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uniform_parent_background_is_not_treated_as_captured_content() {
+        let uniform_white = [255u8; 4 * 16];
+        let uniform_black = [0u8; 4 * 16];
+        let varied = {
+            let mut pixels = [255u8; 4 * 16];
+            pixels[4] = 0;
+            pixels[5] = 0;
+            pixels[6] = 0;
+            pixels
+        };
+        assert!(!dib_has_content(
+            uniform_white.as_ptr() as *const c_void,
+            uniform_white.len()
+        ));
+        assert!(!dib_has_content(
+            uniform_black.as_ptr() as *const c_void,
+            uniform_black.len()
+        ));
+        assert!(dib_has_content(
+            varied.as_ptr() as *const c_void,
+            varied.len()
+        ));
+    }
 
     #[test]
     fn window_can_open_and_close_on_its_thread() {
