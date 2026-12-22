@@ -204,12 +204,15 @@ in a CLAP DAW (REAPER, Bitwig, etc.).
   `WGPU_BACKEND` environment variable (`dx12`, `vulkan`, `gl`) can force a backend for
   troubleshooting on a specific machine.
 - Textures (font atlas, plugin thumbnails) and the per-frame vertex/index buffers live in GPU
-  memory (VRAM), with 4x MSAA and a vsync-paced swap chain. CPU-side shape tessellation is
-  parallelized with Rayon.
-- The editor requests a repaint on every window tick: the whole interface refreshes continuously at
-  **60 fps** on a 60 Hz display (meters, LFO/envelope/sequencer animations, drags, hover highlights),
-  without the former 30 fps / idle throttling. This uses a little more CPU than before; the audio
-  thread is unaffected.
+  memory (VRAM), with a vsync-paced swap chain. Rendering is single-sample (no MSAA: egui already
+  antialiases its own shapes) and undithered, keeping fragment work and GPU usage low. CPU-side
+  shape tessellation is parallelized with Rayon.
+- **Adaptive 60 fps**: while something is live (animated modulator, mixer meters, macro/host
+  parameter automation moving a control, drag/pan/zoom, loading, hosted editor open), the whole
+  interface refreshes at **60 fps** on a 60 Hz display. When the editor is idle, frames are only
+  produced on input events (hover, click, keyboard, tooltips) and a slow 2 Hz footer CPU/RAM
+  refresh, so a static window leaves the GPU almost idle instead of redrawing it 60 times a second.
+  The audio thread is unaffected.
 - The local patched crates in `vendor/` keep their permissive licenses: `egui-baseview` (MIT, with
   the Windows `wgpu` handle fix and backend selection update) and `gpu-allocator` (MIT/Apache-2.0,
   `windows 0.58` pin needed by `wgpu` 24 when `cpal` also pulls an older `windows`).

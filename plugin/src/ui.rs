@@ -598,6 +598,11 @@ pub struct UiState {
     module_value_edit: Option<ModuleValueEditState>,
     /// CPU/RAM usage sampler shown next to the latency in the footer (UI thread only).
     usage_sampler: ProcessUsageSampler,
+    /// Next slow footer refresh deadline while the editor is idle (no continuous animation).
+    next_idle_refresh: Instant,
+    /// Fingerprint of live macro / host-parameter values, so DAW automation still repaints the UI
+    /// at 60 fps when it moves a control even if no animated module is present.
+    dynamics_signature: u64,
     /// Last `SlotStatus` snapshot taken from the loader and the revision it corresponds to.
     /// Reused across frames while the loader status did not change (avoids cloning the whole
     /// graph description every UI frame).
@@ -730,6 +735,8 @@ impl Default for UiState {
             recent_touched: Vec::new(),
             module_value_edit: None,
             usage_sampler: ProcessUsageSampler::new(),
+            next_idle_refresh: Instant::now() + Duration::from_millis(500),
+            dynamics_signature: 0,
             status_revision: u64::MAX,
             status_cache: None,
         }
@@ -15165,6 +15172,32 @@ fn localized_patch_title(title: &str) -> String {
     }
 }
 
+/// Cheap fingerprint of values that can change without input events (DAW automation of macros or
+/// host parameters): when it differs from the previous pass the UI asks for a smooth repaint.
+fn dynamic_ui_signature(
+    status: &SlotStatus,
+    params: &TogetherParams,
+    host_params: &HostParamState,
+) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |bits: u32| {
+        hash ^= u64::from(bits);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    if let Some(graph) = status.graph.as_ref() {
+        for definition in &graph.macros {
+            mix(definition.value().to_bits());
+        }
+    }
+    for param in &params.macro_pool {
+        mix(param.value.value().to_bits());
+    }
+    for index in 0..EXPOSED_PARAMETER_COUNT {
+        mix(host_params.value(index).to_bits());
+    }
+    hash
+}
+
 /// Synchronizes the local title with the loader: a title being edited by the user (dirty) is
 /// never overwritten by a graph rebuild/restore until the loader has confirmed the same value.
 fn sync_title_from_graph(state: &mut UiState, graph_title: &str) {
@@ -15321,11 +15354,84 @@ pub fn ui_update(
         }
     }
 
-    // The editor requests a repaint on every window tick and the GPU backend presents with vsync:
-    // the UI refreshes continuously at 60 fps on a 60 Hz display, including meters, modulators,
-    // drags and hover highlights (no more 30 fps / idle throttling). Keep a 16 ms deadline for
-    // headless or alternate editor hosts.
-    egui_ctx.request_repaint_after(Duration::from_millis(16));
+    // Refresh strategy: while something is live (animated modulator, mixer meters, MIDI CC
+    // readout, drag/pan/zoom, loading, open hosted editor, dialogs/scanner), request an immediate
+    // repaint on every baseview window tick so vsync paces the editor at 60 fps. When the window
+    // is idle, only egui input events (hover/click/keyboard/tooltips) and a slow 500 ms footer
+    // CPU/RAM refresh trigger frames: the GPU stays mostly asleep instead of redrawing a static UI.
+    let has_mixer = status
+        .graph
+        .as_ref()
+        .is_some_and(|graph| graph.nodes.iter().any(|node| node.kind == NodeKind::Mixer));
+    let has_animated_module = status.graph.as_ref().is_some_and(|graph| {
+        graph.nodes.iter().any(|node| {
+            node.kind == NodeKind::Module
+                && matches!(
+                    node.module_kind,
+                    Some(
+                        ModuleKind::Lfo
+                            | ModuleKind::Envelope
+                            | ModuleKind::StepSequencer
+                            | ModuleKind::AudioSidechain
+                    )
+                )
+        })
+    });
+    let has_cc_assignments = status.graph.as_ref().is_some_and(|graph| {
+        graph
+            .macro_assignments
+            .iter()
+            .any(|assignment| is_midi_cc_source_id(assignment.macro_id))
+    });
+    let has_hosted_editor_open = status.graph.as_ref().is_some_and(|graph| {
+        graph.nodes.iter().any(|node| {
+            node.editor
+                .as_ref()
+                .is_some_and(|editor| editor.is_open())
+        })
+    });
+    let preset_running = lock_preset_task(&state.preset_task).running;
+    let scanner_busy = state.scanner.is_some()
+        && (!scanner_snapshot.loaded || scanner_snapshot.running);
+    let favorites_loading = state.favorites_store.is_some() && !state.browser_favorites_loaded;
+    let settings_loading = state.settings_store.is_some() && !state.settings_loaded;
+    let interacting = !matches!(state.canvas.drag, Drag::None)
+        || state.browser_drag.is_some()
+        || state.browser_panel_dragging
+        || state.param_browser_dragging;
+    let dynamics_signature = dynamic_ui_signature(&status, params, host_params);
+    let parameters_moving = state.dynamics_signature != dynamics_signature;
+    state.dynamics_signature = dynamics_signature;
+    let continuous_refresh = status.loading
+        || has_mixer
+        || has_animated_module
+        || has_cc_assignments
+        || has_hosted_editor_open
+        || parameters_moving
+        || interacting
+        || state.dialog_was_open
+        || state.folder_dialog_was_open
+        || folder_dialog_open
+        || preset_running
+        || scanner_busy
+        || favorites_loading
+        || settings_loading
+        || state.browser_show_new_folder;
+    if continuous_refresh {
+        state.next_idle_refresh = Instant::now() + Duration::from_millis(500);
+        egui_ctx.request_repaint();
+    } else {
+        // Footer CPU/RAM readout only; input events still wake egui immediately. The remaining
+        // delay must count down across the 15 ms baseview ticks, otherwise re-arming a constant
+        // delay every tick would postpone the repaint forever.
+        let now = Instant::now();
+        if now >= state.next_idle_refresh {
+            state.next_idle_refresh = now + Duration::from_millis(500);
+            egui_ctx.request_repaint();
+        } else {
+            egui_ctx.request_repaint_after(state.next_idle_refresh - now);
+        }
+    }
 
     // Keep the title in sync with the loader unless the user is currently editing it (a rebuild
     // or restore arriving while typing must not overwrite the text field).
@@ -15621,7 +15727,7 @@ pub fn ui_update(
     // rules, cable volume slider) whose ids are generated dynamically.
     sync_text_input_capture(egui_ctx, &state.text_input);
     if lock_preset_task(&state.preset_task).running {
-        egui_ctx.request_repaint_after(Duration::from_millis(16));
+        egui_ctx.request_repaint_after(Duration::from_millis(33));
     }
 }
 

@@ -232,7 +232,12 @@ where
                     .map(|factor| WindowScalePolicy::ScaleFactor(factor as f64))
                     .unwrap_or(WindowScalePolicy::SystemScaleFactor),
             },
-            GraphicsConfig::default(),
+            GraphicsConfig {
+                // egui already antialiases its shapes; dithering adds per-pixel work for a barely
+                // visible effect on this flat dark palette.
+                dithering: false,
+                ..GraphicsConfig::default()
+            },
             state,
             move |egui_ctx, _queue, state| build(egui_ctx, &mut state.write()),
             move |egui_ctx, queue, state| {
@@ -249,10 +254,10 @@ where
                     }
                 }
 
-                // Continuous refresh: render every window tick and let the GPU presentation
-                // (vsync) pace at 60 fps on a 60 Hz display. This also keeps the first frame from
-                // being blank when a DAW opens the window before it is mapped.
-                egui_ctx.request_repaint();
+                // Do not force a redraw on every tick: egui requests repaints on input events and
+                // the UI update requests continuous 60 fps frames only while something is moving
+                // (animated modules, meters, drags, loaders). When idle the GPU is not woken up,
+                // which keeps its usage near zero instead of redrawing a static window.
                 (update)(egui_ctx, &setter, &mut state.write());
             },
         );

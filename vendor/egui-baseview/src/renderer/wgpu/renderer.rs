@@ -47,7 +47,10 @@ impl Default for GraphicsConfig {
     }
 }
 
-const MSAA_SAMPLES: u32 = 4;
+// Local patch: egui already tessellates antialiased shapes/edges; 4x MSAA multiplied the fragment
+// and resolve bandwidth by four for no visible gain. Single-sample rendering keeps the editor
+// smooth while using roughly a quarter of the GPU/VRAM for the render target.
+const MSAA_SAMPLES: u32 = 1;
 
 pub struct Renderer {
     render_state: Arc<RenderState>,
@@ -185,7 +188,7 @@ impl Renderer {
         self.configure_surface(width, height);
 
         let texture_format = render_state.target_format;
-        self.msaa_texture_view = Some(
+        self.msaa_texture_view = (MSAA_SAMPLES > 1).then(|| {
             render_state
                 .device
                 .create_texture(&TextureDescriptor {
@@ -202,8 +205,8 @@ impl Renderer {
                     usage: TextureUsages::RENDER_ATTACHMENT,
                     view_formats: &[texture_format],
                 })
-                .create_view(&TextureViewDescriptor::default()),
-        );
+                .create_view(&TextureViewDescriptor::default())
+        });
     }
 
     pub fn render(
@@ -257,7 +260,7 @@ impl Renderer {
 
         if self.width != canvas_width
             || self.height != canvas_height
-            || self.msaa_texture_view.is_none()
+            || (MSAA_SAMPLES > 1 && self.msaa_texture_view.is_none())
         {
             self.resize_and_generate_msaa_view(canvas_width, canvas_height);
         }
@@ -281,11 +284,17 @@ impl Renderer {
                 .texture
                 .create_view(&TextureViewDescriptor::default());
 
+            let (view, resolve_target) = if let Some(msaa_view) = &self.msaa_texture_view {
+                (msaa_view, Some(&frame_view))
+            } else {
+                (&frame_view, None)
+            };
+
             let render_pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("egui_render"),
                 color_attachments: &[Some(RenderPassColorAttachment {
-                    view: self.msaa_texture_view.as_ref().unwrap(),
-                    resolve_target: Some(&frame_view),
+                    view,
+                    resolve_target,
                     ops: egui_wgpu::wgpu::Operations {
                         load: egui_wgpu::wgpu::LoadOp::Clear(Color {
                             r: bg_color[0] as f64,
