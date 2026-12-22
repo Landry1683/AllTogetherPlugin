@@ -2030,6 +2030,7 @@ pub(crate) fn module_node_size(kind: ModuleKind) -> (f32, f32) {
         ModuleKind::StepSequencer => (560.0, 278.0),
         ModuleKind::Filter => (260.0, 332.0),
         ModuleKind::Utility => (344.0, 300.0),
+        ModuleKind::MidSideSplitter => (260.0, 196.0),
         ModuleKind::AudioSidechain => (290.0, 196.0),
         ModuleKind::MidiChannelSelector => (310.0, 218.0),
         ModuleKind::MidiSplitter => (400.0, 360.0),
@@ -5592,6 +5593,11 @@ impl Loader {
                         .map(|meta| meta.input_names.clone())
                         .unwrap_or_default(),
                     NodeKind::Output => vec!["Main".to_string()],
+                    NodeKind::Module
+                        if module_kind_for_name == Some(ModuleKind::MidSideSplitter) =>
+                    {
+                        vec![tr("Stereo", "Stéréo").to_string()]
+                    }
                     _ => Vec::new(),
                 },
                 audio_output_names: match kind {
@@ -5599,6 +5605,11 @@ impl Loader {
                         .map(|meta| meta.output_names.clone())
                         .unwrap_or_default(),
                     NodeKind::Input => vec!["Main".to_string(), "Sidechain".to_string()],
+                    NodeKind::Module
+                        if module_kind_for_name == Some(ModuleKind::MidSideSplitter) =>
+                    {
+                        vec!["Mid".to_string(), "Side".to_string()]
+                    }
                     _ => Vec::new(),
                 },
                 midi_inputs,
@@ -10815,6 +10826,143 @@ mod tests {
             .expect("saved sidechain module");
         assert_eq!(saved_sidechain.kind, "audio_sidechain");
         assert_eq!(saved_sidechain.params.len(), 4);
+        let json = serde_json::to_string(&saved).expect("serialize");
+        let decoded: SavedPatch = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, saved);
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn mid_side_splitter_routes_named_mid_and_side_outputs() {
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), noop_edit());
+        slot.activate(48_000.0, 64);
+        let _ = wait_graph(&slot, "default graph", |graph| graph.nodes.len() == 2);
+        slot.shared()
+            .request_add_module_at(ModuleKind::MidSideSplitter, Some((320.0, 80.0)));
+        let graph = wait_graph(&slot, "mid/side splitter added", |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.module_kind == Some(ModuleKind::MidSideSplitter))
+        });
+        let splitter = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::MidSideSplitter))
+            .expect("mid/side splitter node");
+        let splitter_id = splitter.id;
+        assert!(splitter.name.contains("Mid/Side"));
+        assert_eq!(splitter.audio_inputs, vec![2]);
+        assert_eq!(splitter.audio_outputs, vec![2, 2]);
+        assert_eq!(splitter.audio_input_names.len(), 1);
+        assert!(matches!(
+            splitter.audio_input_names[0].as_str(),
+            "Stereo" | "Stéréo"
+        ));
+        assert_eq!(
+            splitter.audio_output_names,
+            vec!["Mid".to_string(), "Side".to_string()]
+        );
+        assert_eq!(splitter.midi_inputs, 0);
+        assert_eq!(splitter.midi_outputs, 0);
+        assert!(splitter.parameters.is_empty());
+
+        // Audio chain: Input -> Mid/Side Splitter (Mid output) -> Output.
+        slot.shared().request_disconnect(
+            PortRef { node: INPUT_NODE_ID, port: 0 },
+            PortRef { node: OUTPUT_NODE_ID, port: 0 },
+            PortType::Audio,
+        );
+        slot.shared().request_connect(
+            PortRef { node: INPUT_NODE_ID, port: 0 },
+            PortRef { node: splitter_id, port: 0 },
+            PortType::Audio,
+        );
+        slot.shared().request_connect(
+            PortRef { node: splitter_id, port: 0 },
+            PortRef { node: OUTPUT_NODE_ID, port: 0 },
+            PortType::Audio,
+        );
+        let _ = wait_graph(&slot, "mid output wired", |graph| {
+            graph.connections.iter().any(|connection| {
+                connection.from.node == splitter_id
+                    && connection.from.port == 0
+                    && connection.to.node == OUTPUT_NODE_ID
+            })
+        });
+
+        let host_values = host_values_from(&host_params);
+        let run_block = |slot: &mut PluginSlot, dry_l: f32, dry_r: f32| -> (Vec<f32>, Vec<f32>) {
+            let mut left = vec![dry_l; 64];
+            let mut right = vec![dry_r; 64];
+            {
+                let mut channels: [&mut [f32]; 2] = [&mut left, &mut right];
+                let channels_slice: &mut [&mut [f32]] = &mut channels;
+                assert_no_alloc::assert_no_alloc(|| {
+                    slot.process_block(channels_slice, 64, &host_values)
+                });
+            }
+            (left, right)
+        };
+
+        // L = 0.5, R = 0.25 => Mid = 0.75 on both channels of the Mid output (after the fade-in).
+        let mut mid_l = Vec::new();
+        let mut mid_r = Vec::new();
+        for _ in 0..24 {
+            (mid_l, mid_r) = run_block(&mut slot, 0.5, 0.25);
+        }
+        assert!(
+            mid_l.iter().chain(mid_r.iter()).all(|sample| (sample - 0.75).abs() < 1e-4),
+            "expected Mid = 0.75 on both channels, got {mid_l:?} / {mid_r:?}"
+        );
+
+        // Rewire the second output port: L = 0.5, R = 0.25 => Side = 0.25 on both channels.
+        slot.shared().request_disconnect(
+            PortRef { node: splitter_id, port: 0 },
+            PortRef { node: OUTPUT_NODE_ID, port: 0 },
+            PortType::Audio,
+        );
+        let _ = wait_graph(&slot, "mid output disconnected", |graph| {
+            !graph.connections.iter().any(|connection| {
+                connection.from.node == splitter_id
+                    && connection.from.port == 0
+                    && connection.to.node == OUTPUT_NODE_ID
+            })
+        });
+        slot.shared().request_connect(
+            PortRef { node: splitter_id, port: 1 },
+            PortRef { node: OUTPUT_NODE_ID, port: 0 },
+            PortType::Audio,
+        );
+        let _ = wait_graph(&slot, "side output wired", |graph| {
+            graph.connections.iter().any(|connection| {
+                connection.from.node == splitter_id
+                    && connection.from.port == 1
+                    && connection.to.node == OUTPUT_NODE_ID
+            })
+        });
+        let mut side_l = Vec::new();
+        let mut side_r = Vec::new();
+        for _ in 0..24 {
+            (side_l, side_r) = run_block(&mut slot, 0.5, 0.25);
+        }
+        assert!(
+            side_l.iter().chain(side_r.iter()).all(|sample| (sample - 0.25).abs() < 1e-4),
+            "expected Side = 0.25 on both channels, got {side_l:?} / {side_r:?}"
+        );
+
+        // The module persists with its stable id and no parameters.
+        let saved = slot.persisted_patch().snapshot();
+        let saved_splitter = saved
+            .nodes
+            .iter()
+            .find(|node| node.id == splitter_id)
+            .and_then(|node| node.module.as_ref())
+            .expect("saved mid/side splitter module");
+        assert_eq!(saved_splitter.kind, "mid_side_splitter");
+        assert!(saved_splitter.params.is_empty());
         let json = serde_json::to_string(&saved).expect("serialize");
         let decoded: SavedPatch = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(decoded, saved);

@@ -85,6 +85,7 @@ pub enum ModuleKind {
     AudioSidechain,
     Filter,
     Utility,
+    MidSideSplitter,
     MidiChannelSelector,
     MidiSplitter,
     MidiTransposeVelocity,
@@ -93,13 +94,14 @@ pub enum ModuleKind {
 
 impl ModuleKind {
     /// All built-in modules in browser display order.
-    pub const ALL: [ModuleKind; 10] = [
+    pub const ALL: [ModuleKind; 11] = [
         ModuleKind::Lfo,
         ModuleKind::Envelope,
         ModuleKind::StepSequencer,
         ModuleKind::AudioSidechain,
         ModuleKind::Filter,
         ModuleKind::Utility,
+        ModuleKind::MidSideSplitter,
         ModuleKind::MidiChannelSelector,
         ModuleKind::MidiSplitter,
         ModuleKind::MidiTransposeVelocity,
@@ -115,6 +117,7 @@ impl ModuleKind {
             ModuleKind::AudioSidechain => "audio_sidechain",
             ModuleKind::Filter => "filter",
             ModuleKind::Utility => "utility",
+            ModuleKind::MidSideSplitter => "mid_side_splitter",
             ModuleKind::MidiChannelSelector => "midi_channel_selector",
             ModuleKind::MidiSplitter => "midi_splitter",
             ModuleKind::MidiTransposeVelocity => "midi_transpose_velocity",
@@ -136,6 +139,7 @@ impl ModuleKind {
             ModuleKind::AudioSidechain => "Audio Sidechain",
             ModuleKind::Filter => "Filter",
             ModuleKind::Utility => "Utility",
+            ModuleKind::MidSideSplitter => "Mid/Side Splitter",
             ModuleKind::MidiChannelSelector => "MIDI Channel Selector",
             ModuleKind::MidiSplitter => "MIDI Splitter",
             ModuleKind::MidiTransposeVelocity => "Transpose / Velocity",
@@ -156,6 +160,8 @@ impl ModuleKind {
             (ModuleKind::Filter, Language::Fr) => "Filtre",
             (ModuleKind::Utility, Language::En) => "Utility",
             (ModuleKind::Utility, Language::Fr) => "Utilitaire",
+            (ModuleKind::MidSideSplitter, Language::En) => "Mid/Side Splitter",
+            (ModuleKind::MidSideSplitter, Language::Fr) => "Séparateur Mid/Side",
             (ModuleKind::MidiChannelSelector, Language::En) => "MIDI Channel Selector",
             (ModuleKind::MidiChannelSelector, Language::Fr) => "Sélecteur de canal MIDI",
             (ModuleKind::MidiSplitter, Language::En) => "MIDI Splitter",
@@ -199,6 +205,10 @@ impl ModuleKind {
                 "Gain, balance, stereo width, channel mode, phase, mono bass, mute and DC filter",
                 "Gain, balance, largeur stéréo, mode de canal, phase, basses mono, mute et filtre DC",
             ),
+            ModuleKind::MidSideSplitter => tr(
+                "Splits a stereo input into Mid (L + R) and Side (L - R) stereo outputs",
+                "Sépare une entrée stéréo en sorties stéréo Mid (L + R) et Side (L - R)",
+            ),
             ModuleKind::MidiChannelSelector => tr(
                 "Filters MIDI channels or remaps one channel",
                 "Filtre les canaux MIDI ou remappe un canal",
@@ -224,7 +234,10 @@ impl ModuleKind {
             ModuleKind::Lfo | ModuleKind::Envelope | ModuleKind::StepSequencer => {
                 tr("Modulator", "Modulateur")
             }
-            ModuleKind::AudioSidechain | ModuleKind::Filter | ModuleKind::Utility => "Audio",
+            ModuleKind::AudioSidechain
+            | ModuleKind::Filter
+            | ModuleKind::Utility
+            | ModuleKind::MidSideSplitter => "Audio",
             ModuleKind::MidiChannelSelector
             | ModuleKind::MidiSplitter
             | ModuleKind::MidiTransposeVelocity
@@ -247,6 +260,7 @@ impl ModuleKind {
     pub const fn ports(self) -> ModulePorts {
         const NONE: &[usize] = &[];
         const STEREO: &[usize] = &[2];
+        const TWO_STEREO: &[usize] = &[2, 2];
         match self {
             ModuleKind::Lfo | ModuleKind::Envelope => ModulePorts {
                 audio_inputs: NONE,
@@ -269,6 +283,12 @@ impl ModuleKind {
             ModuleKind::Filter | ModuleKind::Utility => ModulePorts {
                 audio_inputs: STEREO,
                 audio_outputs: STEREO,
+                midi_inputs: 0,
+                midi_outputs: 0,
+            },
+            ModuleKind::MidSideSplitter => ModulePorts {
+                audio_inputs: STEREO,
+                audio_outputs: TWO_STEREO,
                 midi_inputs: 0,
                 midi_outputs: 0,
             },
@@ -298,6 +318,7 @@ impl ModuleKind {
             ModuleKind::AudioSidechain => &AUDIO_SIDECHAIN_PARAMS,
             ModuleKind::Filter => &FILTER_PARAMS,
             ModuleKind::Utility => &UTILITY_PARAMS,
+            ModuleKind::MidSideSplitter => &[],
             ModuleKind::MidiChannelSelector => &MIDI_CHANNEL_SELECTOR_PARAMS,
             ModuleKind::MidiSplitter => &MIDI_SPLITTER_PARAMS,
             ModuleKind::MidiTransposeVelocity => &MIDI_TRANSPOSE_VELOCITY_PARAMS,
@@ -6000,6 +6021,96 @@ impl BuiltinModule for AudioSidechainModule {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Mid/Side Splitter (stereo L/R -> Mid = L + R and Side = L - R stereo outputs)
+// ---------------------------------------------------------------------------------------------
+
+struct MidSideSplitterModule {
+    control: Arc<ModuleControl>,
+    sample_rate: f64,
+}
+
+impl MidSideSplitterModule {
+    fn new(control: Arc<ModuleControl>) -> Self {
+        Self {
+            control,
+            sample_rate: 48_000.0,
+        }
+    }
+}
+
+impl BuiltinModule for MidSideSplitterModule {
+    fn kind(&self) -> ModuleKind {
+        ModuleKind::MidSideSplitter
+    }
+
+    fn control(&self) -> Arc<ModuleControl> {
+        Arc::clone(&self.control)
+    }
+
+    fn state(&self) -> ModuleState {
+        self.control.state()
+    }
+
+    fn set_state(&mut self, state: &ModuleState) -> bool {
+        self.control.set_state(state)
+    }
+
+    fn configure(&mut self, sample_rate: f64, max_block_size: usize) -> Result<()> {
+        validate_configure(sample_rate, max_block_size)?;
+        self.sample_rate = sample_rate;
+        Ok(())
+    }
+
+    fn process(&mut self, context: &mut ModuleProcessContext<'_, '_, '_, '_, '_>) -> bool {
+        let n = context.num_samples;
+        if n == 0 {
+            return true;
+        }
+        if !self.sample_rate.is_finite() || self.sample_rate <= 0.0 {
+            return false;
+        }
+        if context.outputs.len() < 2 {
+            return false;
+        }
+        let input_channels = context.inputs.first().map(|bus| bus.channels).unwrap_or(&[]);
+        let left = input_channels.first().copied();
+        let right = input_channels.get(1).copied();
+        let (mid_bus, rest) = context.outputs.split_at_mut(1);
+        let Some(mid_bus) = mid_bus.first_mut() else {
+            return false;
+        };
+        let Some(side_bus) = rest.first_mut() else {
+            return false;
+        };
+        for sample in 0..n {
+            let left_sample = left
+                .and_then(|data| data.get(sample))
+                .copied()
+                .unwrap_or(0.0);
+            let right_sample = right
+                .and_then(|data| data.get(sample))
+                .copied()
+                .unwrap_or(0.0);
+            let mid = module_sanitize(left_sample + right_sample);
+            let side = module_sanitize(left_sample - right_sample);
+            for channel in mid_bus.channels.iter_mut() {
+                if let Some(slot) = channel.get_mut(sample) {
+                    *slot = mid;
+                }
+            }
+            for channel in side_bus.channels.iter_mut() {
+                if let Some(slot) = channel.get_mut(sample) {
+                    *slot = side;
+                }
+            }
+        }
+        true
+    }
+
+    fn all_notes_off(&mut self) {}
+}
+
 impl MidiEvent {
     /// Returns the same event with a new normalized velocity (no-op for events without velocity).
     pub fn with_velocity(mut self, new_velocity: f32) -> Self {
@@ -6031,6 +6142,7 @@ pub fn create_builtin_module(
         ModuleKind::AudioSidechain => Box::new(AudioSidechainModule::new(control)),
         ModuleKind::Filter => Box::new(FilterModule::new(control)),
         ModuleKind::Utility => Box::new(UtilityModule::new(control)),
+        ModuleKind::MidSideSplitter => Box::new(MidSideSplitterModule::new(control)),
         ModuleKind::MidiChannelSelector => Box::new(MidiChannelSelectorModule::new(control)),
         ModuleKind::MidiSplitter => Box::new(MidiSplitterModule::new(control)),
         ModuleKind::MidiTransposeVelocity => Box::new(MidiTransposeVelocityModule::new(control)),
@@ -7704,5 +7816,160 @@ mod tests {
             }
             other => panic!("expected enum format, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn mid_side_splitter_exposes_stereo_input_and_named_stereo_outputs() {
+        let kind = ModuleKind::MidSideSplitter;
+        assert_eq!(kind.id(), "mid_side_splitter");
+        assert_eq!(ModuleKind::from_id("mid_side_splitter"), Some(kind));
+        assert_eq!(kind.canonical_label(), "Mid/Side Splitter");
+        assert_eq!(kind.label_for(Language::En), "Mid/Side Splitter");
+        assert_eq!(kind.label_for(Language::Fr), "Séparateur Mid/Side");
+        assert_eq!(kind.category_label(), "Audio");
+        assert!(!kind.is_modulator());
+        assert!(kind.parameters().is_empty());
+        let ports = kind.ports();
+        assert_eq!(ports.audio_inputs, &[2]);
+        assert_eq!(ports.audio_outputs, &[2, 2]);
+        assert_eq!(ports.midi_inputs, 0);
+        assert_eq!(ports.midi_outputs, 0);
+        assert!(ModuleKind::ALL.contains(&kind));
+        let state = ModuleState::default_for(kind);
+        assert!(state.params.is_empty());
+    }
+
+    #[test]
+    fn mid_side_splitter_computes_mid_and_side_on_both_stereo_outputs() {
+        let (_control, mut splitter) = control_and_module(ModuleKind::MidSideSplitter);
+        let left = [0.5f32, 1.0, -0.25, 0.0];
+        let right = [0.25f32, -0.5, 0.75, 0.0];
+        let input_channels: [&[f32]; 2] = [&left, &right];
+        let inputs = [AudioInputBus {
+            channels: &input_channels,
+        }];
+        let mut mid_l = vec![0.0f32; 4];
+        let mut mid_r = vec![0.0f32; 4];
+        let mut side_l = vec![0.0f32; 4];
+        let mut side_r = vec![0.0f32; 4];
+        let mut outputs = [
+            AudioOutputBus {
+                channels: &mut [mid_l.as_mut_slice(), mid_r.as_mut_slice()],
+            },
+            AudioOutputBus {
+                channels: &mut [side_l.as_mut_slice(), side_r.as_mut_slice()],
+            },
+        ];
+        let mut context = ModuleProcessContext {
+            transport: TransportState::default(),
+            sample_rate: 48_000.0,
+            num_samples: 4,
+            parameters: &[],
+            inputs: &inputs,
+            outputs: &mut outputs,
+            midi_in: &[],
+            midi_out: &mut [],
+        };
+        assert!(splitter.process(&mut context));
+        let expected_mid = [0.75f32, 0.5, 0.5, 0.0];
+        let expected_side = [0.25f32, 1.5, -1.0, 0.0];
+        assert_eq!(mid_l, expected_mid);
+        assert_eq!(mid_r, expected_mid);
+        assert_eq!(side_l, expected_side);
+        assert_eq!(side_r, expected_side);
+    }
+
+    #[test]
+    fn mid_side_splitter_handles_missing_channels_zero_blocks_and_invalid_values() {
+        let (_control, mut splitter) = control_and_module(ModuleKind::MidSideSplitter);
+        // Missing right channel behaves as silence: Mid = L, Side = L.
+        let left = [0.25f32, -0.75];
+        let input_channels: [&[f32]; 1] = [&left];
+        let inputs = [AudioInputBus {
+            channels: &input_channels,
+        }];
+        let mut mid = vec![0.0f32; 2];
+        let mut side = vec![0.0f32; 2];
+        {
+            let mut outputs = [
+                AudioOutputBus {
+                    channels: &mut [mid.as_mut_slice()],
+                },
+                AudioOutputBus {
+                    channels: &mut [side.as_mut_slice()],
+                },
+            ];
+            let mut context = ModuleProcessContext {
+                transport: TransportState::default(),
+                sample_rate: 48_000.0,
+                num_samples: 2,
+                parameters: &[],
+                inputs: &inputs,
+                outputs: &mut outputs,
+                midi_in: &[],
+                midi_out: &mut [],
+            };
+            assert!(splitter.process(&mut context));
+        }
+        assert_eq!(mid, vec![0.25, -0.75]);
+        assert_eq!(side, vec![0.25, -0.75]);
+
+        // Zero-length blocks are accepted without touching the buffers.
+        {
+            let mut outputs = [
+                AudioOutputBus {
+                    channels: &mut [mid.as_mut_slice()],
+                },
+                AudioOutputBus {
+                    channels: &mut [side.as_mut_slice()],
+                },
+            ];
+            let mut context = ModuleProcessContext {
+                transport: TransportState::default(),
+                sample_rate: 48_000.0,
+                num_samples: 0,
+                parameters: &[],
+                inputs: &inputs,
+                outputs: &mut outputs,
+                midi_in: &[],
+                midi_out: &mut [],
+            };
+            assert!(splitter.process(&mut context));
+        }
+        assert_eq!(mid, vec![0.25, -0.75]);
+        assert_eq!(side, vec![0.25, -0.75]);
+
+        // NaN and denormal inputs are sanitized to silence on both outputs.
+        let bad_left = [f32::NAN, f32::from_bits(1)];
+        let bad_right = [0.0f32, 0.0];
+        let input_channels: [&[f32]; 2] = [&bad_left, &bad_right];
+        let inputs = [AudioInputBus {
+            channels: &input_channels,
+        }];
+        let mut bad_mid = vec![1.0f32; 2];
+        let mut bad_side = vec![1.0f32; 2];
+        {
+            let mut outputs = [
+                AudioOutputBus {
+                    channels: &mut [bad_mid.as_mut_slice()],
+                },
+                AudioOutputBus {
+                    channels: &mut [bad_side.as_mut_slice()],
+                },
+            ];
+            let mut context = ModuleProcessContext {
+                transport: TransportState::default(),
+                sample_rate: 48_000.0,
+                num_samples: 2,
+                parameters: &[],
+                inputs: &inputs,
+                outputs: &mut outputs,
+                midi_in: &[],
+                midi_out: &mut [],
+            };
+            assert!(splitter.process(&mut context));
+        }
+        assert_eq!(bad_mid, vec![0.0, 0.0]);
+        assert_eq!(bad_side, vec![0.0, 0.0]);
     }
 }

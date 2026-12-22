@@ -62,6 +62,8 @@ use crate::{HostParamState, PendingHostEdits, TogetherParams};
 
 /// Accent of the step-sequencer modulator card (distinct from the LFO cyan and envelope orange).
 const SEQUENCER_COLOR: Color32 = Color32::from_rgb(126, 214, 140);
+/// Accent of the Mid/Side splitter card.
+const MID_SIDE_COLOR: Color32 = Color32::from_rgb(124, 204, 240);
 /// Source color of incoming MIDI CC rows in the matrix and assignment overlays.
 const MIDI_CC_COLOR: Color32 = Color32::from_rgb(112, 224, 164);
 
@@ -1105,6 +1107,7 @@ fn module_color(kind: ModuleKind) -> Color32 {
         ModuleKind::AudioSidechain => ACCENT_SOFT,
         ModuleKind::Filter => ACCENT_DIM,
         ModuleKind::Utility => TEXT_DIM,
+        ModuleKind::MidSideSplitter => MID_SIDE_COLOR,
         ModuleKind::MidiChannelSelector
         | ModuleKind::MidiSplitter
         | ModuleKind::MidiTransposeVelocity
@@ -1460,6 +1463,9 @@ fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout
                     pos2(right_x + right_w, y0 + 240.0),
                 ),
             ));
+        }
+        ModuleKind::MidSideSplitter => {
+            layout.display = Some(content);
         }
         ModuleKind::MidiChannelSelector => {
             layout.choices.push((
@@ -3574,6 +3580,39 @@ fn paint_module_display(
                 wave_stroke,
             );
             clipped.circle_filled(pos2(right, level_y), 3.0, accent);
+        }
+        ModuleKind::MidSideSplitter => {
+            let title_font = FontId::proportional((10.5 * zoom).clamp(7.0, 14.0));
+            let caption_font = FontId::proportional((8.0 * zoom).clamp(6.0, 11.0));
+            let left = display.min.x + 10.0;
+            clipped.text(
+                pos2(left, display.min.y + 12.0),
+                Align2::LEFT_CENTER,
+                tr("Input L / R", "Entrée G / D"),
+                caption_font.clone(),
+                TEXT_DIM,
+            );
+            clipped.text(
+                pos2(display.max.x - 10.0, display.min.y + 12.0),
+                Align2::RIGHT_CENTER,
+                tr("2 outputs", "2 sorties"),
+                caption_font,
+                TEXT_DIM,
+            );
+            clipped.text(
+                pos2(display.center().x, display.center().y - 10.0),
+                Align2::CENTER_CENTER,
+                "Mid = L + R",
+                title_font.clone(),
+                accent,
+            );
+            clipped.text(
+                pos2(display.center().x, display.center().y + 14.0),
+                Align2::CENTER_CENTER,
+                "Side = L - R",
+                title_font,
+                TEXT_COLOR,
+            );
         }
         ModuleKind::StepSequencer => {
             let step_count = module_plain_value(kind, control, 2)
@@ -21603,5 +21642,93 @@ mod tests {
         headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
         slot.deactivate();
         drop(slot);
+    }
+
+    #[test]
+    fn mid_side_splitter_node_displays_mid_and_side_output_ports() {
+        let kind = ModuleKind::MidSideSplitter;
+        let module_state = host_core::modules::ModuleState::default_for(kind);
+        let control = Arc::new(ModuleControl::new(&module_state));
+        let ports = kind.ports();
+        let node = NodeStatus {
+            id: 7,
+            name: kind.label().to_string(),
+            kind: NodeKind::Module,
+            audio_inputs: ports.audio_inputs.to_vec(),
+            audio_outputs: ports.audio_outputs.to_vec(),
+            audio_input_names: vec!["Stereo".to_string()],
+            audio_output_names: vec!["Mid".to_string(), "Side".to_string()],
+            midi_inputs: ports.midi_inputs,
+            midi_outputs: ports.midi_outputs,
+            plugin_format: None,
+            plugin_id: None,
+            plugin_path: None,
+            editor: None,
+            mixer: None,
+            parameters: Arc::new(Vec::new()),
+            position: (40.0, 40.0),
+            missing: false,
+            bypass: false,
+            latency_samples: 0,
+            module_kind: Some(kind),
+            module: Some(Arc::clone(&control)),
+        };
+        let size = node_size(&node, false);
+        assert_eq!(
+            size,
+            vec2(module_node_size(kind).0, module_node_size(kind).1)
+        );
+        let rect = Rect::from_min_size(Pos2::ZERO, size);
+        let layout_ports = compute_ports(&node, rect, false);
+        let audio_inputs: Vec<_> = layout_ports
+            .iter()
+            .filter(|port| port.kind == PortType::Audio && !port.is_output)
+            .collect();
+        let audio_outputs: Vec<_> = layout_ports
+            .iter()
+            .filter(|port| port.kind == PortType::Audio && port.is_output)
+            .collect();
+        assert_eq!(audio_inputs.len(), 1);
+        assert_eq!(audio_outputs.len(), 2);
+        let mid = audio_outputs
+            .iter()
+            .find(|port| port.port == 0)
+            .expect("Mid port");
+        let side = audio_outputs
+            .iter()
+            .find(|port| port.port == 1)
+            .expect("Side port");
+        assert_eq!(mid.label.as_deref(), Some("1 · Mid"));
+        assert_eq!(side.label.as_deref(), Some("2 · Side"));
+        assert!(mid.label_rect.is_some() && side.label_rect.is_some());
+        assert!(rect.contains(mid.center) && rect.contains(side.center));
+        assert!(mid.center.x < side.center.x);
+
+        let graph = GraphInfo {
+            title: "Mid/Side".to_string(),
+            generation: 1,
+            latency_samples: 0,
+            sample_rate: 48_000.0,
+            nodes: vec![node],
+            connections: Vec::new(),
+            connection_gains: HashMap::new(),
+            connection_midi_filters: HashMap::new(),
+            params: Vec::new(),
+            macros: Vec::new(),
+            macro_assignments: Vec::new(),
+            midi_cc: Arc::new(MidiCcState::new()),
+        };
+        assert_eq!(
+            connection_endpoint_label(&graph, 7, 0, PortType::Audio, true),
+            format!("{} — 1 · Mid", kind.label())
+        );
+        assert_eq!(
+            connection_endpoint_label(&graph, 7, 1, PortType::Audio, true),
+            format!("{} — 2 · Side", kind.label())
+        );
+        assert_eq!(
+            connection_endpoint_label(&graph, 7, 0, PortType::Audio, false),
+            format!("{} — Stereo", kind.label())
+        );
     }
 }
