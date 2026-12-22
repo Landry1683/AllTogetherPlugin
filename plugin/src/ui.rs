@@ -1644,8 +1644,8 @@ fn paint_arp_module_labels(
     control: &ModuleControl,
     layout: &ModuleControlLayout,
 ) {
-    let label_font = FontId::proportional((8.5 * zoom).clamp(6.0, 11.0));
-    let value_font = FontId::proportional((8.0 * zoom).clamp(5.5, 10.5));
+    let label_font = FontId::proportional((8.5 * zoom).max(1.0));
+    let value_font = FontId::proportional((8.0 * zoom).max(1.0));
     for (id, choice) in &layout.choices {
         let Some(descriptor) = module_parameter_descriptor(ModuleKind::Arp, *id) else {
             continue;
@@ -1703,7 +1703,7 @@ fn paint_sequencer_extra_labels(
     control: &ModuleControl,
     layout: &ModuleControlLayout,
 ) {
-    let label_font = FontId::proportional((8.5 * zoom).clamp(6.0, 11.0));
+    let label_font = FontId::proportional((8.5 * zoom).max(1.0));
     for (id, choice) in &layout.choices {
         let Some(descriptor) = module_parameter_descriptor(ModuleKind::StepSequencer, *id) else {
             continue;
@@ -1735,7 +1735,7 @@ fn paint_sequencer_extra_labels(
             pos2(screen.center().x, screen.max.y + 13.0 * zoom),
             Align2::CENTER_CENTER,
             text,
-            FontId::proportional((8.5 * zoom).clamp(6.0, 11.0)),
+            FontId::proportional((8.5 * zoom).max(1.0)),
             TEXT_DIM,
         );
     }
@@ -1751,8 +1751,8 @@ fn paint_utility_module_labels(
     control: &ModuleControl,
     layout: &ModuleControlLayout,
 ) {
-    let label_font = FontId::proportional((9.0 * zoom).clamp(6.0, 11.5));
-    let value_font = FontId::proportional((8.5 * zoom).clamp(6.0, 11.0));
+    let label_font = FontId::proportional((9.0 * zoom).max(1.0));
+    let value_font = FontId::proportional((8.5 * zoom).max(1.0));
     for (id, knob) in &layout.knobs {
         let Some(descriptor) = module_parameter_descriptor(ModuleKind::Utility, *id) else {
             continue;
@@ -1789,7 +1789,7 @@ fn paint_utility_module_labels(
         left_header,
         Align2::CENTER_CENTER,
         tr("Input", "Entrée"),
-        FontId::proportional((10.5 * zoom).clamp(7.0, 13.5)),
+        FontId::proportional((10.5 * zoom).max(1.0)),
         header_color,
     );
     if let Some((_, gain_knob)) = layout.knobs.iter().find(|(id, _)| *id == 1) {
@@ -1799,7 +1799,7 @@ fn paint_utility_module_labels(
             right_header,
             Align2::CENTER_CENTER,
             tr("Output", "Sortie"),
-            FontId::proportional((10.5 * zoom).clamp(7.0, 13.5)),
+            FontId::proportional((10.5 * zoom).max(1.0)),
             header_color,
         );
     }
@@ -3582,8 +3582,8 @@ fn paint_module_display(
             clipped.circle_filled(pos2(right, level_y), 3.0, accent);
         }
         ModuleKind::MidSideSplitter => {
-            let title_font = FontId::proportional((10.5 * zoom).clamp(7.0, 14.0));
-            let caption_font = FontId::proportional((8.0 * zoom).clamp(6.0, 11.0));
+            let title_font = FontId::proportional((10.5 * zoom).max(1.0));
+            let caption_font = FontId::proportional((8.0 * zoom).max(1.0));
             let left = display.min.x + 10.0;
             clipped.text(
                 pos2(left, display.min.y + 12.0),
@@ -3792,7 +3792,7 @@ fn paint_node(
         pos2(rect.min.x + 10.0 * zoom, header.center().y),
         Align2::LEFT_CENTER,
         &node.name,
-        FontId::proportional((13.0 * zoom).clamp(8.0, 19.0)),
+        FontId::proportional((13.0 * zoom).max(1.0)),
         TEXT_COLOR,
     );
     // Compact toggle to hide/show the large multi-output port grid.
@@ -4156,14 +4156,14 @@ fn paint_node(
                         pos2(label_rect.center().x, label_rect.min.y + 6.0 * zoom),
                         Align2::CENTER_CENTER,
                         descriptor.short_title(),
-                        FontId::proportional((8.5 * zoom).clamp(6.0, 11.0)),
+                        FontId::proportional((8.5 * zoom).max(1.0)),
                         TEXT_DIM,
                     );
                     label_painter.text(
                         pos2(label_rect.center().x, label_rect.min.y + 15.0 * zoom),
                         Align2::CENTER_CENTER,
                         descriptor.display(value),
-                        FontId::proportional((8.0 * zoom).clamp(5.5, 10.5)),
+                        FontId::proportional((8.0 * zoom).max(1.0)),
                         TEXT_COLOR,
                     );
                 }
@@ -4174,7 +4174,7 @@ fn paint_node(
                     to_screen(origin, view, pos2(content_canvas.min.x, y)),
                     Align2::LEFT_CENTER,
                     tr("Allowed channels (Filter mode)", "Canaux autorisés (mode Filtrer)"),
-                    FontId::proportional((8.5 * zoom).clamp(6.0, 11.0)),
+                    FontId::proportional((8.5 * zoom).max(1.0)),
                     TEXT_DIM,
                 );
             } else if kind == ModuleKind::MidiSplitter {
@@ -4187,7 +4187,7 @@ fn paint_node(
                     header,
                     Align2::LEFT_CENTER,
                     tr("Outputs 1-4: min/max note, min/max velocity, N/CC/PB types, channels 1-16", "Sorties 1-4 : touches min/max, vélocité min/max, types N/CC/PB, canaux 1-16"),
-                    FontId::proportional((8.0 * zoom).clamp(5.5, 10.5)),
+                    FontId::proportional((8.0 * zoom).max(1.0)),
                     TEXT_DIM,
                 );
             } else if kind == ModuleKind::MidiTransposeVelocity {
@@ -4196,7 +4196,7 @@ fn paint_node(
                     to_screen(origin, view, footer),
                     Align2::CENTER_CENTER,
                     tr("MIDI: transpose, then limit notes and shape velocity", "MIDI : transpose puis limite les touches et courbe la vélocité"),
-                    FontId::proportional((8.0 * zoom).clamp(5.5, 10.5)),
+                    FontId::proportional((8.0 * zoom).max(1.0)),
                     TEXT_MUTED,
                 );
             }
@@ -4539,7 +4539,7 @@ fn draw_module_value_editor(
         if edit.node != node || edit.parameter != id {
             return ModuleValueEditResult::StillEditing;
         }
-        let font_size = (10.5 * zoom).clamp(7.5, 15.0);
+        let font_size = (10.5 * zoom).max(1.0);
         let mut child = ui.new_child(
             egui::UiBuilder::new()
                 .id_salt(("together_module_value_editor", node, id))
@@ -4552,7 +4552,7 @@ fn draw_module_value_editor(
             .font(FontId::proportional(font_size))
             .margin(egui::Margin::symmetric(3, 1))
             .horizontal_align(egui::Align::Center)
-            .desired_width((rect.width() - 4.0).max(24.0))
+            .desired_width((rect.width() - 4.0).max(1.0))
             .show(&mut child);
         if edit.request_focus {
             output.response.request_focus();
@@ -4605,6 +4605,7 @@ fn module_enum_dropdown(
     pointer_over_overlay: bool,
     min_popup_width: f32,
     popup_height: f32,
+    zoom: f32,
 ) -> (egui::Response, usize) {
     let mut chosen_index = current_index;
     let mut choice_ui = ui.new_child(
@@ -4614,13 +4615,16 @@ fn module_enum_dropdown(
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     choice_ui.set_clip_rect(ui.clip_rect().intersect(screen.expand(2.0)));
-    choice_ui.spacing_mut().interact_size.y = screen.height().max(20.0);
-    choice_ui.spacing_mut().button_padding = vec2(6.0, 2.0);
+    choice_ui.spacing_mut().interact_size.y = screen.height().max(1.0);
+    choice_ui.spacing_mut().button_padding =
+        vec2((6.0 * zoom).max(0.5), (2.0 * zoom).max(0.0));
     let response = choice_ui
         .add_enabled_ui(!pointer_over_overlay, |ui| {
             egui::ComboBox::from_id_salt((MODULE_CHOICE_POPUP_ID, node, parameter))
-                .selected_text(egui::RichText::new(labels[current_index]).small())
-                .width(screen.width().max(40.0))
+                .selected_text(
+                    egui::RichText::new(labels[current_index]).size((10.0 * zoom).max(1.0)),
+                )
+                .width(screen.width().max(1.0))
                 .height(popup_height)
                 .show_ui(ui, |ui| {
                     ui.set_min_width(screen.width().max(min_popup_width));
@@ -4671,7 +4675,7 @@ fn paint_lfo_timing_icon(
             }
         }
         LfoTimingMode::Triplet => {
-            let font = FontId::proportional((size * 0.30).clamp(6.0, 11.0));
+            let font = FontId::proportional((size * 0.30).max(1.0));
             painter.text(
                 pos2(center.x, center.y - size * 0.17),
                 Align2::CENTER_CENTER,
@@ -4726,7 +4730,7 @@ fn draw_module_slider(
     } else {
         0.0
     };
-    let label_width = (row.width() * 0.42).clamp(40.0, 140.0);
+    let label_width = (row.width() * 0.42).max(4.0);
     let label_rect = Rect::from_min_max(row.min, pos2(row.min.x + label_width, row.max.y));
     let value_rect = Rect::from_min_max(pos2(label_rect.max.x + 6.0, row.min.y), row.max);
     let mut changed = None;
@@ -4769,7 +4773,7 @@ fn draw_module_slider(
             .on_hover_text(tooltip.to_string());
     }
     let painter = ui.painter();
-    let font_size = (11.5 * zoom).clamp(8.0, 16.0);
+    let font_size = (11.5 * zoom).max(1.0);
     painter.text(
         label_rect.left_center(),
         Align2::LEFT_CENTER,
@@ -4790,19 +4794,19 @@ fn draw_module_slider(
         Stroke::new(1.0_f32, CARD_BG),
         StrokeKind::Inside,
     );
-    let pad_x = (4.0 * zoom).max(3.0);
-    let pad_y = (4.0 * zoom).max(3.0).min(value_rect.height() * 0.25);
+    let pad_x = (4.0 * zoom).max(0.5);
+    let pad_y = (4.0 * zoom).max(0.5).min(value_rect.height() * 0.25);
     let bar = Rect::from_min_max(
         pos2(value_rect.min.x + pad_x, value_rect.min.y + pad_y),
         pos2(
-            value_rect.min.x + pad_x + (3.0 * zoom).max(2.0),
+            value_rect.min.x + pad_x + (3.0 * zoom).max(0.5),
             value_rect.max.y - pad_y,
         ),
     );
     if !editing {
         painter.rect_filled(bar, 0.0, bar_color);
         painter.text(
-            pos2(bar.max.x + (4.0 * zoom).max(3.0), value_rect.center().y),
+            pos2(bar.max.x + (4.0 * zoom).max(0.5), value_rect.center().y),
             Align2::LEFT_CENTER,
             value_text,
             FontId::proportional(font_size),
@@ -4895,13 +4899,17 @@ fn draw_lfo_controls(
                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
                 );
                 choice_ui.set_clip_rect(ui.clip_rect().intersect(screen.expand(2.0)));
-                choice_ui.spacing_mut().interact_size.y = screen.height().max(20.0);
-                choice_ui.spacing_mut().button_padding = vec2(6.0, 2.0);
+                choice_ui.spacing_mut().interact_size.y = screen.height().max(1.0);
+                choice_ui.spacing_mut().button_padding =
+                    vec2((6.0 * zoom).max(0.5), (2.0 * zoom).max(0.0));
                 let response = choice_ui
                     .add_enabled_ui(!pointer_over_overlay, |ui| {
                         egui::ComboBox::from_id_salt((MODULE_CHOICE_POPUP_ID, node.id, 1u32))
-                            .selected_text(egui::RichText::new(waveform_labels[current_index]).small())
-                            .width(screen.width().max(40.0))
+                            .selected_text(
+                                egui::RichText::new(waveform_labels[current_index])
+                                    .size((10.0 * zoom).max(1.0)),
+                            )
+                            .width(screen.width().max(1.0))
                             .show_ui(ui, |ui| {
                                 ui.set_min_width(screen.width().max(190.0));
                                 ui.label(
@@ -5109,13 +5117,17 @@ fn draw_lfo_controls(
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
             );
             choice_ui.set_clip_rect(ui.clip_rect().intersect(screen.expand(2.0)));
-            choice_ui.spacing_mut().interact_size.y = screen.height().max(20.0);
-            choice_ui.spacing_mut().button_padding = vec2(6.0, 2.0);
+            choice_ui.spacing_mut().interact_size.y = screen.height().max(1.0);
+            choice_ui.spacing_mut().button_padding =
+                vec2((6.0 * zoom).max(0.5), (2.0 * zoom).max(0.0));
             let response = choice_ui
                 .add_enabled_ui(!pointer_over_overlay, |ui| {
                     egui::ComboBox::from_id_salt((MODULE_CHOICE_POPUP_ID, node.id, 4u32))
-                        .selected_text(egui::RichText::new(division_labels[current_index]).small())
-                        .width(screen.width().max(40.0))
+                        .selected_text(
+                            egui::RichText::new(division_labels[current_index])
+                                .size((10.0 * zoom).max(1.0)),
+                        )
+                        .width(screen.width().max(1.0))
                         .show_ui(ui, |ui| {
                             ui.set_min_width(screen.width().max(120.0));
                             for index in lfo_mode_divisions(current_mode) {
@@ -5225,7 +5237,7 @@ fn draw_lfo_controls(
             let descriptor = module_parameter_descriptor(ModuleKind::Lfo, 7);
             let modulation = module_parameter_modulation(graph, node.id, 7);
             let active = control.parameter(7) >= 0.5;
-            let font_size = (11.5 * zoom).clamp(8.0, 16.0);
+            let font_size = (11.5 * zoom).max(1.0);
             ui.painter().text(
                 pos2(screen.min.x, screen.center().y),
                 Align2::LEFT_CENTER,
@@ -5233,7 +5245,7 @@ fn draw_lfo_controls(
                 FontId::proportional(font_size),
                 TEXT_COLOR,
             );
-            let toggle_width = (48.0 * zoom).clamp(36.0, 72.0);
+            let toggle_width = (48.0 * zoom).max(2.0);
             let toggle_screen = Rect::from_min_max(
                 pos2(screen.max.x - toggle_width, screen.min.y),
                 screen.max,
@@ -5266,8 +5278,8 @@ fn draw_lfo_controls(
                 );
             }
             let icon_color = if active { VOID_BG } else { TEXT_COLOR };
-            let stroke = Stroke::new((1.6 * zoom).clamp(1.2, 2.5), icon_color);
-            let arm = (3.6 * zoom).clamp(2.4, 5.5);
+            let stroke = Stroke::new((1.6 * zoom).max(0.5), icon_color);
+            let arm = (3.6 * zoom).max(0.5);
             let cx = toggle_screen.center().x;
             let plus_y = toggle_screen.center().y - arm * 0.9;
             let minus_y = toggle_screen.center().y + arm * 0.9;
@@ -5334,7 +5346,7 @@ fn draw_lfo_controls(
                     StrokeKind::Inside,
                 );
             }
-            let font_size = (11.5 * zoom).clamp(8.0, 16.0);
+            let font_size = (11.5 * zoom).max(1.0);
             painter.text(
                 screen.center(),
                 Align2::CENTER_CENTER,
@@ -5386,6 +5398,7 @@ fn filter_type_dropdown(
     labels: &[&str],
     current_index: usize,
     pointer_over_overlay: bool,
+    zoom: f32,
 ) -> (egui::Response, usize) {
     let mut chosen_index = current_index;
     let mut choice_ui = ui.new_child(
@@ -5395,13 +5408,16 @@ fn filter_type_dropdown(
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     choice_ui.set_clip_rect(ui.clip_rect().intersect(screen.expand(2.0)));
-    choice_ui.spacing_mut().interact_size.y = screen.height().max(20.0);
-    choice_ui.spacing_mut().button_padding = vec2(6.0, 2.0);
+    choice_ui.spacing_mut().interact_size.y = screen.height().max(1.0);
+    choice_ui.spacing_mut().button_padding =
+        vec2((6.0 * zoom).max(0.5), (2.0 * zoom).max(0.0));
     let response = choice_ui
         .add_enabled_ui(!pointer_over_overlay, |ui| {
             egui::ComboBox::from_id_salt((MODULE_CHOICE_POPUP_ID, node, 1u32))
-                .selected_text(egui::RichText::new(labels[current_index]).small())
-                .width(screen.width().max(40.0))
+                .selected_text(
+                    egui::RichText::new(labels[current_index]).size((10.0 * zoom).max(1.0)),
+                )
+                .width(screen.width().max(1.0))
                 .height(360.0)
                 .show_ui(ui, |ui| {
                     ui.set_min_width(screen.width().max(200.0));
@@ -5491,6 +5507,7 @@ fn draw_filter_dropdown_control(
             labels,
             current_index,
             pointer_over_overlay,
+            view.zoom,
         )
     } else {
         module_enum_dropdown(
@@ -5503,6 +5520,7 @@ fn draw_filter_dropdown_control(
             pointer_over_overlay,
             min_popup_width,
             200.0,
+            view.zoom,
         )
     };
     let _ = response.on_hover_text(format!(
@@ -6375,7 +6393,7 @@ fn draw_arp_value_box(
             screen.center(),
             Align2::CENTER_CENTER,
             &compact_text,
-            FontId::proportional((10.5 * zoom).clamp(7.5, 14.5)),
+            FontId::proportional((10.5 * zoom).max(1.0)),
             text_color,
         );
     }
@@ -6546,7 +6564,7 @@ fn draw_module_value_box_control(
             screen.center(),
             Align2::CENTER_CENTER,
             &text,
-            FontId::proportional((10.5 * zoom).clamp(7.5, 14.5)),
+            FontId::proportional((10.5 * zoom).max(1.0)),
             TEXT_COLOR,
         );
     }
@@ -6656,7 +6674,7 @@ fn draw_arp_toggle_control(
     if response.hovered() && !pointer_over_overlay {
         painter.rect_filled(screen, corner_radius(zoom, 2.0), CARD_HOVER);
     }
-    let box_size = (13.0 * zoom).clamp(10.0, 16.0);
+    let box_size = (13.0 * zoom).max(2.0);
     let box_rect = Rect::from_center_size(
         pos2(screen.min.x + box_size * 0.5 + 2.0 * zoom, screen.center().y),
         Vec2::splat(box_size),
@@ -6673,7 +6691,7 @@ fn draw_arp_toggle_control(
         StrokeKind::Inside,
     );
     if active {
-        let stroke = Stroke::new((1.8 * zoom).clamp(1.3, 2.6), VOID_BG);
+        let stroke = Stroke::new((1.8 * zoom).max(0.5), VOID_BG);
         let left = box_rect.center() + vec2(-box_size * 0.24, 0.0);
         let bottom = box_rect.center() + vec2(-box_size * 0.05, box_size * 0.20);
         let right = box_rect.center() + vec2(box_size * 0.27, -box_size * 0.20);
@@ -6684,7 +6702,7 @@ fn draw_arp_toggle_control(
         pos2(box_rect.max.x + 5.0 * zoom, screen.center().y),
         Align2::LEFT_CENTER,
         descriptor.short_title(),
-        FontId::proportional((9.5 * zoom).clamp(7.0, 13.0)),
+        FontId::proportional((9.5 * zoom).max(1.0)),
         if active { TEXT_COLOR } else { TEXT_SOFT },
     );
     paint_module_modulation_overlay(painter, screen, &modulation, false);
@@ -6768,6 +6786,7 @@ fn draw_arp_controls(
             pointer_over_overlay,
             min_popup_width,
             popup_height,
+            view.zoom,
         );
         let _ = response.on_hover_text(format!(
             "{}{}",
@@ -7065,7 +7084,10 @@ fn draw_module_controls(
         let label = module_toggle_label(kind, *id);
         let response = ui.put(
             screen,
-            egui::Button::new(egui::RichText::new(label).small()).selected(active),
+            egui::Button::new(
+                egui::RichText::new(label).size((10.0 * view.zoom).max(1.0)),
+            )
+            .selected(active),
         );
         paint_module_modulation_overlay(ui.painter(), screen, &modulation, false);
         if pointer_over_overlay {
@@ -7127,8 +7149,9 @@ fn draw_module_controls(
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
             );
             choice_ui.set_clip_rect(ui.clip_rect().intersect(screen.expand(2.0)));
-            choice_ui.spacing_mut().interact_size.y = screen.height().max(16.0);
-            choice_ui.spacing_mut().button_padding = vec2(4.0, 0.5);
+            choice_ui.spacing_mut().interact_size.y = screen.height().max(1.0);
+            choice_ui.spacing_mut().button_padding =
+                vec2((4.0 * view.zoom).max(0.5), (0.5 * view.zoom).max(0.0));
             let response = choice_ui
                 .add_enabled_ui(!pointer_over_overlay, |ui| {
                     egui::ComboBox::from_id_salt((
@@ -7136,8 +7159,11 @@ fn draw_module_controls(
                         node.id,
                         *id,
                     ))
-                    .selected_text(egui::RichText::new(descriptor.display(current)).small())
-                    .width(screen.width().max(40.0))
+                    .selected_text(
+                        egui::RichText::new(descriptor.display(current))
+                            .size((10.0 * view.zoom).max(1.0)),
+                    )
+                    .width(screen.width().max(1.0))
                     .show_ui(ui, |ui| {
                         for (index, label) in labels.iter().enumerate() {
                             if ui.selectable_label(index == current_index, *label).clicked() {
@@ -7177,7 +7203,9 @@ fn draw_module_controls(
         let text = descriptor.display(current);
         let response = ui.put(
             screen,
-            egui::Button::new(egui::RichText::new(text).small()),
+            egui::Button::new(
+                egui::RichText::new(text).size((10.0 * view.zoom).max(1.0)),
+            ),
         );
         paint_module_modulation_overlay(ui.painter(), screen, &modulation, false);
         if pointer_over_overlay {
@@ -7461,7 +7489,8 @@ fn draw_module_controls(
                 let response = ui.put(
                     screen,
                     egui::Button::new(
-                        egui::RichText::new(format!("{}", channel + 1)).size(8.5),
+                        egui::RichText::new(format!("{}", channel + 1))
+                            .size((8.5 * view.zoom).max(1.0)),
                     )
                     .selected(active),
                 );
@@ -8661,8 +8690,27 @@ fn draw_canvas_inner(
             let (Some(kind), Some(control)) = (node.module_kind, node.module.as_ref()) else {
                 continue;
             };
+            // Scale the egui widget style with the canvas zoom so dense module cards keep the
+            // same proportions at low zoom (unscaled button/DragValue text overlaps neighbours).
+            let content_screen =
+                rect_to_screen(origin, view, module_content_rect(node, layout.rect));
+            let mut module_ui = widgets_ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(content_screen)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            module_ui.set_clip_rect(content_screen);
+            {
+                let style = module_ui.style_mut();
+                for font_id in style.text_styles.values_mut() {
+                    font_id.size = (font_id.size * view.zoom).max(1.0);
+                }
+                style.spacing.button_padding *= view.zoom;
+                style.spacing.item_spacing *= view.zoom;
+                style.spacing.interact_size *= view.zoom;
+            }
             draw_module_controls(
-                &mut widgets_ui,
+                &mut module_ui,
                 graph,
                 shared,
                 node,
@@ -19627,7 +19675,10 @@ mod tests {
                 can_redo: false,
             };
             let mut state = UiState::default();
-            headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+            for zoom in [1.0_f32, 0.5, 0.35] {
+                state.canvas.zoom = zoom;
+                headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+            }
             // Every module kind exposes its real parameters as macro targets.
             assert_eq!(
                 control.parameter_count(),
@@ -21730,5 +21781,127 @@ mod tests {
             connection_endpoint_label(&graph, 7, 0, PortType::Audio, false),
             format!("{} — Stereo", kind.label())
         );
+    }
+    #[test]
+    fn module_cards_stay_editable_at_low_zoom() {
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        shared.request_add_module_at(ModuleKind::Utility, Some((20.0, 150.0)));
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.module_kind == Some(ModuleKind::Utility))
+        });
+        let utility = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Utility))
+            .expect("Utility node")
+            .clone();
+        let utility_control = utility.module.clone().expect("Utility control");
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let zoom = 0.35f32;
+        state.canvas.zoom = zoom;
+        state.canvas.pan = Vec2::ZERO;
+        let view = CanvasView {
+            pan: Vec2::ZERO,
+            zoom,
+        };
+        let rect = Rect::from_min_size(
+            pos2(utility.position.0, utility.position.1),
+            node_size(&utility, false),
+        );
+        let content = module_content_rect(&utility, rect);
+        let layout = module_control_layout(ModuleKind::Utility, content);
+        let click_at = |ctx: &egui::Context,
+                        state: &mut UiState,
+                        position: Pos2,
+                        time: f64| {
+            headless_canvas_frame_with_input(
+                ctx,
+                state,
+                &shared,
+                &status,
+                vec![egui::Event::PointerMoved(position)],
+                Some(time),
+                Modifiers::NONE,
+            );
+            headless_canvas_frame_with_input(
+                ctx,
+                state,
+                &shared,
+                &status,
+                vec![pointer_button_event(position, PointerButton::Primary, true)],
+                Some(time + 0.02),
+                Modifiers::NONE,
+            );
+            headless_canvas_frame_with_input(
+                ctx,
+                state,
+                &shared,
+                &status,
+                vec![pointer_button_event(position, PointerButton::Primary, false)],
+                Some(time + 0.04),
+                Modifiers::NONE,
+            );
+        };
+
+        // A slider value box click starts keyboard editing at low zoom as well.
+        let slider = layout
+            .sliders
+            .iter()
+            .find(|(id, _)| *id == 10)
+            .map(|(_, rect)| *rect)
+            .expect("bass mono frequency slider");
+        let slider_screen = rect_to_screen(Pos2::ZERO, view, slider);
+        click_at(&ctx, &mut state, slider_screen.center(), 1.0);
+        assert!(
+            module_value_edit_matches(&state, utility.id, 10),
+            "slider value box should enter edit mode at zoom {zoom}"
+        );
+
+        // Cancel the edit, then click a toggle.
+        state.text_input.push(TextInputEvent::Key {
+            key: TextInputKey::Escape,
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        headless_canvas_frame_with_input(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            Vec::new(),
+            Some(1.1),
+            Modifiers::NONE,
+        );
+        assert!(!module_value_edit_matches(&state, utility.id, 10));
+        let toggle = layout
+            .toggles
+            .iter()
+            .find(|(id, _)| *id == 3)
+            .map(|(_, rect)| *rect)
+            .expect("phase L toggle");
+        let toggle_screen = rect_to_screen(Pos2::ZERO, view, toggle);
+        click_at(&ctx, &mut state, toggle_screen.center(), 2.0);
+        assert!(
+            utility_control.parameter(3) >= 0.5,
+            "phase L toggle should react at zoom {zoom}"
+        );
+        slot.deactivate();
+        drop(slot);
     }
 }

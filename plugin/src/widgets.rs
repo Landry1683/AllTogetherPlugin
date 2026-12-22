@@ -287,7 +287,7 @@ impl<'a> RotaryKnob<'a> {
 
 impl egui::Widget for RotaryKnob<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
-        let size = self.size.max(16.0);
+        let size = self.size.max(2.0);
         let (rect, mut response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click_and_drag());
         let min = *self.range.start();
         let max = *self.range.end();
