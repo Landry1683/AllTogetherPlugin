@@ -1,6 +1,7 @@
 //! The format-agnostic plugin instance trait and its data types.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use crate::error::Result;
@@ -199,6 +200,16 @@ pub trait PluginInstance: Send {
 
     /// Reported processing latency in samples.
     fn latency_samples(&self) -> u32;
+
+    /// Shared flag set by the plugin when it signals that its latency may have changed (VST3
+    /// `IComponentHandler::restartComponent(kLatencyChanged)`, CLAP `host_latency.changed()`).
+    ///
+    /// The host polls this lock-free flag from its loader thread and re-reads
+    /// [`PluginInstance::latency_samples`] when it is set; reading the flag never touches the
+    /// plugin instance itself. Returns `None` when the backend has no such notification.
+    fn latency_change_flag(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
 
     /// Number of exposed parameters.
     fn parameter_count(&self) -> usize;

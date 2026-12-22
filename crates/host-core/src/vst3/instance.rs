@@ -3,7 +3,7 @@
 use std::mem::zeroed;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
-use std::sync::atomic::AtomicIsize;
+use std::sync::atomic::{AtomicBool, AtomicIsize};
 use std::sync::Arc;
 
 use vst3::{ComPtr, ComWrapper, Steinberg::Vst::*, Steinberg::*};
@@ -41,6 +41,7 @@ pub struct Vst3Instance {
     host_context: Option<ComPtr<FUnknown>>,
     component_handler: Option<ComPtr<IComponentHandler>>,
     component_handler_state: Option<Arc<ComponentHandlerState>>,
+    latency_change_flag: Option<Arc<AtomicBool>>,
     plug_frame: Option<ComPtr<IPlugFrame>>,
     editor: Option<Arc<Vst3Editor>>,
     connections: Option<(ComPtr<IConnectionPoint>, ComPtr<IConnectionPoint>)>,
@@ -190,6 +191,7 @@ impl Vst3Instance {
             host_context: Some(host_context),
             component_handler: None,
             component_handler_state: None,
+            latency_change_flag: None,
             plug_frame: None,
             editor: None,
             connections: None,
@@ -306,6 +308,7 @@ impl Vst3Instance {
         // SAFETY: handler is a valid IComponentHandler kept alive in `self.component_handler`.
         let _ = unsafe { controller.setComponentHandler(handler.as_ptr()) };
         self.component_handler = Some(handler);
+        self.latency_change_flag = Some(handler_state.latency_change_flag());
         self.component_handler_state = Some(handler_state);
 
         // The host frame resizes the floating editor window; the raw HWND is shared with the
@@ -402,6 +405,7 @@ impl Vst3Instance {
         self.component = None;
         self.component_handler = None;
         self.component_handler_state = None;
+        self.latency_change_flag = None;
         self.host_context = None;
         self.plug_frame = None;
         self.factory = None;
@@ -1317,6 +1321,10 @@ impl PluginInstance for Vst3Instance {
             Some(processor) if !self.stopped => unsafe { processor.getLatencySamples() },
             _ => 0,
         }
+    }
+
+    fn latency_change_flag(&self) -> Option<Arc<AtomicBool>> {
+        self.latency_change_flag.clone()
     }
 
     fn parameter_count(&self) -> usize {

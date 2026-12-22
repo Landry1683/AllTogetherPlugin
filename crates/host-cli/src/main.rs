@@ -501,6 +501,10 @@ fn run(opts: Options) -> Result<(), HostError> {
 
     plugin.configure(opts.sample_rate, opts.block_size)?;
     plugin.start()?;
+    println!(
+        "Latence après démarrage (activation + traitement actif) : {} échantillon(s)",
+        plugin.latency_samples()
+    );
     println!();
     println!(
         "Traitement : {} bloc(s) de {} échantillons à {:.0} Hz, sinus {:.1} Hz, amplitude {:.3}",

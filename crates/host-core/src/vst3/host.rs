@@ -3,7 +3,7 @@
 
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use vst3::{Class, ComPtr, ComWrapper, Steinberg::Vst::*, Steinberg::*};
@@ -45,9 +45,17 @@ impl IHostApplicationTrait for HostApplication {
 /// installed or cleared after the COM handler was given to the controller.
 pub(crate) struct ComponentHandlerState {
     callback: RwLock<Option<ParameterEditCallback>>,
+    /// Set when the plugin calls `restartComponent(kLatencyChanged)`; polled lock-free by the
+    /// loader thread (never touched on the audio thread).
+    latency_changed: Arc<AtomicBool>,
 }
 
 impl ComponentHandlerState {
+    /// Shared flag signalling a latency change reported through `IComponentHandler`.
+    pub(crate) fn latency_change_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.latency_changed)
+    }
+
     pub(crate) fn set_callback(&self, callback: Option<ParameterEditCallback>) {
         // A poisoned lock only means an earlier callback install panicked; the slot is still usable
         // and this code never runs on the audio thread.
@@ -85,6 +93,7 @@ impl ComponentHandler {
     pub(crate) fn new() -> (Self, Arc<ComponentHandlerState>) {
         let state = Arc::new(ComponentHandlerState {
             callback: RwLock::new(None),
+            latency_changed: Arc::new(AtomicBool::new(false)),
         });
         (
             Self {
@@ -113,7 +122,10 @@ impl IComponentHandlerTrait for ComponentHandler {
         kResultOk
     }
 
-    unsafe fn restartComponent(&self, _flags: int32) -> tresult {
+    unsafe fn restartComponent(&self, flags: int32) -> tresult {
+        if flags & RestartFlags_::kLatencyChanged != 0 {
+            self.state.latency_changed.store(true, Ordering::Release);
+        }
         kResultOk
     }
 }
@@ -794,6 +806,25 @@ mod tests {
         // SAFETY: ptr is still a valid IComponentHandler.
         assert_eq!(unsafe { ptr.performEdit(19, 0.5) }, kResultOk);
         assert_eq!(seen.lock().expect("seen lock").len(), 3);
+    }
+
+    #[test]
+    fn restart_component_latency_flag_only_set_by_latency_change() {
+        let (handler, state) = ComponentHandler::new();
+        let flag = state.latency_change_flag();
+        let wrapper = ComWrapper::new(handler);
+        let ptr = wrapper
+            .to_com_ptr::<IComponentHandler>()
+            .expect("IComponentHandler pointer");
+        // SAFETY: ptr is a valid IComponentHandler for the duration of the test.
+        unsafe {
+            assert_eq!(ptr.restartComponent(RestartFlags_::kParamValuesChanged), kResultOk);
+            assert!(!flag.load(Ordering::Acquire));
+            assert_eq!(ptr.restartComponent(RestartFlags_::kLatencyChanged), kResultOk);
+            assert!(flag.load(Ordering::Acquire));
+            assert!(flag.swap(false, Ordering::AcqRel));
+            assert!(!flag.load(Ordering::Acquire));
+        }
     }
 
     #[test]

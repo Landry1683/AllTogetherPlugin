@@ -763,6 +763,8 @@ impl Drop for HostedPluginInner {
 /// editor windows and held notes survive every graph edit.
 struct HostedPluginCore {
     inner: UnsafeCell<HostedPluginInner>,
+    /// Lock-free flag shared with the plugin backend, set when the plugin signals a latency change.
+    latency_change_flag: Option<Arc<AtomicBool>>,
 }
 
 // SAFETY: `HostedPluginCore` is shared between the loader thread (which only clones/removes the
@@ -793,7 +795,9 @@ impl HostedPluginCore {
             .collect();
         let total_in: usize = input_bus_channel_counts.iter().sum();
         let total_out: usize = output_bus_channel_counts.iter().sum();
+        let latency_change_flag = plugin.latency_change_flag();
         Ok(Self {
+            latency_change_flag,
             inner: UnsafeCell::new(HostedPluginInner {
                 plugin,
                 max_block_size,
@@ -837,6 +841,30 @@ impl HostedPluginCore {
         // while this shared reference is read.
         let inner = unsafe { &*self.inner.get() };
         inner.plugin.state()
+    }
+
+    /// Whether the plugin signalled that its latency may have changed. Lock-free: safe to call
+    /// from the loader thread at any time (does not touch `inner`).
+    fn latency_change_pending(&self) -> bool {
+        self.latency_change_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    /// Clears the latency-change notification flag. Loader thread only.
+    fn take_latency_changed(&self) -> bool {
+        self.latency_change_flag
+            .as_ref()
+            .is_some_and(|flag| flag.swap(false, Ordering::AcqRel))
+    }
+
+    /// Re-reads the plugin latency. Loader thread only, and only while the audio thread is paused
+    /// or no compiled graph using this core is installed (same precondition as `capture_state`).
+    fn latency_samples(&self) -> u32 {
+        // SAFETY: the safety precondition above guarantees no audio-thread access to `inner`
+        // while this shared reference is read.
+        let inner = unsafe { &*self.inner.get() };
+        inner.plugin.latency_samples()
     }
 }
 
@@ -3160,8 +3188,8 @@ struct LivePlugin {
     macro_params: Arc<Vec<MacroParamInfo>>,
     /// Last exposed parameter values/displays read at the last fresh build, keyed by hosted id.
     param_values: Vec<(ParamId, f64, String)>,
-    /// Latency reported by the plugin at load time (samples).
-    latency_samples: u32,
+    /// Latency reported by the plugin (samples), refreshed when the plugin signals a change.
+    latency_samples: AtomicU32,
     editor: Option<Arc<dyn PluginEditor>>,
     core: Arc<HostedPluginCore>,
     param_mapping: Arc<HostedParamMapping>,
@@ -3370,6 +3398,7 @@ impl Loader {
                 }
                 Err(RecvTimeoutError::Timeout) => {}
             }
+            self.poll_latency_changes();
             self.drain_retired();
         }
         // Make sure nothing is leaked on shutdown, including a graph the audio thread retired
@@ -4623,6 +4652,45 @@ impl Loader {
         });
     }
 
+    /// Re-reads hosted plugin latency when a plugin signalled a latency change (VST3
+    /// `restartComponent(kLatencyChanged)`, CLAP `host_latency.changed()`), then rebuilds the
+    /// compiled graph (reusing live plugins) so branch delay compensation and the latency
+    /// reported to the DAW match the new value. Runs on the loader thread only; the audio thread
+    /// is briefly paused while the plugin instance is queried.
+    fn poll_latency_changes(&mut self) {
+        if !self.host_active || self.live_plugins.is_empty() {
+            return;
+        }
+        if !self
+            .live_plugins
+            .values()
+            .any(|live| live.core.latency_change_pending())
+        {
+            return;
+        }
+        if !self.shared.pause_for_state_capture(Duration::from_millis(120)) {
+            // Audio thread did not acknowledge in time: keep the flag and retry on the next tick.
+            return;
+        }
+        let mut changed = false;
+        for live in self.live_plugins.values() {
+            if !live.core.take_latency_changed() {
+                continue;
+            }
+            let latency = live.core.latency_samples().min(MAX_LATENCY_SAMPLES);
+            if latency != live.latency_samples.load(Ordering::Acquire) {
+                live.latency_samples.store(latency, Ordering::Release);
+                changed = true;
+            }
+        }
+        self.shared.resume_after_state_capture();
+        if changed {
+            if let Err(message) = self.rebuild(false, true) {
+                self.report_error(message);
+            }
+        }
+    }
+
     /// Builds, compiles and publishes the graph described by the plan (does not roll back the
     /// plan on error; callers handle rollback). In lenient mode (restored patch), connections
     /// that no longer match the loaded plugins' ports are dropped with a warning instead of
@@ -4688,7 +4756,7 @@ impl Loader {
                         exposed: Vec::new(),
                         keep_name: plugin_plan.keep_name,
                         bypass,
-                        latency_samples: live.latency_samples,
+                        latency_samples: live.latency_samples.load(Ordering::Acquire),
                         resend_mask: 0,
                         source: PendingPluginSource::Reused { live },
                     });
@@ -5261,7 +5329,6 @@ impl Loader {
                                 plugin.display_name, config.sample_rate, config.max_block_size
                             )
                         })?;
-                    plugin.latency_samples = instance.latency_samples().min(MAX_LATENCY_SAMPLES);
                     // Only keep an editor handle for plugins that actually declare a GUI;
                     // probing now (after configure/activation) works with plug-ins that require
                     // an active component.
@@ -5275,6 +5342,11 @@ impl Loader {
                     core.start().map_err(|err| {
                         tr_fmt!("Could not start \"{}\": {err}", "Démarrage de « {} » impossible : {err}", plugin.display_name)
                     })?;
+                    // Read the latency after activation/start: plugins such as UJAM instruments
+                    // only report their real latency from setActive/setProcessing, and some also
+                    // notify a change through restartComponent(kLatencyChanged) while starting.
+                    plugin.latency_samples = core.latency_samples().min(MAX_LATENCY_SAMPLES);
+                    let _ = core.take_latency_changed();
                     let core = Arc::new(core);
                     let live = Arc::new(LivePlugin {
                         path: plugin.path.clone(),
@@ -5291,7 +5363,7 @@ impl Loader {
                         param_infos: plugin.param_infos.clone(),
                         macro_params: Arc::clone(&plugin.macro_params),
                         param_values,
-                        latency_samples: plugin.latency_samples,
+                        latency_samples: AtomicU32::new(plugin.latency_samples),
                         editor: editor.clone(),
                         core: Arc::clone(&core),
                         param_mapping: Arc::clone(&param_mapping),

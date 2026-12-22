@@ -6,6 +6,7 @@
 //! which neither allocates nor locks.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use clack_extensions::audio_ports::{AudioPortFlags, AudioPortInfoBuffer, PluginAudioPorts};
@@ -386,6 +387,8 @@ pub struct ClapInstance {
     midi_input_dialects: NoteDialects,
     params: Vec<ClapParamMeta>,
     main: Arc<ClapMain>,
+    /// Set by the plugin through `clap_host_latency.changed()`; polled by the loader thread.
+    latency_changed: Arc<AtomicBool>,
     editor: Option<Arc<ClapEditor>>,
     processor: ProcessorState,
     max_block_size: usize,
@@ -468,6 +471,7 @@ impl ClapInstance {
         let params = query_parameters(&mut plugin)?;
         let has_editor = query_has_editor(&mut plugin);
 
+        let latency_changed = Arc::clone(&control.latency_changed);
         let main = Arc::new(ClapMain::new(plugin));
         let editor = if has_editor {
             Some(Arc::new(ClapEditor::new(
@@ -495,6 +499,7 @@ impl ClapInstance {
             midi_input_dialects,
             params,
             main,
+            latency_changed,
             editor,
             processor: ProcessorState::Inactive,
             max_block_size: 0,
@@ -1297,6 +1302,10 @@ impl PluginInstanceTrait for ClapInstance {
         };
         let handle = plugin.plugin_handle();
         ext.get(&handle)
+    }
+
+    fn latency_change_flag(&self) -> Option<Arc<AtomicBool>> {
+        Some(Arc::clone(&self.latency_changed))
     }
 
     fn parameter_count(&self) -> usize {
