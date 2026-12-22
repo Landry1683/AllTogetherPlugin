@@ -151,6 +151,15 @@ in a CLAP DAW (REAPER, Bitwig, etc.).
   hides the output grid and shrinks the node to its compact size; already-connected cables remain
   visible and end at the bottom edge of the node. Clicking `Outputs N ▸` (or the "Show outputs"
   context menu) reopens the grid to edit connections.
+- **Stereo outputs to the DAW**: right-click the `Output` (`Sortie`) node (or one of its audio
+  input ports) to open its menu and use `Add a stereo output` / `Remove the last stereo output`
+  (1 to 32 stereo outputs, saved with the patch, undoable). The host plugin always exposes 32
+  stereo output pairs (main stereo + 31 auxiliary stereo pairs = 64 channels) to the DAW; output
+  port 1 of the `Output` node feeds the main DAW output and ports 2..32 feed the auxiliary stereo
+  pairs in order. Unused pairs stay silent. In REAPER, open the plug-in pin connector (or use
+  "Build multichannel routing for output of selected FX") and raise the track channel count to
+  route the extra stereo pairs. Removing an output drops the cables connected to the removed
+  ports.
 - Cables are drawn in front of the nodes, with 60% opacity at rest and 100% when hovered or
   selected.
 - **Macro color palette**: 8 vivid hues (electric cyan, bright yellow/orange, neon green, hot pink,
@@ -163,8 +172,9 @@ in a CLAP DAW (REAPER, Bitwig, etc.).
   when the pointer leaves the menu frame. Gain and MIDI filtering are applied live on the audio
   thread (without recompilation), saved in the patch (v9 format) and undoable through history.
 - **Node overlap prevention**: moving a node automatically slides it to the nearest free location
-  instead of covering another node; adding a plugin or mixer and expanding an output grid apply the
-  same rule. Patches older than v4 whose nodes overlapped are automatically spread out on load.
+  instead of covering another node; adding a plugin or mixer, expanding an output grid and adding
+  stereo outputs to the `Output` node apply the same rule. Patches older than v4 whose nodes
+  overlapped are automatically spread out on load.
 - **Duplicate a node**: right-click a plugin, mixer or module node → `Duplicate Node (Ctrl+D)`, or
   press `Ctrl+D` on the selected node. The copy receives a unique name, is placed at the nearest
   free location and keeps all settings: live plugin state (new independent instance), mixer lanes

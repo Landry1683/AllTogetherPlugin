@@ -31,7 +31,7 @@ use host_core::graph::{
     sanitize_connection_gain, sanitize_midi_channel_filter, CompiledGraph, Connection,
     ConnectionGainControl, ConnectionMidiFilter, Graph, GraphError, GraphNode, GraphPluginNode,
     MixerControl, MixerLaneSettings, ModuleHostBinding, NodeId, NodeKind, PortRef, PortType,
-    INPUT_NODE_ID, MAX_LATENCY_SAMPLES, MIDI_BLOCK_CAPACITY, OUTPUT_NODE_ID,
+    INPUT_NODE_ID, MAX_LATENCY_SAMPLES, MAX_OUTPUT_PORTS, MIDI_BLOCK_CAPACITY, OUTPUT_NODE_ID,
 };
 use host_core::macros::{
     load_macro_value, store_macro_value, MacroAssignment, MacroAssignmentId, MacroCurve,
@@ -52,7 +52,8 @@ use host_core::{
 use crate::patch::{
     decode_blob, encode_blob, PersistedPatch, SavedConnection, SavedMacro, SavedMacroAssignment,
     SavedMacroCurve, SavedMixerLane, SavedMixerNode, SavedModule, SavedNode, SavedNodeKind,
-    SavedPatch, SavedPluginNode, SavedPortType, SavedSplitterRule, PATCH_FORMAT_VERSION,
+    SavedOutputNode, SavedPatch, SavedPluginNode, SavedPortType, SavedSplitterRule,
+    PATCH_FORMAT_VERSION,
 };
 
 /// Maximum number of audio buses (input or output) accepted on a hosted plugin layout.
@@ -1451,6 +1452,12 @@ pub enum LoaderCommand {
         node: NodeId,
         bypass: bool,
     },
+    /// Changes the number of stereo audio outputs of the Output node to the DAW (`1..=32`,
+    /// rebuilds the graph and is undoable). Connections to removed output ports are dropped.
+    SetOutputPorts {
+        node: NodeId,
+        ports: usize,
+    },
     /// Macro model edits (all undoable and persisted, compiled off the audio thread).
     AddMacro,
     RemoveMacro {
@@ -1706,6 +1713,12 @@ impl SlotShared {
         self.send(LoaderCommand::SetBypass { node, bypass });
     }
 
+    /// Asks the loader thread to set the number of stereo audio outputs of the Output node to
+    /// `ports` (`1..=32`, undoable). Connections to removed output ports are dropped.
+    pub fn request_set_output_ports(&self, node: NodeId, ports: usize) {
+        self.send(LoaderCommand::SetOutputPorts { node, ports });
+    }
+
     /// Adds a new macro at the end of the strip (undoable).
     pub fn request_add_macro(&self) {
         self.send(LoaderCommand::AddMacro);
@@ -1909,7 +1922,7 @@ fn canonical_builtin_node_name(name: &str, kind: &PlanKind) -> String {
     let (base, suffix) = split_copy_suffix(name.trim());
     match kind {
         PlanKind::Input => "Input".to_string(),
-        PlanKind::Output => "Output".to_string(),
+        PlanKind::Output { .. } => "Output".to_string(),
         PlanKind::Mixer { .. } => {
             let rest = base
                 .strip_prefix("Mixer")
@@ -2028,11 +2041,21 @@ fn layout_port_strip_height(count: usize) -> f32 {
     }
 }
 
+/// Card footprint (width, height) of the Output (Sortie) node with `ports` stereo audio outputs
+/// and its MIDI input, matching the port grid painted by the canvas.
+fn output_node_footprint(ports: usize) -> (f32, f32) {
+    let count = ports.clamp(1, MAX_OUTPUT_PORTS) + 1; // stereo audio inputs + MIDI input
+    let cols = layout_port_grid_columns(count);
+    let width = 170.0f32.max(cols as f32 * 112.0 + 20.0);
+    let height = 72.0 + layout_port_strip_height(count);
+    (width, height)
+}
+
 /// Mirrors the node-card size used by the canvas so loader-side placement can avoid overlaps.
 fn plan_node_footprint(node: &PlanNode) -> (f32, f32) {
     match &node.kind {
         PlanKind::Input => (356.0, 106.0),
-        PlanKind::Output => (244.0, 106.0),
+        PlanKind::Output { ports } => output_node_footprint(*ports),
         PlanKind::Mixer { lanes, .. } => (32.0 + *lanes as f32 * 58.0, 298.0),
         PlanKind::Plugin(plugin) => {
             let input_count = plugin.audio_inputs.len() + plugin.midi_inputs;
@@ -2142,7 +2165,10 @@ fn separate_plan_overlaps(plan: &mut GraphPlan) {
     for index in 0..plan.nodes.len() {
         // Keep the fixed Entrée/Sortie anchor cards where the user placed them and move the
         // added plugin/mixer cards away from them instead.
-        if matches!(plan.nodes[index].kind, PlanKind::Input | PlanKind::Output) {
+        if matches!(
+            plan.nodes[index].kind,
+            PlanKind::Input | PlanKind::Output { .. }
+        ) {
             continue;
         }
         let node_id = plan.nodes[index].id;
@@ -2342,7 +2368,8 @@ struct PlanNode {
 #[derive(Debug, Clone, PartialEq)]
 enum PlanKind {
     Input,
-    Output,
+    /// Output (Sortie) node with `ports` stereo audio outputs to the DAW (`1..=MAX_OUTPUT_PORTS`).
+    Output { ports: usize },
     Plugin(PluginPlan),
     Mixer { lanes: usize, settings: Vec<MixerLaneSettings> },
     Module(ModulePlan),
@@ -2391,7 +2418,7 @@ impl GraphPlan {
         plan.nodes.push(PlanNode {
             id: OUTPUT_NODE_ID,
             name: "Output".to_string(),
-            kind: PlanKind::Output,
+            kind: PlanKind::Output { ports: 1 },
             position: OUTPUT_NODE_POSITION,
             bypass: false,
         });
@@ -2417,7 +2444,7 @@ impl GraphPlan {
             .nodes
             .iter()
             .filter(|node| match node.kind {
-                PlanKind::Input | PlanKind::Output => false,
+                PlanKind::Input | PlanKind::Output { .. } => false,
                 PlanKind::Plugin(_) | PlanKind::Mixer { .. } | PlanKind::Module(_) => true,
             })
             .count();
@@ -2559,7 +2586,7 @@ impl GraphPlan {
             .map(|node| {
                 let kind = match node.kind {
                     PlanKind::Input => SavedNodeKind::Input,
-                    PlanKind::Output => SavedNodeKind::Output,
+                    PlanKind::Output { .. } => SavedNodeKind::Output,
                     PlanKind::Plugin(_) => SavedNodeKind::Plugin,
                     PlanKind::Mixer { .. } => SavedNodeKind::Mixer,
                     PlanKind::Module(_) => SavedNodeKind::Module,
@@ -2609,6 +2636,10 @@ impl GraphPlan {
                     PlanKind::Module(plan) => Some(plan.to_saved()),
                     _ => None,
                 };
+                let output = match &node.kind {
+                    PlanKind::Output { ports } => Some(SavedOutputNode { ports: *ports }),
+                    _ => None,
+                };
                 SavedNode {
                     id: node.id,
                     kind,
@@ -2618,6 +2649,7 @@ impl GraphPlan {
                     plugin,
                     mixer,
                     module,
+                    output,
                 }
             })
             .collect();
@@ -2818,14 +2850,24 @@ impl GraphPlan {
                     continue;
                 }
                 SavedNodeKind::Output => {
-                    if plan.nodes.iter().any(|node| matches!(node.kind, PlanKind::Output)) {
+                    if plan
+                        .nodes
+                        .iter()
+                        .any(|node| matches!(node.kind, PlanKind::Output { .. }))
+                    {
                         warnings.push(tr("Duplicate Output node ignored", "Nœud Sortie en double ignoré").to_string());
                         continue;
                     }
+                    let ports = saved_node
+                        .output
+                        .as_ref()
+                        .map(|output| output.ports)
+                        .unwrap_or(1)
+                        .clamp(1, MAX_OUTPUT_PORTS);
                     plan.nodes.push(PlanNode {
                         id: saved_node.id,
                         name: "Output".to_string(),
-                        kind: PlanKind::Output,
+                        kind: PlanKind::Output { ports },
                         position,
                         bypass: false,
                     });
@@ -3018,7 +3060,7 @@ impl GraphPlan {
             );
             warnings.push(tr("Input node missing from patch: added", "Nœud Entrée absent du patch : ajouté").to_string());
         }
-        if !plan.nodes.iter().any(|node| matches!(node.kind, PlanKind::Output)) {
+        if !plan.nodes.iter().any(|node| matches!(node.kind, PlanKind::Output { .. })) {
             let id = if !seen_ids.contains(&OUTPUT_NODE_ID) {
                 OUTPUT_NODE_ID
             } else {
@@ -3028,7 +3070,7 @@ impl GraphPlan {
             plan.nodes.push(PlanNode {
                 id,
                 name: "Output".to_string(),
-                kind: PlanKind::Output,
+                kind: PlanKind::Output { ports: 1 },
                 position: OUTPUT_NODE_POSITION,
                 bypass: false,
             });
@@ -3105,7 +3147,11 @@ fn same_audio_structure(a: &GraphPlan, b: &GraphPlan) -> bool {
             return false;
         }
         match (&left.kind, &right.kind) {
-            (PlanKind::Input, PlanKind::Input) | (PlanKind::Output, PlanKind::Output) => true,
+            (PlanKind::Input, PlanKind::Input) => true,
+            (
+                PlanKind::Output { ports: left },
+                PlanKind::Output { ports: right },
+            ) => left == right,
             (PlanKind::Module(left), PlanKind::Module(right)) => left.kind == right.kind,
             (PlanKind::Plugin(left), PlanKind::Plugin(right)) => {
                 left.path == right.path && left.missing == right.missing
@@ -3812,7 +3858,7 @@ impl Loader {
                         PlanKind::Input => {
                             return Err(tr("The Input node cannot be deleted", "Le nœud Entrée ne peut pas être supprimé").to_string())
                         }
-                        PlanKind::Output => {
+                        PlanKind::Output { .. } => {
                             return Err(tr("The Output node cannot be deleted", "Le nœud Sortie ne peut pas être supprimé").to_string())
                         }
                         PlanKind::Plugin(_) | PlanKind::Mixer { .. } | PlanKind::Module(_) => {}
@@ -4024,6 +4070,76 @@ impl Loader {
                     }
                 });
                 self.persist_plan();
+            }
+            LoaderCommand::SetOutputPorts { node, ports } => {
+                if ports == 0 || ports > MAX_OUTPUT_PORTS {
+                    self.report_error(tr_fmt!(
+                        "Invalid number of audio outputs to the DAW ({}, expected 1..={})",
+                        "Nombre de sorties audio vers le DAW invalide ({}, attendu 1..={})",
+                        ports,
+                        MAX_OUTPUT_PORTS
+                    ));
+                    return;
+                }
+                let Some(current_ports) = self
+                    .plan
+                    .nodes
+                    .iter()
+                    .find(|entry| entry.id == node)
+                    .and_then(|entry| match &entry.kind {
+                        PlanKind::Output { ports } => Some(*ports),
+                        _ => None,
+                    })
+                else {
+                    self.report_error(tr_fmt!(
+                        "Output node {} not found",
+                        "Nœud Sortie {} introuvable",
+                        node
+                    ));
+                    return;
+                };
+                if current_ports == ports {
+                    return;
+                }
+                self.pending_place_nodes.push(node);
+                let updated = self.mutate_plan_with_history(
+                    |plan| {
+                        let Some(plan_node) = plan.nodes.iter_mut().find(|entry| entry.id == node)
+                        else {
+                            return Err(tr_fmt!("Unknown node {}", "Nœud {} inconnu", node));
+                        };
+                        if let PlanKind::Output { ports: current } = &mut plan_node.kind {
+                            *current = ports;
+                        } else {
+                            return Err(tr(
+                                "This node is not the Output node",
+                                "Ce nœud n'est pas le nœud Sortie",
+                            )
+                            .to_string());
+                        }
+                        // Drop audio cables targeting output pairs that no longer exist.
+                        let removed: Vec<Connection> = plan
+                            .connections
+                            .iter()
+                            .copied()
+                            .filter(|connection| {
+                                connection.kind == PortType::Audio
+                                    && connection.to.node == node
+                                    && connection.to.port >= ports
+                            })
+                            .collect();
+                        plan.connections
+                            .retain(|connection| !removed.contains(connection));
+                        for connection in removed {
+                            plan.connection_gains.remove(&connection);
+                        }
+                        Ok(())
+                    },
+                    true,
+                );
+                if !updated {
+                    self.pending_place_nodes.retain(|id| *id != node);
+                }
             }
             LoaderCommand::SetBypass { node, bypass } => {
                 let Some(plan_node) = self.plan.node(node) else {
@@ -5464,7 +5580,11 @@ impl Loader {
         for plan_node in &self.plan.nodes {
             let node = match &plan_node.kind {
                 PlanKind::Input => GraphNode::input(plan_node.id, plan_node.name.clone()),
-                PlanKind::Output => GraphNode::output(plan_node.id, plan_node.name.clone()),
+                PlanKind::Output { ports } => GraphNode::output_with_ports(
+                    plan_node.id,
+                    plan_node.name.clone(),
+                    *ports,
+                ),
                 PlanKind::Mixer { lanes, settings } => {
                     let control = self
                         .mixer_controls
@@ -5632,7 +5752,7 @@ impl Loader {
                 .find(|meta| meta.node_id == plan_node.id);
             let kind = match plan_node.kind {
                 PlanKind::Input => NodeKind::Input,
-                PlanKind::Output => NodeKind::Output,
+                PlanKind::Output { .. } => NodeKind::Output,
                 PlanKind::Plugin(_) => NodeKind::Plugin,
                 PlanKind::Mixer { .. } => NodeKind::Mixer,
                 PlanKind::Module(_) => NodeKind::Module,
@@ -5654,6 +5774,24 @@ impl Loader {
             let plugin_id = meta
                 .map(|meta| meta.plugin_id.clone())
                 .or_else(|| missing.map(|meta| meta.plugin_id.clone()));
+            let output_input_names: Vec<String> = if kind == NodeKind::Output {
+                let ports = audio_inputs.len();
+                if ports <= 1 {
+                    vec!["Main".to_string()]
+                } else {
+                    (0..ports)
+                        .map(|index| {
+                            if index == 0 {
+                                "Main".to_string()
+                            } else {
+                                tr_fmt!("Out {}", "Sortie {}", index + 1)
+                            }
+                        })
+                        .collect()
+                }
+            } else {
+                Vec::new()
+            };
             nodes_status.push(NodeStatus {
                 id: plan_node.id,
                 name: localize_status_node_name(&plan_node.name, kind, module_kind_for_name),
@@ -5664,7 +5802,7 @@ impl Loader {
                     NodeKind::Plugin => meta
                         .map(|meta| meta.input_names.clone())
                         .unwrap_or_default(),
-                    NodeKind::Output => vec!["Main".to_string()],
+                    NodeKind::Output => output_input_names,
                     NodeKind::Module
                         if module_kind_for_name == Some(ModuleKind::MidSideSplitter) =>
                     {
@@ -6148,8 +6286,8 @@ impl PluginSlot {
         // Copy the dry DAW input into the preallocated scratch before the graph overwrites the
         // output buffers (the graph Input node reads `dry_scratch` followed by the sidechain
         // input channels).
-        let out_count = channels.len().min(dry_scratch.len());
-        for channel_index in 0..out_count {
+        let main_channels = channels.len().min(dry_scratch.len());
+        for channel_index in 0..main_channels {
             let Some(source) = channels[channel_index].get(..num_samples) else {
                 return;
             };
@@ -6189,7 +6327,7 @@ impl PluginSlot {
         }
         let processed = compiled.process_with_transport_and_macro_pool(
             &dry,
-            &mut channels[..out_count],
+            channels,
             midi_in_buf.as_slice(),
             midi_out_buf,
             num_samples,
@@ -6202,8 +6340,8 @@ impl PluginSlot {
         }
 
         if processed {
-            // Crossfade from the dry input to the graph output (5 ms ramp).
-            for channel_index in 0..out_count {
+            // Main DAW output: crossfade from the dry input to the graph output (5 ms ramp).
+            for channel_index in 0..main_channels {
                 let Some(out) = channels[channel_index].get_mut(..num_samples) else {
                     continue;
                 };
@@ -6223,11 +6361,35 @@ impl PluginSlot {
                     };
                 }
             }
+            // Additional stereo outputs to the DAW: no dry signal, only fade the graph output in
+            // from silence so graph swaps do not click.
+            for channel in channels.iter_mut().skip(main_channels) {
+                let Some(out) = channel.get_mut(..num_samples) else {
+                    continue;
+                };
+                for (sample_index, out_sample) in out.iter_mut().enumerate() {
+                    let gain = fade.gain_at(sample_index);
+                    let mixed = *out_sample * gain;
+                    *out_sample = if mixed.is_finite()
+                        && (mixed == 0.0 || mixed.abs() >= f32::MIN_POSITIVE)
+                    {
+                        mixed
+                    } else {
+                        0.0
+                    };
+                }
+            }
         } else {
-            // The graph could not process (too large or plugin failure): restore dry output.
-            for channel_index in 0..out_count {
+            // The graph could not process (too large or plugin failure): restore dry output on
+            // the main channels and silence the extra DAW outputs.
+            for channel_index in 0..main_channels {
                 if let Some(out) = channels[channel_index].get_mut(..num_samples) {
                     out.copy_from_slice(&dry_scratch[channel_index][..num_samples]);
+                }
+            }
+            for channel in channels.iter_mut().skip(main_channels) {
+                if let Some(out) = channel.get_mut(..num_samples) {
+                    out.fill(0.0);
                 }
             }
         }
@@ -6730,6 +6892,174 @@ mod tests {
     }
 
     #[test]
+    fn output_ports_add_and_remove_daw_outputs_and_are_undoable_and_persisted() {
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), noop_edit());
+        slot.activate(48_000.0, 64);
+        let graph = wait_graph(&slot, "default graph", |graph| graph.nodes.len() == 2);
+        let output_node = graph
+            .nodes
+            .iter()
+            .find(|node| node.id == OUTPUT_NODE_ID)
+            .expect("output node");
+        assert_eq!(output_node.audio_inputs, vec![2]);
+        assert_eq!(output_node.audio_input_names, vec!["Main".to_string()]);
+
+        // Increase to 2 stereo outputs: the Output node exposes a second stereo input port.
+        slot.shared().request_set_output_ports(OUTPUT_NODE_ID, 2);
+        let graph = wait_graph(&slot, "two outputs", |graph| {
+            graph
+                .nodes
+                .iter()
+                .find(|node| node.id == OUTPUT_NODE_ID)
+                .is_some_and(|node| node.audio_inputs == vec![2, 2])
+        });
+        let output_node = graph
+            .nodes
+            .iter()
+            .find(|node| node.id == OUTPUT_NODE_ID)
+            .expect("output node");
+        assert_eq!(
+            output_node.audio_input_names,
+            vec!["Main".to_string(), "Out 2".to_string()]
+        );
+        let saved = slot.persisted_patch().snapshot();
+        let saved_output = saved
+            .nodes
+            .iter()
+            .find(|node| node.kind == SavedNodeKind::Output)
+            .and_then(|node| node.output)
+            .expect("saved output ports");
+        assert_eq!(saved_output.ports, 2);
+
+        // Route the dry input to the second DAW stereo pair only: channels 1/2 stay silent.
+        slot.shared().request_disconnect(
+            PortRef {
+                node: INPUT_NODE_ID,
+                port: 0,
+            },
+            PortRef {
+                node: OUTPUT_NODE_ID,
+                port: 0,
+            },
+            PortType::Audio,
+        );
+        slot.shared().request_connect(
+            PortRef {
+                node: INPUT_NODE_ID,
+                port: 0,
+            },
+            PortRef {
+                node: OUTPUT_NODE_ID,
+                port: 1,
+            },
+            PortType::Audio,
+        );
+        let _ = wait_graph(&slot, "input routed to second output", |graph| {
+            graph.connections.len() == 1
+                && graph.connections[0].to.node == OUTPUT_NODE_ID
+                && graph.connections[0].to.port == 1
+        });
+
+        let host_values = host_values_from(&host_params);
+        let process_four = |slot: &mut PluginSlot| -> (f32, f32, f32, f32) {
+            let mut result = (0.0, 0.0, 0.0, 0.0);
+            for _ in 0..20 {
+                let mut ch0 = vec![0.25f32; 64];
+                let mut ch1 = vec![-0.5f32; 64];
+                let mut ch2 = vec![0.0f32; 64];
+                let mut ch3 = vec![0.0f32; 64];
+                {
+                    let mut channels: [&mut [f32]; 4] =
+                        [&mut ch0, &mut ch1, &mut ch2, &mut ch3];
+                    let channels_slice: &mut [&mut [f32]] = &mut channels;
+                    slot.process_block(channels_slice, 64, &host_values);
+                }
+                result = (ch0[0], ch1[0], ch2[0], ch3[0]);
+            }
+            result
+        };
+        let (out0, out1, out2, out3) = process_four(&mut slot);
+        assert!(out0.abs() < 1e-5 && out1.abs() < 1e-5, "{out0} {out1}");
+        assert!(
+            (out2 - 0.25).abs() < 1e-5 && (out3 + 0.5).abs() < 1e-5,
+            "second DAW pair should receive the dry input: {out2} {out3}"
+        );
+
+        // Removing the second output drops the cable targeting it and leaves that pair silent.
+        slot.shared().request_set_output_ports(OUTPUT_NODE_ID, 1);
+        let graph = wait_graph(&slot, "one output again", |graph| {
+            graph
+                .nodes
+                .iter()
+                .find(|node| node.id == OUTPUT_NODE_ID)
+                .is_some_and(|node| node.audio_inputs == vec![2])
+                && graph.connections.is_empty()
+        });
+        assert!(graph.connections.is_empty());
+        let (out0, out1, out2, out3) = process_four(&mut slot);
+        assert!(out0.abs() < 1e-5 && out1.abs() < 1e-5);
+        assert!(out2.abs() < 1e-5 && out3.abs() < 1e-5);
+
+        // Undo restores both the port and the dropped connection.
+        slot.shared().request_undo();
+        let _ = wait_graph(&slot, "two outputs restored", |graph| {
+            graph
+                .nodes
+                .iter()
+                .find(|node| node.id == OUTPUT_NODE_ID)
+                .is_some_and(|node| node.audio_inputs == vec![2, 2])
+                && graph.connections.len() == 1
+                && graph.connections[0].to.port == 1
+        });
+        let (_, _, out2, out3) = process_four(&mut slot);
+        assert!(
+            (out2 - 0.25).abs() < 1e-5 && (out3 + 0.5).abs() < 1e-5,
+            "undo should restore routing to the second output: {out2} {out3}"
+        );
+
+        // The limit is 32 stereo outputs; a 33rd request is rejected.
+        slot.shared()
+            .request_set_output_ports(OUTPUT_NODE_ID, MAX_OUTPUT_PORTS);
+        let graph = wait_graph(&slot, "32 stereo outputs", |graph| {
+            graph
+                .nodes
+                .iter()
+                .find(|node| node.id == OUTPUT_NODE_ID)
+                .is_some_and(|node| node.audio_inputs.len() == MAX_OUTPUT_PORTS)
+        });
+        let output_node = graph
+            .nodes
+            .iter()
+            .find(|node| node.id == OUTPUT_NODE_ID)
+            .expect("output node");
+        assert_eq!(output_node.audio_inputs.len(), MAX_OUTPUT_PORTS);
+        assert_eq!(output_node.audio_input_names.len(), MAX_OUTPUT_PORTS);
+        assert_eq!(output_node.audio_input_names[31], "Out 32");
+        slot.shared()
+            .request_set_output_ports(OUTPUT_NODE_ID, MAX_OUTPUT_PORTS + 1);
+        assert!(wait_until(
+            || slot.shared().status().error.is_some(),
+            Duration::from_secs(5)
+        ));
+        let status = slot.shared().status();
+        assert!(status
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("Invalid number of audio outputs")));
+        assert_eq!(
+            status
+                .graph
+                .as_ref()
+                .and_then(|graph| graph.nodes.iter().find(|node| node.id == OUTPUT_NODE_ID))
+                .map(|node| node.audio_inputs.len()),
+            Some(MAX_OUTPUT_PORTS)
+        );
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
     fn connection_gain_updates_live_is_persisted_and_undoable() {
         let host_params = Arc::new(HostParamState::new());
         let mut slot = PluginSlot::new(Arc::clone(&host_params), noop_edit());
@@ -6970,6 +7300,7 @@ mod tests {
                     splitter_rest_enabled: false,
                     sequencer_steps: Vec::new(),
                 }),
+                output: None,
             }];
             let (plan, _) = GraphPlan::from_saved_patch(&saved);
             let module = plan
@@ -7008,6 +7339,7 @@ mod tests {
                 splitter_rest_enabled: false,
                 sequencer_steps: Vec::new(),
             }),
+            output: None,
         }];
         let (plan, _) = GraphPlan::from_saved_patch(&saved);
         let module = plan
@@ -7046,6 +7378,7 @@ mod tests {
                         splitter_rest_enabled: false,
                         sequencer_steps: Vec::new(),
                     }),
+                    output: None,
                 }];
                 let (plan, _) = GraphPlan::from_saved_patch(&saved);
                 let module = plan
@@ -7092,6 +7425,7 @@ mod tests {
                     splitter_rest_enabled: false,
                     sequencer_steps: Vec::new(),
                 }),
+                output: None,
             }];
             let (plan, _) = GraphPlan::from_saved_patch(&saved);
             let module = plan
@@ -7151,6 +7485,7 @@ mod tests {
             }),
             mixer: None,
             module: None,
+            output: None,
         });
         let (separated, _) = GraphPlan::from_saved_patch(&old);
         let plugin = separated.node(3).expect("plugin node");
@@ -10234,6 +10569,7 @@ mod tests {
                 splitter_rest_enabled: false,
                 sequencer_steps: Vec::new(),
             }),
+            output: None,
         });
         let (legacy_plan, warnings) = GraphPlan::from_saved_patch(&legacy);
         assert!(warnings.is_empty(), "legacy utility warnings: {warnings:?}");
@@ -10278,6 +10614,7 @@ mod tests {
                 splitter_rest_enabled: false,
                 sequencer_steps: steps.clone(),
             }),
+            output: None,
         });
         current.macro_assignments = vec![SavedMacroAssignment {
             id: 7,
@@ -10305,7 +10642,7 @@ mod tests {
         assert_eq!(plan.macro_assignments.len(), 1);
         assert_eq!(plan.macro_assignments[0].macro_id, midi_cc_source_id(74));
         let resaved = plan.to_saved_patch();
-        assert_eq!(resaved.version, 11);
+        assert_eq!(resaved.version, PATCH_FORMAT_VERSION);
         let resaved_module = resaved
             .nodes
             .iter()

@@ -40,6 +40,9 @@ pub const MAX_NODE_PORTS: usize = 64;
 pub const MAX_PORT_CHANNELS: usize = 16;
 /// Channel count of the `Input` and `Output` host ports.
 pub const HOST_CHANNELS: usize = 2;
+/// Maximum number of stereo audio outputs from the `Output` node to the DAW (32 stereo pairs =
+/// 64 channels, matching the 64 track channels supported by REAPER).
+pub const MAX_OUTPUT_PORTS: usize = 32;
 /// Maximum latency accepted from a single hosted plugin (samples). Bounds the memory allocated
 /// for graph compensation delay lines if a plugin reports an absurd value.
 pub const MAX_LATENCY_SAMPLES: u32 = 1 << 20;
@@ -456,11 +459,19 @@ impl GraphNode {
     /// The `Output` (Sortie) node: one stereo audio input port sent to the DAW output and one
     /// MIDI input port sent back to the DAW.
     pub fn output(id: NodeId, name: impl Into<String>) -> Self {
+        Self::output_with_ports(id, name, 1)
+    }
+
+    /// The `Output` (Sortie) node with `ports` stereo audio input ports: port `i` is sent to the
+    /// `i`-th stereo output pair of the host plugin towards the DAW. Clamped to
+    /// `1..=MAX_OUTPUT_PORTS`.
+    pub fn output_with_ports(id: NodeId, name: impl Into<String>, ports: usize) -> Self {
+        let ports = ports.clamp(1, MAX_OUTPUT_PORTS);
         Self {
             id,
             name: name.into(),
             kind: NodeKind::Output,
-            audio_inputs: vec![HOST_CHANNELS],
+            audio_inputs: vec![HOST_CHANNELS; ports],
             audio_outputs: Vec::new(),
             midi_inputs: 1,
             midi_outputs: 0,
@@ -1124,6 +1135,22 @@ impl Graph {
                         return Err(invalid(tr(
                             "the Output node only has audio inputs",
                             "le nœud Sortie a seulement des entrées audio",
+                        )));
+                    }
+                    if node.audio_inputs.len() > MAX_OUTPUT_PORTS {
+                        return Err(invalid(tr(
+                            "too many stereo audio outputs to the DAW (maximum 32)",
+                            "trop de sorties audio stéréo vers le DAW (32 maximum)",
+                        )));
+                    }
+                    if node
+                        .audio_inputs
+                        .iter()
+                        .any(|&channels| channels != HOST_CHANNELS)
+                    {
+                        return Err(invalid(tr(
+                            "the Output node only accepts stereo audio outputs",
+                            "le nœud Sortie n'accepte que des sorties audio stéréo",
                         )));
                     }
                 }
@@ -1923,6 +1950,9 @@ impl CompiledGraph {
                     }
                 }
                 CompiledKind::Output => {
+                    // Output ports are stereo pairs stored consecutively: port 0 (channels 0..2)
+                    // feeds the main DAW output, port i (channels 2i..2i+2) feeds the i-th stereo
+                    // output pair of the host plugin. Channels past the declared ports are zeroed.
                     let inputs = &input_buffers[in_start..in_start + in_count];
                     for (channel_index, target) in output.iter_mut().enumerate() {
                         let Some(destination) = target.get_mut(..n) else {
@@ -2746,6 +2776,64 @@ mod tests {
         let (first, last) = run_block(&mut compiled, 8, 0.25);
         assert_eq!(first, [0.5, 1.0]);
         assert_eq!(last, [0.5, 1.0]);
+    }
+
+    #[test]
+    fn output_node_routes_each_stereo_port_to_its_daw_output_pair() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut graph = Graph::new();
+        graph.add_node(GraphNode::input(1, "Entr�e")).unwrap();
+        graph
+            .add_node(GraphNode::output_with_ports(2, "Sortie", 3))
+            .unwrap();
+        graph
+            .add_node(GraphNode::plugin(3, "A", vec![2], vec![2]))
+            .unwrap();
+        // Port 0 passes the dry input through, port 1 is left unconnected (silent) and port 2
+        // receives plugin A (x2).
+        for (from, to, to_port) in [(1, 2, 0), (1, 3, 0), (3, 2, 2)] {
+            graph
+                .connect(
+                    PortRef { node: from, port: 0 },
+                    PortRef {
+                        node: to,
+                        port: to_port,
+                    },
+                    PortType::Audio,
+                )
+                .unwrap();
+        }
+        let mut processors = HashMap::new();
+        processors.insert(3u32, make_processor(3, 2.0, &log));
+        let mut compiled = graph.compile(16, &mut processors).expect("compile 3 outputs");
+        let block = 8;
+        let in_l = vec![0.25f32; block];
+        let in_r = vec![-0.5f32; block];
+        let dry: [&[f32]; 2] = [&in_l, &in_r];
+        let mut out: Vec<Vec<f32>> = (0..6).map(|_| vec![0.0f32; block]).collect();
+        let mut output: Vec<&mut [f32]> = out.iter_mut().map(Vec::as_mut_slice).collect();
+        let mut midi_out = Vec::new();
+        assert!(compiled.process(&dry, &mut output, &[], &mut midi_out, block, &[]));
+        assert!(out[0].iter().all(|&sample| (sample - 0.25).abs() < 1e-6));
+        assert!(out[1].iter().all(|&sample| (sample + 0.5).abs() < 1e-6));
+        assert!(out[2].iter().all(|&sample| sample == 0.0));
+        assert!(out[3].iter().all(|&sample| sample == 0.0));
+        assert!(out[4].iter().all(|&sample| (sample - 0.5).abs() < 1e-6));
+        assert!(out[5].iter().all(|&sample| (sample + 1.0).abs() < 1e-6));
+
+        // A 33rd output port is refused by graph validation (`output_with_ports` clamps, so
+        // build the invalid node explicitly).
+        let mut invalid = GraphNode::output_with_ports(2, "Sortie", MAX_OUTPUT_PORTS);
+        invalid.audio_inputs.push(HOST_CHANNELS);
+        let mut invalid_graph = Graph::new();
+        invalid_graph
+            .add_node(GraphNode::input(1, "Entr�e"))
+            .unwrap();
+        invalid_graph.add_node(invalid).unwrap();
+        assert!(matches!(
+            invalid_graph.compile(16, &mut HashMap::new()),
+            Err(GraphError::InvalidNode { .. })
+        ));
     }
 
     #[test]

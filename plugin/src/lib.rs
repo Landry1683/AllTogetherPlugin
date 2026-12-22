@@ -454,6 +454,53 @@ impl Editor for GuiContextCaptureEditor {
     }
 }
 
+/// Number of stereo audio outputs exposed by the host plugin to the DAW: one main stereo pair
+/// plus 31 auxiliary stereo pairs (32 stereo outputs = 64 channels, the maximum supported by the
+/// Output/Sortie node and by REAPER's 64 track channels).
+const DAW_STEREO_OUTPUTS: usize = host_core::graph::MAX_OUTPUT_PORTS;
+const DAW_AUX_OUTPUT_COUNT: usize = DAW_STEREO_OUTPUTS - 1;
+const DAW_OUTPUT_CHANNELS: usize = DAW_STEREO_OUTPUTS * 2;
+
+/// Auxiliary stereo output buses beyond the main output pair, always exposed to the DAW so the
+/// Output node can enable up to 32 stereo outputs without renegotiating the bus layout.
+static DAW_AUX_OUTPUT_PORTS: [NonZeroU32; DAW_AUX_OUTPUT_COUNT] =
+    [new_nonzero_u32(2); DAW_AUX_OUTPUT_COUNT];
+
+/// Display names of the auxiliary stereo output buses ("Output 2" .. "Output 32").
+static DAW_AUX_OUTPUT_NAMES: [&str; DAW_AUX_OUTPUT_COUNT] = [
+    "Output 2",
+    "Output 3",
+    "Output 4",
+    "Output 5",
+    "Output 6",
+    "Output 7",
+    "Output 8",
+    "Output 9",
+    "Output 10",
+    "Output 11",
+    "Output 12",
+    "Output 13",
+    "Output 14",
+    "Output 15",
+    "Output 16",
+    "Output 17",
+    "Output 18",
+    "Output 19",
+    "Output 20",
+    "Output 21",
+    "Output 22",
+    "Output 23",
+    "Output 24",
+    "Output 25",
+    "Output 26",
+    "Output 27",
+    "Output 28",
+    "Output 29",
+    "Output 30",
+    "Output 31",
+    "Output 32",
+];
+
 impl<V: TogetherVariant> Plugin for AllTogetherPlugin<V> {
     const NAME: &'static str = V::NAME;
     const VENDOR: &'static str = "Together";
@@ -468,14 +515,16 @@ impl<V: TogetherVariant> Plugin for AllTogetherPlugin<V> {
         // One stereo auxiliary (sidechain) input bus so the DAW can route another track into the
         // graph's Input node sidechain output port.
         aux_input_ports: &[new_nonzero_u32(2)],
-        aux_output_ports: &[],
+        // Main stereo output + 31 auxiliary stereo outputs: the Output/Sortie node selects how
+        // many of these 32 stereo pairs actually carry audio from the graph.
+        aux_output_ports: &DAW_AUX_OUTPUT_PORTS,
         names: PortNames {
             layout: None,
             // Let nih-plug generate the main port names ("Input"/"Output"); only name the aux bus.
             main_input: None,
             main_output: None,
             aux_inputs: &["Sidechain"],
-            aux_outputs: &[],
+            aux_outputs: &DAW_AUX_OUTPUT_NAMES,
         },
     }];
 
@@ -629,8 +678,9 @@ impl<V: TogetherVariant> Plugin for AllTogetherPlugin<V> {
             }
             // Copy the DAW auxiliary (sidechain) input channels without allocating. The graph
             // Input node exposes them on its "Sidechain" output port.
+            let AuxiliaryBuffers { inputs, outputs } = aux;
             let mut sidechain_channels: [&[f32]; 2] = [&[], &[]];
-            if let Some(aux_input) = aux.inputs.first() {
+            if let Some(aux_input) = inputs.first() {
                 for (slot, channel) in sidechain_channels
                     .iter_mut()
                     .zip(aux_input.as_slice_immutable().iter())
@@ -639,11 +689,42 @@ impl<V: TogetherVariant> Plugin for AllTogetherPlugin<V> {
                     *slot = &channel[..len];
                 }
             }
+            // Gather every DAW output channel without allocating: the main stereo pair first,
+            // then each auxiliary stereo output bus in order. This matches the Output node's
+            // stereo ports (port 0 = main output, port i = auxiliary output i).
+            let mut output_slots: [std::mem::MaybeUninit<&mut [f32]>; DAW_OUTPUT_CHANNELS] =
+                std::array::from_fn(|_| std::mem::MaybeUninit::uninit());
+            let mut output_channel_count = 0usize;
+            for channel in buffer.as_slice().iter_mut() {
+                if output_channel_count >= DAW_OUTPUT_CHANNELS {
+                    break;
+                }
+                output_slots[output_channel_count].write(&mut **channel);
+                output_channel_count += 1;
+            }
+            for aux_output in outputs.iter_mut() {
+                for channel in aux_output.as_slice().iter_mut() {
+                    if output_channel_count >= DAW_OUTPUT_CHANNELS {
+                        break;
+                    }
+                    output_slots[output_channel_count].write(&mut **channel);
+                    output_channel_count += 1;
+                }
+            }
+            // SAFETY: every element of `output_slots[..output_channel_count]` was written exactly
+            // once in the loops above, `MaybeUninit<T>` has the same layout as `T`, and each
+            // gathered slice points to a distinct host output channel valid for this process call.
+            let output_channels: &mut [&mut [f32]] = unsafe {
+                std::slice::from_raw_parts_mut(
+                    output_slots.as_mut_ptr().cast::<&mut [f32]>(),
+                    output_channel_count,
+                )
+            };
             // The DAW macro pool parameters already forward their values to the macro atomics
             // through lock-free callbacks (`MacroPoolRouter`), so the audio thread only reads
             // atomics inside the graph (no extra array copy or lock).
             self.slot.process_block_with_transport_and_sidechain(
-                buffer.as_slice(),
+                output_channels,
                 &sidechain_channels,
                 num_samples,
                 &host_values,

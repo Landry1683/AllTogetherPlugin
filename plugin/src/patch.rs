@@ -41,7 +41,9 @@ use crate::slot::{HostParamState, LoaderCommand, SlotShared, EXPOSED_PARAMETER_C
 /// Utility module (independent phase L/R, channel mode, width, bass mono, DC) and allows MIDI CC
 /// modulation sources in the matrix (encoded in `macro_id` with the MIDI-CC source tag). Older
 /// Utility state migrates its single phase-invert flag to both channels.
-pub const PATCH_FORMAT_VERSION: u32 = 11;
+/// Version 12 adds the number of stereo audio outputs of the Output node (`output` payload on
+/// output nodes, 1..=32, absent = 1).
+pub const PATCH_FORMAT_VERSION: u32 = 12;
 
 /// Complete saved patch: title, nodes, connections, macros and internal bookkeeping.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -160,6 +162,21 @@ pub struct SavedNode {
     /// Present when `kind == Module`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub module: Option<SavedModule>,
+    /// Present when `kind == Output`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<SavedOutputNode>,
+}
+
+/// Saved Output (Sortie) node payload: number of stereo audio outputs sent to the DAW.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedOutputNode {
+    /// Number of stereo audio outputs to the DAW (`1..=32`, default 1 for older patches).
+    #[serde(default = "default_output_ports")]
+    pub ports: usize,
+}
+
+fn default_output_ports() -> usize {
+    1
 }
 
 /// Saved built-in module node payload: module kind, normalized parameters and module-specific
@@ -447,6 +464,18 @@ mod tests {
                     plugin: None,
                     mixer: None,
                     module: None,
+                    output: None,
+                },
+                SavedNode {
+                    id: 2,
+                    kind: SavedNodeKind::Output,
+                    name: "Sortie".to_string(),
+                    position: [110.0, 520.0],
+                    bypass: false,
+                    plugin: None,
+                    mixer: None,
+                    module: None,
+                    output: Some(SavedOutputNode { ports: 4 }),
                 },
                 SavedNode {
                     id: 3,
@@ -466,6 +495,7 @@ mod tests {
                     }),
                     mixer: None,
                     module: None,
+                    output: None,
                 },
                 SavedNode {
                     id: 4,
@@ -492,6 +522,7 @@ mod tests {
                         ],
                     }),
                     module: None,
+                    output: None,
                 },
                 SavedNode {
                     id: 5,
@@ -509,6 +540,7 @@ mod tests {
                         splitter_rest_enabled: false,
                         sequencer_steps: Vec::new(),
                     }),
+                    output: None,
                 },
             ],
             connections: vec![
@@ -558,12 +590,18 @@ mod tests {
             "version field missing: {json}"
         );
         assert!(json.contains("\"module\""), "module payload missing: {json}");
+        assert!(
+            json.contains("\"output\":{\"ports\":4}"),
+            "output ports missing: {json}"
+        );
         assert!(json.contains("\"midi_channel\":3"), "MIDI channel filter missing: {json}");
         assert!(json.contains("\"host_params_values\""), "host values missing: {json}");
         assert!(json.contains("\"macro_assignments\""), "macro assignments missing: {json}");
-        let encoded = patch.nodes[1]
-            .plugin
-            .as_ref()
+        let encoded = patch
+            .nodes
+            .iter()
+            .find(|node| node.kind == SavedNodeKind::Plugin)
+            .and_then(|node| node.plugin.as_ref())
             .and_then(|plugin| plugin.state.as_deref())
             .expect("encoded state");
         assert_eq!(decode_blob(encoded).expect("decode blob"), blob);

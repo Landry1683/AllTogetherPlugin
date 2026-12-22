@@ -21,7 +21,7 @@ use crate::egui::{
 };
 use host_core::graph::{
     sanitize_midi_channel_filter, Connection, NodeId, NodeKind, PortRef, PortType,
-    MIDI_CHANNEL_COUNT,
+    MAX_OUTPUT_PORTS, MIDI_CHANNEL_COUNT,
 };
 use host_core::i18n::{language, set_language, tr, Language};
 use host_core::tr_fmt;
@@ -3945,9 +3945,15 @@ fn paint_node(
                 0.0
             };
             let subtitle = if layout.kind == NodeKind::Input {
-                tr("Audio + MIDI from DAW", "Audio + MIDI du DAW")
+                tr("Audio + MIDI from DAW", "Audio + MIDI du DAW").to_string()
+            } else if node.audio_inputs.len() > 1 {
+                tr_fmt!(
+                    "To DAW - {} stereo outputs",
+                    "Vers le DAW - {} sorties stéréo",
+                    node.audio_inputs.len()
+                )
             } else {
-                tr("To DAW", "Vers le DAW")
+                tr("To DAW", "Vers le DAW").to_string()
             };
             painter.text(
                 pos2(
@@ -7933,6 +7939,13 @@ fn handle_canvas_input(
                     | Hit::MixerFader { node: id, .. }
                     | Hit::MixerButton { node: id, .. }
                     | Hit::ModuleWidget { node: id } => MenuTarget::Node(id),
+                    Hit::Port(origin)
+                        if graph.nodes.iter().any(|node| {
+                            node.id == origin.node && node.kind == NodeKind::Output
+                        }) =>
+                    {
+                        MenuTarget::Node(origin.node)
+                    }
                     Hit::Cable(connection) => MenuTarget::Connection(connection),
                     _ => MenuTarget::Canvas,
                 };
@@ -8054,6 +8067,52 @@ fn show_context_menu(
                         if let Some(node) = graph.nodes.iter().find(|node| node.id == id) {
                             ui.label(egui::RichText::new(&node.name).strong());
                             ui.separator();
+                            if node.kind == NodeKind::Output {
+                                let count = node.audio_inputs.len().clamp(1, MAX_OUTPUT_PORTS);
+                                ui.set_min_width(260.0);
+                                ui.label(
+                                    egui::RichText::new(tr(
+                                        "Audio outputs to the DAW",
+                                        "Sorties audio vers le DAW",
+                                    ))
+                                    .strong(),
+                                );
+                                ui.label(tr_fmt!(
+                                    "{} / {} stereo outputs",
+                                    "{} / {} sorties stéréo",
+                                    count,
+                                    MAX_OUTPUT_PORTS
+                                ));
+                                if ui
+                                    .add_enabled(
+                                        count < MAX_OUTPUT_PORTS,
+                                        egui::Button::new(tr(
+                                            "Add a stereo output",
+                                            "Ajouter une sortie stéréo",
+                                        )),
+                                    )
+                                    .clicked()
+                                {
+                                    shared.request_set_output_ports(id, count + 1);
+                                }
+                                if ui
+                                    .add_enabled(
+                                        count > 1,
+                                        egui::Button::new(tr(
+                                            "Remove the last stereo output",
+                                            "Retirer la dernière sortie stéréo",
+                                        )),
+                                    )
+                                    .clicked()
+                                {
+                                    shared.request_set_output_ports(id, count - 1);
+                                }
+                                ui.small(tr(
+                                    "Each output is a stereo pair sent to the DAW (64 channels max).",
+                                    "Chaque sortie est une paire stéréo envoyée au DAW (64 canaux max).",
+                                ));
+                                ui.separator();
+                            }
                             if node.kind == NodeKind::Plugin {
                                 if node.missing {
                                     ui.label(
@@ -17266,6 +17325,130 @@ mod tests {
         assert!(state.canvas.menu.is_some());
         assert!(state.canvas.menu_rect.is_some());
         assert!((control.get() - 1.0).abs() < 1e-6);
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn right_clicking_the_output_node_offers_to_add_and_remove_daw_outputs() {
+        let output_id = host_core::graph::OUTPUT_NODE_ID;
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let graph = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        let mut status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        let geometry = state.canvas_geometry.expect("geometry");
+        let layouts = build_layouts(&state.canvas, status.graph.as_ref().unwrap());
+        let ports: Vec<PortLayout> = layouts
+            .iter()
+            .flat_map(|layout| layout.ports.iter().cloned())
+            .collect();
+        let output_port = to_screen(
+            geometry.origin,
+            geometry.view,
+            find_port_center(&ports, output_id, 0, false, PortType::Audio)
+                .expect("output audio input port"),
+        );
+        // Right-clicking the Output node's audio port opens its node menu.
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![
+                egui::Event::PointerMoved(output_port),
+                pointer_button_event(output_port, PointerButton::Secondary, true),
+            ],
+        );
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![pointer_button_event(
+                output_port,
+                PointerButton::Secondary,
+                false,
+            )],
+        );
+        assert!(matches!(
+            state.canvas.menu.map(|menu| menu.target),
+            Some(MenuTarget::Node(id)) if id == output_id
+        ));
+
+        let menu_output = headless_canvas_frame_output(&ctx, &mut state, &shared, &status, Vec::new());
+        let add_pos = ["Add a stereo output", "Ajouter une sortie stéréo"]
+            .into_iter()
+            .find_map(|label| rendered_text_center(&menu_output, label))
+            .expect("add stereo output button");
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![
+                egui::Event::PointerMoved(add_pos),
+                pointer_button_event(add_pos, PointerButton::Primary, true),
+            ],
+        );
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![pointer_button_event(add_pos, PointerButton::Primary, false)],
+        );
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .find(|node| node.id == output_id)
+                .is_some_and(|node| node.audio_inputs == vec![2, 2])
+        });
+        status.graph = Some(graph);
+        let menu_output = headless_canvas_frame_output(&ctx, &mut state, &shared, &status, Vec::new());
+        let remove_pos = ["Remove the last stereo output", "Retirer la dernière sortie stéréo"]
+            .into_iter()
+            .find_map(|label| rendered_text_center(&menu_output, label))
+            .expect("remove stereo output button");
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![
+                egui::Event::PointerMoved(remove_pos),
+                pointer_button_event(remove_pos, PointerButton::Primary, true),
+            ],
+        );
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![pointer_button_event(
+                remove_pos,
+                PointerButton::Primary,
+                false,
+            )],
+        );
+        let _ = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .find(|node| node.id == output_id)
+                .is_some_and(|node| node.audio_inputs == vec![2])
+        });
         slot.deactivate();
         drop(slot);
     }
