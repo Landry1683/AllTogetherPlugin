@@ -4142,9 +4142,9 @@ impl BuiltinModule for UtilityModule {
             if channel_mode == 0 || channel_mode == 3 {
                 let mid = (left + right) * 0.5;
                 let side = (left - right) * 0.5;
-                let mid_gain = if width <= 1.0 { 1.0 } else { (2.0 - width).max(0.0) };
-                left = mid * mid_gain + side * width;
-                right = mid * mid_gain - side * width;
+                // Classic mid/side width: the mid stays untouched and only the side is scaled.
+                left = mid + side * width;
+                right = mid - side * width;
             }
             if mono {
                 let summed = (left + right) * 0.5;
@@ -6836,13 +6836,19 @@ mod tests {
             assert!((r[63] - expected_r).abs() < 1e-5, "mode {mode} R {}", r[63]);
         }
         params[6] = 0.0; // back to Stereo
-        // Width 0 % collapses to mono, 200 % keeps only the side signal (opposite phase).
+        // Width 0 % collapses to mono, 200 % doubles the side signal while keeping the mid level.
         params[7] = 0.0;
         let (l, r) = run(&mut utility, &params, &left, &right);
         assert!((l[63] - 0.25).abs() < 1e-5 && (r[63] - 0.25).abs() < 1e-5);
         params[7] = 1.0;
         let (l, r) = run(&mut utility, &params, &left, &right);
-        assert!((l[63] - 1.5).abs() < 1e-5 && (r[63] + 1.5).abs() < 1e-5);
+        assert!((l[63] - 1.75).abs() < 1e-5 && (r[63] + 1.25).abs() < 1e-5);
+        params[7] = 0.75; // 150 %: widened stereo, mid level preserved
+        let (l, r) = run(&mut utility, &params, &left, &right);
+        let mid = 0.25f32;
+        let side = 0.75f32;
+        assert!((l[63] - (mid + side * 1.5)).abs() < 1e-5, "width 150% L {}", l[63]);
+        assert!((r[63] - (mid - side * 1.5)).abs() < 1e-5, "width 150% R {}", r[63]);
         params[7] = 0.5; // 100 %
         // Mono button sums both channels.
         params[3] = 1.0;
