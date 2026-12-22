@@ -8699,7 +8699,10 @@ fn draw_canvas_inner(
                     .max_rect(content_screen)
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
-            module_ui.set_clip_rect(content_screen);
+            // Intersect with the canvas clip rect (not just the node content): a module card
+            // scrolled or panned partly outside the canvas must not paint its controls over the
+            // side panels (plugin browser, parameters, etc.).
+            module_ui.set_clip_rect(content_screen.intersect(widgets_ui.clip_rect()));
             {
                 let style = module_ui.style_mut();
                 for font_id in style.text_styles.values_mut() {
@@ -15308,6 +15311,22 @@ mod tests {
             .find_map(|clipped| find_shape(&clipped.shape, label))
     }
 
+    /// Clip rectangle applied to the first rendered text shape matching `label`.
+    fn rendered_text_clip_rect(output: &egui::FullOutput, label: &str) -> Option<Rect> {
+        fn contains(shape: &egui::Shape, label: &str) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text.galley.text() == label,
+                egui::Shape::Vec(children) => children.iter().any(|child| contains(child, label)),
+                _ => false,
+            }
+        }
+        output
+            .shapes
+            .iter()
+            .find(|clipped| contains(&clipped.shape, label))
+            .map(|clipped| clipped.clip_rect)
+    }
+
     fn headless_scanner_frame(
         ctx: &egui::Context,
         state: &mut UiState,
@@ -21903,6 +21922,54 @@ mod tests {
         assert!(
             utility_control.parameter(3) >= 0.5,
             "phase L toggle should react at zoom {zoom}"
+        );
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn module_widgets_are_clipped_to_the_canvas_when_the_card_scrolls_off_screen() {
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        shared.request_add_module_at(ModuleKind::Utility, Some((400.0, 200.0)));
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.module_kind == Some(ModuleKind::Utility))
+        });
+        let utility = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Utility))
+            .expect("Utility node")
+            .clone();
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        state.canvas.zoom = 1.0;
+        // Scroll the card 40 px past the left edge of the canvas: its left column controls would
+        // otherwise paint over the plugin browser side panel.
+        state.canvas.pan = vec2(-utility.position.0 - 40.0, 80.0 - utility.position.1);
+        let output = headless_canvas_frame_output(&ctx, &mut state, &shared, &status, Vec::new());
+        let clip = rendered_text_clip_rect(&output, "Mono")
+            .expect("the visible part of the Mono toggle should still be rendered");
+        let canvas = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0));
+        assert!(
+            clip.min.x >= canvas.min.x - 0.01
+                && clip.min.y >= canvas.min.y - 0.01
+                && clip.max.x <= canvas.max.x + 0.01
+                && clip.max.y <= canvas.max.y + 0.01,
+            "module widget clip rect {clip:?} escapes the canvas {canvas:?}"
         );
         slot.deactivate();
         drop(slot);
