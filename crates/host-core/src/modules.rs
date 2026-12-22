@@ -4369,8 +4369,11 @@ impl BuiltinModule for MidiChannelSelectorModule {
                         };
                         mapped
                     };
-                    let off = MidiEvent::note_off(event.offset(), mapped, key);
-                    output.push(off);
+                    let mapped_event = match event {
+                        MidiEvent::NoteOff { .. } => event.with_channel(mapped).with_key(key),
+                        _ => MidiEvent::note_off(event.offset(), mapped, key),
+                    };
+                    output.push(mapped_event);
                 }
                 _ => {
                     if let Some(mapped) = mapped_channel(channel) {
@@ -4688,8 +4691,11 @@ impl BuiltinModule for MidiTransposeVelocityModule {
                         };
                         new_key
                     };
-                    let off = MidiEvent::note_off(event.offset(), channel, new_key);
-                    output.push(off);
+                    let mapped_event = match event {
+                        MidiEvent::NoteOff { .. } => event.with_key(new_key),
+                        _ => MidiEvent::note_off(event.offset(), event.channel(), new_key),
+                    };
+                    output.push(mapped_event);
                 }
                 _ if event.key().is_some() => {
                     let channel = event.channel().min(15);
