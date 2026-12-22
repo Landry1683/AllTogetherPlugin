@@ -25,8 +25,10 @@ pub const MODULE_MAX_PARAMETERS: usize = 24;
 pub const MODULE_SEQUENCER_MAX_STEPS: usize = 64;
 /// Number of MIDI controllers addressable as modulation sources in the matrix.
 pub const MIDI_CC_COUNT: usize = 128;
-/// Number of simultaneous notes tracked by the MIDI splitter for note-off routing.
-const SPLITTER_NOTE_SLOTS: usize = 256;
+/// Direct note-off routing table of the MIDI splitter: one byte per (channel, key), high bit =
+/// active, low bits = output mask.
+const SPLITTER_NOTE_SLOTS: usize = 16 * 128;
+const SPLITTER_ROUTE_ACTIVE: u8 = 0x80;
 /// Capacity of the preallocated MIDI event buffers (matches the graph capacity).
 const MODULE_MIDI_CAPACITY: usize = 512;
 
@@ -2186,23 +2188,26 @@ impl ModuleState {
     /// Replacement `kind`/state mismatch or invalid values are sanitized.
     pub fn sanitized(mut self) -> Self {
         let descriptors = self.kind.parameters();
-        self.params.resize(descriptors.len(), 0.0);
+        let mut params = Vec::with_capacity(descriptors.len());
         for (index, descriptor) in descriptors.iter().enumerate() {
             let default = sanitize_normalized(descriptor.default_normalized);
-            self.params[index] = self
-                .params
-                .get(index)
-                .copied()
-                .map(sanitize_normalized)
-                .filter(|value| value.is_finite())
-                .unwrap_or(default);
+            let value = match self.params.get(index).copied() {
+                Some(value) if value.is_finite() => sanitize_normalized(value),
+                _ => default,
+            };
+            params.push(value);
         }
-        self.params.truncate(descriptors.len());
+        self.params = params;
         for rule in &mut self.splitter_rules {
             *rule = rule.sanitized();
         }
         for step in &mut self.sequencer_steps {
             *step = sanitize_normalized(*step);
+        }
+        if self.kind == ModuleKind::MidiSplitter {
+            // The exposed "Rest output enabled" parameter is the single source of truth; the
+            // boolean mirrors it for the UI and older saved payloads.
+            self.splitter_rest_enabled = self.params.first().copied().unwrap_or(0.0) >= 0.5;
         }
         self
     }
@@ -2457,6 +2462,7 @@ impl ModuleControl {
     }
 
     pub fn set_splitter_rest_enabled(&self, enabled: bool) {
+        self.set_parameter(1, if enabled { 1.0 } else { 0.0 });
         self.splitter_rest_enabled.store(enabled, Ordering::Release);
     }
 
@@ -2479,19 +2485,24 @@ impl ModuleControl {
 
     /// Snapshot of the complete module state (UI/loader thread; allocates the parameter vector).
     pub fn state(&self) -> ModuleState {
-        let params = self
+        let params: Vec<f32> = self
             .parameters
             .iter()
             .map(|slot| sanitize_normalized(f32::from_bits(slot.load(Ordering::Acquire))))
             .collect();
         let splitter_rules = std::array::from_fn(|index| self.splitter_rule(index));
         let sequencer_steps = std::array::from_fn(|index| self.sequencer_step(index));
+        let splitter_rest_enabled = if self.kind == ModuleKind::MidiSplitter {
+            params.first().copied().unwrap_or(0.0) >= 0.5
+        } else {
+            self.splitter_rest_enabled()
+        };
         ModuleState {
             kind: self.kind,
             params,
             channel_mask: self.channel_mask(),
             splitter_rules,
-            splitter_rest_enabled: self.splitter_rest_enabled(),
+            splitter_rest_enabled,
             sequencer_steps,
         }
     }
@@ -2503,13 +2514,19 @@ impl ModuleControl {
             return false;
         }
         let state = state.clone().sanitized();
+        let descriptors = self.kind.parameters();
         for (index, slot) in self.parameters.iter().enumerate() {
+            let fallback = descriptors
+                .get(index)
+                .map(|descriptor| sanitize_normalized(descriptor.default_normalized))
+                .unwrap_or(0.0);
             let value = state
                 .params
                 .get(index)
                 .copied()
+                .filter(|value| value.is_finite())
                 .map(sanitize_normalized)
-                .unwrap_or(0.0);
+                .unwrap_or(fallback);
             slot.store(value.to_bits(), Ordering::Release);
         }
         self.channel_mask.store(u32::from(state.channel_mask), Ordering::Release);
@@ -2663,7 +2680,7 @@ const LFO_DIVISION_BEATS: [f64; 19] = [
     0.5,       // 1/8
     0.25,      // 1/16
     2.0,       // 1/2
-    4.0,       // 1 measure (4/4)
+    4.0,       // 1 measure (4/4 reference; adjusted to the transport signature)
     2.0 / 3.0, // 1/4T
     1.0 / 3.0, // 1/8T
     1.0 / 6.0, // 1/16T
@@ -2671,7 +2688,7 @@ const LFO_DIVISION_BEATS: [f64; 19] = [
     1.5,       // 1/4.
     0.75,      // 1/8.
     0.375,     // 1/16.
-    6.0,       // 1 measure dot (4/4)
+    6.0,       // 1 measure dot (4/4 reference; adjusted to the transport signature)
     0.125,     // 1/32
     0.0625,    // 1/64
     0.1875,    // 1/32.
@@ -2679,6 +2696,24 @@ const LFO_DIVISION_BEATS: [f64; 19] = [
     1.0 / 12.0, // 1/32T
     1.0 / 24.0, // 1/64T
 ];
+
+/// Length in quarter notes of one bar for the DAW time signature (`4/4` -> 4, `3/4` -> 3, `6/8`
+/// -> 3, ...).
+fn beats_per_bar(transport: &TransportState) -> f64 {
+    let numerator = transport.time_sig_numerator.max(1) as f64;
+    let denominator = transport.time_sig_denominator.max(1) as f64;
+    (numerator * 4.0 / denominator).clamp(0.25, 64.0)
+}
+
+/// Length in quarter notes of a tempo division, resolving the bar-based entries (1 bar and its
+/// dotted variant) against the current transport time signature.
+fn division_beats(division: usize, transport: &TransportState) -> f64 {
+    match division {
+        4 => beats_per_bar(transport),
+        12 => beats_per_bar(transport) * 1.5,
+        other => LFO_DIVISION_BEATS.get(other).copied().unwrap_or(1.0),
+    }
+}
 
 struct LfoModule {
     control: Arc<ModuleControl>,
@@ -2692,7 +2727,7 @@ struct LfoModule {
 
 impl LfoModule {
     fn new(control: Arc<ModuleControl>) -> Self {
-        let phase = f64::from(param(&control.state().params, 5)); // phase de départ (id 5)
+        let phase = f64::from(control.parameter(5)); // phase de départ (id 5)
         let mut lfo = Self {
             control,
             sample_rate: 48_000.0,
@@ -2758,11 +2793,15 @@ impl LfoModule {
         }
     }
 
-    fn period_seconds(&self, parameters: &[f32], tempo: f64) -> f64 {
+    fn period_seconds(&self, parameters: &[f32], transport: &TransportState) -> f64 {
         if toggle(parameters, 2) {
             let division = discrete(parameters, 4, LFO_DIVISION_BEATS.len());
-            let beats = LFO_DIVISION_BEATS.get(division).copied().unwrap_or(1.0);
-            let tempo = if tempo.is_finite() && tempo > 0.0 { tempo } else { 120.0 };
+            let beats = division_beats(division, transport);
+            let tempo = if transport.tempo.is_finite() && transport.tempo > 0.0 {
+                transport.tempo
+            } else {
+                120.0
+            };
             (60.0 / tempo) * beats
         } else {
             let descriptor = &LFO_PARAMS[2];
@@ -2800,8 +2839,7 @@ impl BuiltinModule for LfoModule {
     fn configure(&mut self, sample_rate: f64, max_block_size: usize) -> Result<()> {
         validate_configure(sample_rate, max_block_size)?;
         self.sample_rate = sample_rate;
-        let state = self.control.state();
-        self.phase = f64::from(param(&state.params, 5)).rem_euclid(1.0);
+        self.phase = f64::from(self.control.parameter(5)).rem_euclid(1.0);
         self.reset_random();
         Ok(())
     }
@@ -2834,16 +2872,18 @@ impl BuiltinModule for LfoModule {
         let waveform = discrete(parameters, 1, LFO_WAVEFORM_LABELS.en.len());
         let polarity_bipolar = toggle(parameters, 7);
         let depth = param(parameters, 6);
-        let tempo = context.transport.tempo;
-        let period = self.period_seconds(parameters, tempo).max(1.0 / self.sample_rate);
+        let period = self
+            .period_seconds(parameters, &context.transport)
+            .max(1.0 / self.sample_rate);
         let delta = context.num_samples as f64 / (period * self.sample_rate);
 
-        // Compute the output for the current phase before advancing for this block.
-        let raw = self.waveform(waveform, self.phase) * depth;
+        // Compute the output for the current phase before advancing for this block. The depth
+        // scales the waveform once: bipolar keeps 0.5 as centre, unipolar spans 0..=depth.
+        let wave = self.waveform(waveform, self.phase);
         let normalized = if polarity_bipolar {
-            0.5 + 0.5 * raw
+            0.5 + 0.5 * wave * depth
         } else {
-            (0.5 + 0.5 * raw) * depth
+            (0.5 + 0.5 * wave) * depth
         };
         self.control.set_modulation(normalized);
 
@@ -2868,8 +2908,8 @@ impl BuiltinModule for LfoModule {
     }
 
     fn all_notes_off(&mut self) {
-        let state = self.control.state();
-        self.phase = f64::from(param(&state.params, 5)).rem_euclid(1.0);
+        // Audio thread: read the shared atomic directly (never allocate a state snapshot here).
+        self.phase = f64::from(self.control.parameter(5)).rem_euclid(1.0);
     }
 }
 
@@ -2880,6 +2920,26 @@ impl BuiltinModule for LfoModule {
 /// Maps an absolute step counter to a step index for the selected direction. All modes are pure
 /// functions of the counter, so transport jumps/loops re-sync cleanly and the audio thread keeps
 /// no heap state.
+/// Previous step counter within the direction cycle (handles the wrap from counter 0 to the end
+/// of the previous cycle, including the ping-pong period).
+fn previous_step_sequencer_counter(counter: u64, count: usize, direction: usize) -> u64 {
+    let count = count.clamp(1, MODULE_SEQUENCER_MAX_STEPS) as u64;
+    match direction {
+        0 | 1 | 3 => {
+            if counter == 0 {
+                count - 1
+            } else {
+                counter - 1
+            }
+        }
+        2 if count > 1 => {
+            let period = 2 * count - 2;
+            (counter % period + period - 1) % period
+        }
+        _ => 0,
+    }
+}
+
 fn step_sequencer_step_index(counter: u64, count: usize, direction: usize) -> usize {
     let count = count.clamp(1, MODULE_SEQUENCER_MAX_STEPS) as u64;
     match direction {
@@ -2966,7 +3026,7 @@ impl BuiltinModule for StepSequencerModule {
         }
         let parameters = context.parameters;
         let division = discrete(parameters, 1, LFO_DIVISION_BEATS.len());
-        let step_beats = LFO_DIVISION_BEATS.get(division).copied().unwrap_or(0.25);
+        let step_beats = division_beats(division, &context.transport);
         let tempo = if context.transport.tempo.is_finite() && context.transport.tempo > 0.0 {
             context.transport.tempo
         } else {
@@ -2994,8 +3054,11 @@ impl BuiltinModule for StepSequencerModule {
         let fraction = (clock - whole).clamp(0.0, 1.0) as f32;
         let counter = whole.max(0.0) as u64;
         let step_index = step_sequencer_step_index(counter, step_count, direction);
+        // Step back one step inside the cycle (wrapping from step 0 to the last step of the
+        // previous cycle) so smoothing also ramps across the loop boundary.
+        let previous_counter = previous_step_sequencer_counter(counter, step_count, direction);
         let previous_index =
-            step_sequencer_step_index(counter.saturating_sub(1), step_count, direction);
+            step_sequencer_step_index(previous_counter, step_count, direction);
         let current_value = self.control.sequencer_step(step_index);
         let previous_value = self.control.sequencer_step(previous_index);
         let smoothed = if smooth <= 1e-6 {
@@ -3035,7 +3098,9 @@ struct EnvelopeModule {
     stage: EnvelopeStage,
     level: f32,
     release_step: f32,
-    held_notes: u16,
+    /// Notes currently held, one 128-bit key mask per MIDI channel (ignores duplicate note-ons
+    /// and orphan note-offs so the envelope cannot get stuck in Sustain).
+    held_notes: [u128; 16],
     attack_curve: f32,
     decay_curve: f32,
     release_curve: f32,
@@ -3050,7 +3115,7 @@ impl EnvelopeModule {
             stage: EnvelopeStage::Idle,
             level: 0.0,
             release_step: 0.0,
-            held_notes: 0,
+            held_notes: [0u128; 16],
             attack_curve: 1.0,
             decay_curve: 1.0,
             release_curve: 1.0,
@@ -3085,13 +3150,26 @@ impl EnvelopeModule {
 
     fn handle_event(&mut self, event: &MidiEvent, release_samples: f32) {
         match *event {
-            MidiEvent::NoteOn { velocity, .. } if velocity > 0.0 => {
-                self.held_notes = self.held_notes.saturating_add(1);
+            MidiEvent::NoteOn {
+                channel,
+                key,
+                velocity,
+                ..
+            } if velocity > 0.0 => {
+                let channel = usize::from(channel.min(15));
+                let key = key.min(127);
+                self.held_notes[channel] |= 1u128 << key;
                 self.stage = EnvelopeStage::Attack;
             }
-            MidiEvent::NoteOn { .. } | MidiEvent::NoteOff { .. } => {
-                self.held_notes = self.held_notes.saturating_sub(1);
-                if self.held_notes == 0
+            MidiEvent::NoteOn { channel, key, .. } | MidiEvent::NoteOff { channel, key, .. } => {
+                let channel = usize::from(channel.min(15));
+                let key = key.min(127);
+                let bit = 1u128 << key;
+                if self.held_notes[channel] & bit == 0 {
+                    return;
+                }
+                self.held_notes[channel] &= !bit;
+                if self.held_notes.iter().all(|mask| *mask == 0)
                     && matches!(
                         self.stage,
                         EnvelopeStage::Attack | EnvelopeStage::Decay | EnvelopeStage::Sustain
@@ -3112,7 +3190,7 @@ impl EnvelopeModule {
                 controller: 120 | 123,
                 ..
             } => {
-                self.held_notes = 0;
+                self.held_notes = [0u128; 16];
                 if self.stage != EnvelopeStage::Idle {
                     self.stage = EnvelopeStage::Release;
                     self.release_step = if release_samples > 0.0 {
@@ -3150,7 +3228,7 @@ impl BuiltinModule for EnvelopeModule {
         self.stage = EnvelopeStage::Idle;
         self.level = 0.0;
         self.release_step = 0.0;
-        self.held_notes = 0;
+        self.held_notes = [0u128; 16];
         self.control.set_modulation(0.0);
         self.control.set_phase(0.0);
         Ok(())
@@ -3232,7 +3310,7 @@ impl BuiltinModule for EnvelopeModule {
     }
 
     fn all_notes_off(&mut self) {
-        self.held_notes = 0;
+        self.held_notes = [0u128; 16];
         if matches!(
             self.stage,
             EnvelopeStage::Attack | EnvelopeStage::Decay | EnvelopeStage::Sustain
@@ -4197,9 +4275,14 @@ impl BuiltinModule for UtilityModule {
 // MIDI channel selector
 // ---------------------------------------------------------------------------------------------
 
+const MIDI_NOTE_TABLE_INACTIVE: u8 = 0xFF;
+
 struct MidiChannelSelectorModule {
     control: Arc<ModuleControl>,
     sample_rate: f64,
+    /// Output channel of each held note (indexed by input channel/key), so a note-off follows
+    /// the channel mapping that was active at note-on even if the module is edited meanwhile.
+    active: [u8; SPLITTER_NOTE_SLOTS],
 }
 
 impl MidiChannelSelectorModule {
@@ -4207,6 +4290,7 @@ impl MidiChannelSelectorModule {
         Self {
             control,
             sample_rate: 48_000.0,
+            active: [MIDI_NOTE_TABLE_INACTIVE; SPLITTER_NOTE_SLOTS],
         }
     }
 }
@@ -4231,6 +4315,7 @@ impl BuiltinModule for MidiChannelSelectorModule {
     fn configure(&mut self, sample_rate: f64, max_block_size: usize) -> Result<()> {
         validate_configure(sample_rate, max_block_size)?;
         self.sample_rate = sample_rate;
+        self.active = [MIDI_NOTE_TABLE_INACTIVE; SPLITTER_NOTE_SLOTS];
         Ok(())
     }
 
@@ -4246,6 +4331,15 @@ impl BuiltinModule for MidiChannelSelectorModule {
         let remap_in = discrete(parameters, 2, 16) as u8;
         let remap_out = discrete(parameters, 3, 16) as u8;
         let mask = self.control.channel_mask();
+        let mapped_channel = |channel: u8| -> Option<u8> {
+            if remap_mode {
+                Some(if channel == remap_in { remap_out } else { channel })
+            } else if mask & (1u16 << channel) != 0 {
+                Some(channel)
+            } else {
+                None
+            }
+        };
         let input = context.midi_in.first().map(Vec::as_slice).unwrap_or(&[]);
         let output = &mut context.midi_out[0];
         for &event in input {
@@ -4253,40 +4347,56 @@ impl BuiltinModule for MidiChannelSelectorModule {
                 break;
             }
             let channel = event.channel().min(15);
-            if remap_mode {
-                let mapped = if channel == remap_in {
-                    event.with_channel(remap_out)
-                } else {
-                    event
-                };
-                output.push(mapped);
-            } else if mask & (1u16 << channel) != 0 {
-                output.push(event);
+            match event {
+                MidiEvent::NoteOn { velocity, key, .. } if velocity > 0.0 => {
+                    let Some(mapped) = mapped_channel(channel) else {
+                        continue;
+                    };
+                    let key = key.min(127);
+                    self.active[usize::from(channel) * 128 + usize::from(key)] = mapped;
+                    output.push(event.with_channel(mapped).with_key(key));
+                }
+                MidiEvent::NoteOn { key, .. } | MidiEvent::NoteOff { key, .. } => {
+                    let key = key.min(127);
+                    let slot = usize::from(channel) * 128 + usize::from(key);
+                    let stored = self.active[slot];
+                    let mapped = if stored != MIDI_NOTE_TABLE_INACTIVE {
+                        self.active[slot] = MIDI_NOTE_TABLE_INACTIVE;
+                        stored
+                    } else {
+                        let Some(mapped) = mapped_channel(channel) else {
+                            continue;
+                        };
+                        mapped
+                    };
+                    let off = MidiEvent::note_off(event.offset(), mapped, key);
+                    output.push(off);
+                }
+                _ => {
+                    if let Some(mapped) = mapped_channel(channel) {
+                        output.push(event.with_channel(mapped));
+                    }
+                }
             }
         }
         true
     }
 
-    fn all_notes_off(&mut self) {}
+    fn all_notes_off(&mut self) {
+        self.active = [MIDI_NOTE_TABLE_INACTIVE; SPLITTER_NOTE_SLOTS];
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
 // MIDI splitter
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Default)]
-struct NoteRoute {
-    active: bool,
-    channel: u8,
-    key: u8,
-    /// Bitmask over the 5 outputs (bits 0..3 rules, bit 4 rest).
-    outputs: u8,
-}
-
 struct MidiSplitterModule {
     control: Arc<ModuleControl>,
     sample_rate: f64,
-    routes: [NoteRoute; SPLITTER_NOTE_SLOTS],
+    /// Per (channel, key) routing mask of a held note; `SPLITTER_ROUTE_ACTIVE` marks an active
+    /// note (even when its mask is 0), so the matching note-off never falls back to other rules.
+    routes: [u8; SPLITTER_NOTE_SLOTS],
 }
 
 impl MidiSplitterModule {
@@ -4294,44 +4404,60 @@ impl MidiSplitterModule {
         Self {
             control,
             sample_rate: 48_000.0,
-            routes: [NoteRoute::default(); SPLITTER_NOTE_SLOTS],
+            routes: [0; SPLITTER_NOTE_SLOTS],
         }
+    }
+
+    #[inline]
+    fn route_index(channel: u8, key: u8) -> usize {
+        usize::from(channel.min(15)) * 128 + usize::from(key.min(127))
     }
 
     fn store_route(&mut self, channel: u8, key: u8, outputs: u8) {
-        let channel = channel.min(15);
-        let key = key.min(127);
-        // Prefer an existing slot for the same key, otherwise a free slot, otherwise overwrite
-        // the oldest/first slot (bounded fixed table, never allocates).
-        let mut chosen = None;
-        for (index, entry) in self.routes.iter().enumerate() {
-            if entry.active && entry.channel == channel && entry.key == key {
-                chosen = Some(index);
-                break;
-            }
-        }
-        if chosen.is_none() {
-            chosen = self.routes.iter().position(|entry| !entry.active);
-        }
-        let index = chosen.unwrap_or(0);
-        self.routes[index] = NoteRoute {
-            active: outputs != 0,
-            channel,
-            key,
-            outputs,
-        };
+        let mask = outputs & ((1u8 << MODULE_SPLITTER_OUTPUT_COUNT) - 1);
+        self.routes[Self::route_index(channel, key)] = SPLITTER_ROUTE_ACTIVE | mask;
     }
 
     fn take_route(&mut self, channel: u8, key: u8) -> Option<u8> {
-        let channel = channel.min(15);
-        let key = key.min(127);
-        for entry in self.routes.iter_mut() {
-            if entry.active && entry.channel == channel && entry.key == key {
-                entry.active = false;
-                return Some(entry.outputs);
+        let slot = &mut self.routes[Self::route_index(channel, key)];
+        let entry = *slot;
+        if entry & SPLITTER_ROUTE_ACTIVE == 0 {
+            return None;
+        }
+        *slot = 0;
+        Some(entry & !SPLITTER_ROUTE_ACTIVE)
+    }
+
+    fn route_note_off(
+        &mut self,
+        rules: &[SplitterRule; MODULE_SPLITTER_RULE_COUNT],
+        rest_enabled: bool,
+        channel: u8,
+        key: u8,
+        event: MidiEvent,
+        outputs: &mut [Vec<MidiEvent>],
+    ) {
+        if let Some(mask) = self.take_route(channel, key) {
+            Self::push_to_outputs(outputs, mask, event);
+            return;
+        }
+        // No recorded note-on (e.g. graph started while key was held): still route note-offs to
+        // matching outputs so no plugin keeps a stuck note.
+        let mut mask = 0u8;
+        for (index, rule) in rules.iter().enumerate() {
+            if rule.enabled
+                && rule.notes
+                && rule.channel_mask & (1u16 << channel.min(15)) != 0
+                && key >= rule.key_min
+                && key <= rule.key_max
+            {
+                mask |= 1u8 << index;
             }
         }
-        None
+        if mask == 0 && rest_enabled {
+            mask |= 1u8 << MODULE_SPLITTER_RULE_COUNT;
+        }
+        Self::push_to_outputs(outputs, mask, event);
     }
 
     fn route_mask(&self, rules: &[SplitterRule; MODULE_SPLITTER_RULE_COUNT], rest: bool, event: &MidiEvent) -> u8 {
@@ -4381,7 +4507,7 @@ impl BuiltinModule for MidiSplitterModule {
     fn configure(&mut self, sample_rate: f64, max_block_size: usize) -> Result<()> {
         validate_configure(sample_rate, max_block_size)?;
         self.sample_rate = sample_rate;
-        self.routes = [NoteRoute::default(); SPLITTER_NOTE_SLOTS];
+        self.routes = [0; SPLITTER_NOTE_SLOTS];
         Ok(())
     }
 
@@ -4392,7 +4518,8 @@ impl BuiltinModule for MidiSplitterModule {
         if context.midi_out.len() < MODULE_SPLITTER_OUTPUT_COUNT {
             return false;
         }
-        let rest_enabled = self.control.splitter_rest_enabled() || toggle(context.parameters, 1);
+        // The exposed parameter is the single source of truth (it can be macro-modulated).
+        let rest_enabled = toggle(context.parameters, 1);
         let rules: [SplitterRule; MODULE_SPLITTER_RULE_COUNT] =
             std::array::from_fn(|index| self.control.splitter_rule(index));
         let input = context.midi_in.first().map(Vec::as_slice).unwrap_or(&[]);
@@ -4410,33 +4537,12 @@ impl BuiltinModule for MidiSplitterModule {
                     Self::push_to_outputs(outputs, mask, event);
                 }
                 MidiEvent::NoteOn { channel, key, .. } => {
-                    // Velocity-zero note-on behaves as a note-off.
-                    if let Some(mask) = self.take_route(channel, key) {
-                        Self::push_to_outputs(outputs, mask, event);
-                    }
+                    // Velocity-zero note-on behaves as a note-off and follows the same route.
+                    let off = MidiEvent::note_off(event.offset(), channel, key);
+                    self.route_note_off(&rules, rest_enabled, channel, key, off, outputs);
                 }
                 MidiEvent::NoteOff { channel, key, .. } => {
-                    if let Some(mask) = self.take_route(channel, key) {
-                        Self::push_to_outputs(outputs, mask, event);
-                    } else {
-                        // No recorded note-on (e.g. graph started while key was held): still
-                        // route note-offs to matching outputs so no plugin keeps a stuck note.
-                        let mut mask = 0u8;
-                        for (index, rule) in rules.iter().enumerate() {
-                            if rule.enabled
-                                && rule.notes
-                                && rule.channel_mask & (1u16 << channel.min(15)) != 0
-                                && key >= rule.key_min
-                                && key <= rule.key_max
-                            {
-                                mask |= 1u8 << index;
-                            }
-                        }
-                        if mask == 0 && rest_enabled {
-                            mask |= 1u8 << MODULE_SPLITTER_RULE_COUNT;
-                        }
-                        Self::push_to_outputs(outputs, mask, event);
-                    }
+                    self.route_note_off(&rules, rest_enabled, channel, key, event, outputs);
                 }
                 _ => {
                     let mask = self.route_mask(&rules, rest_enabled, &event);
@@ -4448,7 +4554,7 @@ impl BuiltinModule for MidiSplitterModule {
     }
 
     fn all_notes_off(&mut self) {
-        self.routes = [NoteRoute::default(); SPLITTER_NOTE_SLOTS];
+        self.routes = [0; SPLITTER_NOTE_SLOTS];
     }
 }
 
@@ -4459,6 +4565,9 @@ impl BuiltinModule for MidiSplitterModule {
 struct MidiTransposeVelocityModule {
     control: Arc<ModuleControl>,
     sample_rate: f64,
+    /// Output key of each held note (indexed by input channel/key), so note-offs and pressure
+    /// follow the transposition that was active at note-on even if the module is edited meanwhile.
+    active: [u8; SPLITTER_NOTE_SLOTS],
 }
 
 impl MidiTransposeVelocityModule {
@@ -4466,6 +4575,7 @@ impl MidiTransposeVelocityModule {
         Self {
             control,
             sample_rate: 48_000.0,
+            active: [MIDI_NOTE_TABLE_INACTIVE; SPLITTER_NOTE_SLOTS],
         }
     }
 }
@@ -4490,6 +4600,7 @@ impl BuiltinModule for MidiTransposeVelocityModule {
     fn configure(&mut self, sample_rate: f64, max_block_size: usize) -> Result<()> {
         validate_configure(sample_rate, max_block_size)?;
         self.sample_rate = sample_rate;
+        self.active = [MIDI_NOTE_TABLE_INACTIVE; SPLITTER_NOTE_SLOTS];
         Ok(())
     }
 
@@ -4524,40 +4635,86 @@ impl BuiltinModule for MidiTransposeVelocityModule {
         let velocity_exponent =
             4.0f32.powf(2.0 * (velocity_curve - 0.5)).clamp(0.2, 5.0);
         let offset = semitones + octaves * 12;
+        let transpose_key = |input_key: i32| -> Option<u8> {
+            if input_key < key_min || input_key > key_max {
+                None
+            } else {
+                Some((input_key + offset).clamp(0, 127) as u8)
+            }
+        };
         let input = context.midi_in.first().map(Vec::as_slice).unwrap_or(&[]);
         let output = &mut context.midi_out[0];
         for &event in input {
             if output.len() >= MODULE_MIDI_CAPACITY || output.len() >= output.capacity() {
                 break;
             }
-            if let Some(key) = event.key() {
-                let input_key = i32::from(key.min(127));
-                if input_key < key_min || input_key > key_max {
-                    continue;
-                }
-                let new_key = (input_key + offset).clamp(0, 127) as u8;
-                let transformed = match event {
-                    MidiEvent::NoteOn { velocity, .. } => {
-                        let velocity = if velocity.is_finite() {
-                            velocity.clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
+            match event {
+                MidiEvent::NoteOn {
+                    channel,
+                    key,
+                    velocity,
+                    ..
+                } if velocity > 0.0 => {
+                    let channel = channel.min(15);
+                    let input_key = i32::from(key.min(127));
+                    let slot = usize::from(channel) * 128 + input_key as usize;
+                    let Some(new_key) = transpose_key(input_key) else {
+                        self.active[slot] = MIDI_NOTE_TABLE_INACTIVE;
+                        continue;
+                    };
+                    self.active[slot] = new_key;
+                    let velocity = if velocity.is_finite() {
+                        velocity.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    output.push(
                         event
                             .with_key(new_key)
-                            .with_velocity(velocity.powf(velocity_exponent))
-                    }
-                    _ => event.with_key(new_key),
-                };
-                output.push(transformed);
-            } else {
-                output.push(event);
+                            .with_velocity(velocity.powf(velocity_exponent)),
+                    );
+                }
+                MidiEvent::NoteOn { channel, key, .. } | MidiEvent::NoteOff { channel, key, .. } => {
+                    let channel = channel.min(15);
+                    let input_key = i32::from(key.min(127));
+                    let slot = usize::from(channel) * 128 + input_key as usize;
+                    let stored = self.active[slot];
+                    let new_key = if stored != MIDI_NOTE_TABLE_INACTIVE {
+                        self.active[slot] = MIDI_NOTE_TABLE_INACTIVE;
+                        stored
+                    } else {
+                        let Some(new_key) = transpose_key(input_key) else {
+                            continue;
+                        };
+                        new_key
+                    };
+                    let off = MidiEvent::note_off(event.offset(), channel, new_key);
+                    output.push(off);
+                }
+                _ if event.key().is_some() => {
+                    let channel = event.channel().min(15);
+                    let input_key = i32::from(event.key().unwrap_or(0).min(127));
+                    let slot = usize::from(channel) * 128 + input_key as usize;
+                    let stored = self.active[slot];
+                    let new_key = if stored != MIDI_NOTE_TABLE_INACTIVE {
+                        stored
+                    } else {
+                        let Some(new_key) = transpose_key(input_key) else {
+                            continue;
+                        };
+                        new_key
+                    };
+                    output.push(event.with_key(new_key));
+                }
+                _ => output.push(event),
             }
         }
         true
     }
 
-    fn all_notes_off(&mut self) {}
+    fn all_notes_off(&mut self) {
+        self.active = [MIDI_NOTE_TABLE_INACTIVE; SPLITTER_NOTE_SLOTS];
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -6943,7 +7100,7 @@ mod tests {
     #[test]
     fn midi_splitter_routes_notes_and_follows_note_off_after_rule_change() {
         let (control, mut splitter) = control_and_module(ModuleKind::MidiSplitter);
-        let params = ModuleState::default_for(ModuleKind::MidiSplitter).params;
+        let mut params = ModuleState::default_for(ModuleKind::MidiSplitter).params;
         // Default rules: output 0 = keys 0..=59, output 1 = keys 60..=127, outputs 2/3 off.
         let note_on_low = vec![MidiEvent::NoteOn {
             offset: 0,
@@ -7024,6 +7181,7 @@ mod tests {
         rule1.enabled = false;
         control.set_splitter_rule(1, rule1);
         control.set_splitter_rest_enabled(true);
+        params[0] = 1.0;
         let cc = vec![MidiEvent::ControlChange {
             offset: 0,
             channel: 4,
@@ -7043,6 +7201,61 @@ mod tests {
         ));
         assert!(midi_out[0].is_empty() && midi_out[1].is_empty());
         assert_eq!(midi_out[MODULE_SPLITTER_RULE_COUNT].len(), 1);
+    }
+
+    #[test]
+    fn midi_splitter_routes_velocity_zero_note_on_and_many_held_notes() {
+        let (control, mut splitter) = control_and_module(ModuleKind::MidiSplitter);
+        let params = ModuleState::default_for(ModuleKind::MidiSplitter).params;
+        let mut midi_out: Vec<Vec<MidiEvent>> = (0..MODULE_SPLITTER_OUTPUT_COUNT)
+            .map(|_| Vec::with_capacity(512))
+            .collect();
+        // Hold more notes than the old 256-slot table could track, across all channels.
+        for channel in 0..16u8 {
+            for key in 0..48u8 {
+                let note_on = vec![MidiEvent::NoteOn {
+                    offset: 0,
+                    channel,
+                    key,
+                    velocity: 0.8,
+                    note_id: None,
+                }];
+                let midi_in = [note_on];
+                for buffer in &mut midi_out {
+                    buffer.clear();
+                }
+                assert!(process_midi_no_audio(
+                    splitter.as_mut(),
+                    &params,
+                    &midi_in,
+                    &mut midi_out,
+                    16
+                ));
+                assert_eq!(midi_out[0].len(), 1);
+            }
+        }
+        // A velocity-zero note-on is a note-off and must follow the recorded route.
+        let release = vec![MidiEvent::NoteOn {
+            offset: 0,
+            channel: 7,
+            key: 40,
+            velocity: 0.0,
+            note_id: None,
+        }];
+        let midi_in = [release];
+        for buffer in &mut midi_out {
+            buffer.clear();
+        }
+        assert!(process_midi_no_audio(
+            splitter.as_mut(),
+            &params,
+            &midi_in,
+            &mut midi_out,
+            16
+        ));
+        assert_eq!(midi_out[0].len(), 1);
+        assert!(midi_out[0][0].is_note_on_or_off());
+        let _ = &control;
     }
 
     #[test]
@@ -7977,5 +8190,77 @@ mod tests {
         }
         assert_eq!(bad_mid, vec![0.0, 0.0]);
         assert_eq!(bad_side, vec![0.0, 0.0]);
+    }
+
+    #[test]
+    fn lfo_unipolar_applies_depth_once_and_bar_divisions_follow_time_signature() {
+        let (control, mut lfo) = control_and_module(ModuleKind::Lfo);
+        let mut params = ModuleState::default_for(ModuleKind::Lfo).params;
+        params[0] = 4.0 / 6.0; // square: +1 at phase 0
+        params[4] = 0.0; // start phase
+        params[5] = 0.5; // 50 % depth
+        params[6] = 0.0; // unipolar
+        let midi_in: &[Vec<MidiEvent>] = &[];
+        {
+            let mut outputs: [AudioOutputBus<'_>; 0] = [];
+            let mut midi_out: [Vec<MidiEvent>; 0] = [];
+            let mut context = ModuleProcessContext {
+                transport: TransportState::default(),
+                sample_rate: 48_000.0,
+                num_samples: 1,
+                parameters: &params,
+                inputs: &[],
+                outputs: &mut outputs,
+                midi_in,
+                midi_out: &mut midi_out,
+            };
+            assert!(lfo.process(&mut context));
+        }
+        let unipolar = control.modulation();
+        assert!((unipolar - 0.5).abs() < 1e-4, "unipolar depth once: {unipolar}");
+        params[6] = 1.0; // bipolar
+        lfo.all_notes_off();
+        {
+            let mut outputs: [AudioOutputBus<'_>; 0] = [];
+            let mut midi_out: [Vec<MidiEvent>; 0] = [];
+            let mut context = ModuleProcessContext {
+                transport: TransportState::default(),
+                sample_rate: 48_000.0,
+                num_samples: 1,
+                parameters: &params,
+                inputs: &[],
+                outputs: &mut outputs,
+                midi_in,
+                midi_out: &mut midi_out,
+            };
+            assert!(lfo.process(&mut context));
+        }
+        let bipolar = control.modulation();
+        assert!((bipolar - 0.75).abs() < 1e-4, "bipolar depth once: {bipolar}");
+
+        let three_four = TransportState {
+            time_sig_numerator: 3,
+            time_sig_denominator: 4,
+            ..TransportState::default()
+        };
+        assert_eq!(division_beats(4, &three_four), 3.0);
+        assert_eq!(division_beats(12, &three_four), 4.5);
+        let six_eight = TransportState {
+            time_sig_numerator: 6,
+            time_sig_denominator: 8,
+            ..TransportState::default()
+        };
+        assert_eq!(division_beats(4, &six_eight), 3.0);
+    }
+
+    #[test]
+    fn module_state_nan_parameters_fall_back_to_descriptor_defaults() {
+        let mut state = ModuleState::default_for(ModuleKind::Utility);
+        let gain_default = state.params[0];
+        state.params[0] = f32::NAN;
+        state.params[1] = f32::INFINITY;
+        let sanitized = state.sanitized();
+        assert_eq!(sanitized.params[0], gain_default);
+        assert_eq!(sanitized.params[1], 0.5);
     }
 }

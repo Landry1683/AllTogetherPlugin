@@ -554,6 +554,8 @@ pub struct UiState {
     /// cache is not cloned on every UI frame.
     scanner_revision: u64,
     scanner_snapshot: ScanSnapshot,
+    /// Whether the synthetic built-in "Module" entries were merged into the current snapshot.
+    module_entries_ready: bool,
     /// Canvas screen geometry recorded during the current frame for browser drop/double-click.
     canvas_geometry: Option<CanvasGeometry>,
     // Macro strip / matrix / learn mode state (UI-only; the macro model lives in the loader).
@@ -592,6 +594,11 @@ pub struct UiState {
     module_value_edit: Option<ModuleValueEditState>,
     /// CPU/RAM usage sampler shown next to the latency in the footer (UI thread only).
     usage_sampler: ProcessUsageSampler,
+    /// Last `SlotStatus` snapshot taken from the loader and the revision it corresponds to.
+    /// Reused across frames while the loader status did not change (avoids cloning the whole
+    /// graph description every UI frame).
+    status_revision: u64,
+    status_cache: Option<SlotStatus>,
 }
 
 impl UiState {
@@ -692,6 +699,7 @@ impl Default for UiState {
             language_needs_refresh: false,
             scanner_revision: 0,
             scanner_snapshot: ScanSnapshot::default(),
+            module_entries_ready: false,
             canvas_geometry: None,
             show_macro_matrix: false,
             macro_matrix_search: String::new(),
@@ -718,6 +726,8 @@ impl Default for UiState {
             recent_touched: Vec::new(),
             module_value_edit: None,
             usage_sampler: ProcessUsageSampler::new(),
+            status_revision: u64::MAX,
+            status_cache: None,
         }
     }
 }
@@ -865,6 +875,9 @@ struct ThumbnailEntry {
     path: Option<PathBuf>,
     texture: Option<egui::TextureHandle>,
     source_mtime: Option<SystemTime>,
+    /// Last time the on-disk thumbnail file was stat'ed (throttled so continuous repaints do
+    /// not hit the filesystem every frame).
+    mtime_checked: Option<Instant>,
     opened_since: Option<Instant>,
     last_capture: Option<Instant>,
 }
@@ -2634,7 +2647,7 @@ fn update_thumbnails(
     graph: &GraphInfo,
     thumbnails: &mut HashMap<NodeId, ThumbnailEntry>,
 ) -> (Option<String>, Option<String>) {
-    let ids: Vec<NodeId> = graph.nodes.iter().map(|node| node.id).collect();
+    let ids: HashSet<NodeId> = graph.nodes.iter().map(|node| node.id).collect();
     thumbnails.retain(|id, _| ids.contains(id));
     let mut editor_error = None;
     let mut capture_error = None;
@@ -2671,6 +2684,7 @@ fn update_thumbnails(
                         Ok(()) => {
                             capture_error = None;
                             entry.source_mtime = None;
+                            entry.mtime_checked = None;
                         }
                         Err(error) => {
                             capture_error = Some(error.to_string());
@@ -2684,16 +2698,22 @@ fn update_thumbnails(
                 entry.last_capture = None;
             }
         }
-        let mtime = std::fs::metadata(&cache_path)
-            .and_then(|meta| meta.modified())
-            .ok();
-        if mtime != entry.source_mtime {
-            entry.source_mtime = mtime;
-            entry.texture = if mtime.is_some() {
-                load_thumbnail_texture(ctx, &cache_path)
-            } else {
-                None
-            };
+        let check_mtime = entry
+            .mtime_checked
+            .is_none_or(|checked| checked.elapsed() >= Duration::from_secs(1));
+        if check_mtime {
+            entry.mtime_checked = Some(Instant::now());
+            let mtime = std::fs::metadata(&cache_path)
+                .and_then(|meta| meta.modified())
+                .ok();
+            if mtime != entry.source_mtime {
+                entry.source_mtime = mtime;
+                entry.texture = if mtime.is_some() {
+                    load_thumbnail_texture(ctx, &cache_path)
+                } else {
+                    None
+                };
+            }
         }
     }
     (editor_error, capture_error)
@@ -4201,7 +4221,7 @@ fn paint_node(
                 label_painter.text(
                     to_screen(origin, view, footer),
                     Align2::CENTER_CENTER,
-                    tr("MIDI: transpose, then limit notes and shape velocity", "MIDI : transpose puis limite les touches et courbe la vélocité"),
+                    tr("MIDI: limit notes, transpose and shape velocity", "MIDI : limite les touches, transpose et courbe la vélocité"),
                     FontId::proportional((8.0 * zoom).max(1.0)),
                     TEXT_MUTED,
                 );
@@ -8374,6 +8394,7 @@ fn show_context_menu(
                             *capture_error = None;
                             if let Some(entry) = thumbnails.get_mut(&id) {
                                 entry.source_mtime = None;
+                                entry.mtime_checked = None;
                             }
                         }
                         Err(error) => *capture_error = Some(error.to_string()),
@@ -10353,6 +10374,7 @@ fn draw_macro_strip(
                         if let Some(node_id) = state.canvas.selected_node {
                             if let Some(entry) = state.thumbnails.get_mut(&node_id) {
                                 entry.source_mtime = None;
+                                entry.mtime_checked = None;
                             }
                         }
                     }
@@ -12095,6 +12117,10 @@ fn poll_preset_task(
             state.local_error = None;
             state.editor_error = None;
             state.capture_error = None;
+            // Node/parameter ids may be reused by the loaded patch: drop references to the old one.
+            state.recent_touched.clear();
+            state.param_browser_selected = None;
+            state.module_value_edit = None;
         }
         Ok(PresetTaskOutcome::Saved { name }) => {
             state.preset_status = Some((tr_fmt!("Preset saved: {name}", "Preset enregistré : {name}"), false));
@@ -12129,7 +12155,7 @@ enum PresetUiAction {
 fn show_presets_window(
     ctx: &egui::Context,
     state: &mut UiState,
-    shared: &Arc<SlotShared>,
+    _shared: &Arc<SlotShared>,
     params: &Arc<TogetherParams>,
 ) {
     if !state.show_presets {
@@ -12281,14 +12307,16 @@ fn show_presets_window(
         PresetUiAction::Save => {
             let name = presets::sanitize_preset_name(&state.preset_name);
             state.preset_name = name.clone();
-            state.title = name.clone();
-            state.title_dirty = true;
-            shared.request_set_title(name.clone());
-            let mut patch = params.persisted_patch().snapshot();
-            patch.title = name.clone();
+            // Saving a preset must not rename the current patch/project; only the preset file
+            // carries the preset name as its title.
+            let persisted = params.persisted_patch().clone();
             let path = presets::preset_path_in(&presets::presets_dir(), &name);
             let task = Arc::clone(&state.preset_task);
             spawn_preset_task(&task, move || {
+                // Capturing the live hosted-plugin states can wait for the loader thread: do it
+                // in this background task instead of blocking the editor UI thread.
+                let mut patch = persisted.snapshot();
+                patch.title = name.clone();
                 presets::write_preset_file(&path, &patch)?;
                 Ok(PresetTaskOutcome::Saved { name })
             });
@@ -12327,9 +12355,9 @@ fn show_presets_window(
             }
         }
         PresetUiAction::Export => {
-            let mut patch = params.persisted_patch().snapshot();
-            patch.title = sanitize_patch_title(&state.title);
-            let default_name = format!("{}.json", presets::sanitize_preset_name(&patch.title));
+            let persisted = params.persisted_patch().clone();
+            let title = sanitize_patch_title(&state.title);
+            let default_name = format!("{}.json", presets::sanitize_preset_name(&title));
             let task = Arc::clone(&state.preset_task);
             spawn_preset_task(&task, move || {
                 let Some(path) = rfd::FileDialog::new()
@@ -12341,6 +12369,9 @@ fn show_presets_window(
                     return Ok(PresetTaskOutcome::Cancelled);
                 };
                 let path = presets::ensure_preset_extension(path);
+                // Capture live hosted-plugin states off the UI thread.
+                let mut patch = persisted.snapshot();
+                patch.title = title;
                 presets::write_preset_file(&path, &patch)?;
                 Ok(PresetTaskOutcome::Exported { path })
             });
@@ -12681,11 +12712,15 @@ fn browser_entry_module_kind(entry: &plugin_scan::CacheEntry) -> Option<ModuleKi
 }
 
 fn refresh_scanner_snapshot(state: &mut UiState) {
+    let previous_revision = state.scanner_revision;
     if let Some(scanner) = &state.scanner {
         scanner.refresh_snapshot(&mut state.scanner_snapshot, &mut state.scanner_revision);
     }
-    if ensure_module_entries(&mut state.scanner_snapshot) {
-        state.browser_model_dirty = true;
+    if !state.module_entries_ready || state.scanner_revision != previous_revision {
+        state.module_entries_ready = true;
+        if ensure_module_entries(&mut state.scanner_snapshot) {
+            state.browser_model_dirty = true;
+        }
     }
 }
 
@@ -13605,6 +13640,15 @@ fn draw_browser_panel(
 
 /// Plugin settings tab: language, duplicate policy, organizer folders and grouping mode.
 fn draw_browser_settings_view(ui: &mut Ui, state: &mut UiState) {
+    if state.settings_store.is_some() && !state.settings_loaded {
+        // Wait for the background store to load the file before accepting edits: otherwise the
+        // worker would overwrite the in-memory change with the freshly loaded settings.
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(tr("Loading settings...", "Chargement des réglages..."));
+        });
+        return;
+    }
     ui.strong(tr("Language", "Langue"));
     ui.label(
         egui::RichText::new(tr(
@@ -14486,7 +14530,16 @@ fn handle_browser_drag(ctx: &egui::Context, state: &mut UiState, shared: &Arc<Sl
         }
     } else {
         if let (Some(pointer), Some(geometry)) = (pointer, state.canvas_geometry) {
-            if geometry.rect.contains(pointer) {
+            let over_overlay = [
+                state.presets_rect,
+                state.scanner_rect,
+                state.info_rect,
+                state.macro_menu_rect,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|rect| rect.contains(pointer));
+            if geometry.rect.contains(pointer) && !over_overlay {
                 let canvas_pos = screen_to_canvas(geometry.origin, geometry.view, pointer);
                 let position = (
                     canvas_pos.x - PLUGIN_NODE_W * 0.5,
@@ -14735,7 +14788,16 @@ pub fn ui_update(
         }
     }
 
-    let status = shared.status();
+    let status_revision = shared.status_revision();
+    let status = if state.status_revision == status_revision {
+        state
+            .status_cache
+            .take()
+            .unwrap_or_else(|| shared.status())
+    } else {
+        state.status_revision = status_revision;
+        shared.status()
+    };
 
     // Learn mode: drain every hosted plugin parameter edit captured lock-free by the loader
     // callback. This covers all exposed parameters (not only the 32 generic slots) for both VST3
@@ -14791,19 +14853,12 @@ pub fn ui_update(
             .iter()
             .any(|assignment| is_midi_cc_source_id(assignment.macro_id))
     });
-    let editor_open = status.graph.as_ref().is_some_and(|graph| {
-        graph
-            .nodes
-            .iter()
-            .any(|node| node.editor.as_ref().is_some_and(|editor| editor.is_open()))
-    });
     let preset_running = lock_preset_task(&state.preset_task).running;
     let scanner_busy = state.scanner.is_some()
         && (!scanner_snapshot.loaded || scanner_snapshot.running);
     let favorites_loading = state.favorites_store.is_some() && !state.browser_favorites_loaded;
     let settings_loading = state.settings_store.is_some() && !state.settings_loaded;
     if status.loading
-        || editor_open
         || has_mixer
         || has_animated_module
         || has_cc_assignments
@@ -14888,7 +14943,7 @@ pub fn ui_update(
     let hover_for_top = state.hover_value.take();
     let process_usage = state.usage_sampler.update();
 
-    let status_for_ui = status.clone();
+    let status_for_ui = status;
     ResizableWindow::new("together-main-window")
         .min_size(vec2(900.0, 560.0))
         .show(egui_ctx, &params.editor_state, |ui| {
@@ -15117,6 +15172,7 @@ pub fn ui_update(
     show_macro_context_menu(egui_ctx, state, shared, &status_for_ui);
     show_macro_rename_window(egui_ctx, state, shared, &status_for_ui);
     show_info_window(egui_ctx, state);
+    state.status_cache = Some(status_for_ui);
     state.scanner_snapshot = scanner_snapshot;
     // Tell the keyboard hook whether an editable control currently has keyboard focus; only
     // then does it capture printable keys for text input. Detecting focus from egui instead of a

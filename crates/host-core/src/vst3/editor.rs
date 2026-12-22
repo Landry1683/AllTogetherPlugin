@@ -11,6 +11,7 @@ use std::ffi::c_void;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use vst3::{ComPtr, Steinberg::Vst::*, Steinberg::*};
 
@@ -29,13 +30,19 @@ use super::library::LoadedLibrary;
 const DEFAULT_WIDTH: i32 = 480;
 const DEFAULT_HEIGHT: i32 = 320;
 
+struct Vst3EditorResources {
+    controller: Option<ComPtr<IEditController>>,
+    plug_frame: Option<ComPtr<IPlugFrame>>,
+    library: Option<Arc<LoadedLibrary>>,
+}
+
 /// Shared handle to a VST3 plugin's editor window.
 pub(crate) struct Vst3Editor {
-    controller: ComPtr<IEditController>,
-    plug_frame: ComPtr<IPlugFrame>,
+    /// Controller, host frame and library reference kept alive while the editor exists. They
+    /// are released in `shutdown()` after the window/view was detached so the DLL can unload.
+    resources: Mutex<Vst3EditorResources>,
     /// Raw `HWND` of the open window (`0` when closed), shared with `PlugFrame`.
     hwnd: Arc<AtomicIsize>,
-    library: Arc<LoadedLibrary>,
     name: String,
     state: Arc<Mutex<EditorState>>,
     terminated: Arc<AtomicBool>,
@@ -49,6 +56,10 @@ pub(crate) struct Vst3Editor {
 struct EditorState {
     window: Option<HostedWindow>,
     opening: bool,
+    /// True when `opening` is a task queued on `gui_queue` (as opposed to a synchronous open on
+    /// the calling thread). Lets `shutdown()` avoid waiting for a task that can only run on the
+    /// very thread that is calling `shutdown()`.
+    opening_queued: bool,
     pending_error: Option<String>,
 }
 
@@ -160,14 +171,17 @@ impl Vst3Editor {
         preloaded_externally: bool,
     ) -> Self {
         Self {
-            controller,
-            plug_frame,
+            resources: Mutex::new(Vst3EditorResources {
+                controller: Some(controller),
+                plug_frame: Some(plug_frame),
+                library: Some(library),
+            }),
             hwnd,
-            library,
             name,
             state: Arc::new(Mutex::new(EditorState {
                 window: None,
                 opening: false,
+                opening_queued: false,
                 pending_error: None,
             })),
             terminated: Arc::new(AtomicBool::new(false)),
@@ -180,21 +194,63 @@ impl Vst3Editor {
         lock_editor_state(&self.state)
     }
 
+    fn lock_resources(&self) -> MutexGuard<'_, Vst3EditorResources> {
+        self.resources
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Clones the COM/library handles needed to create a view, or `None` after `shutdown()`.
+    fn attach_resources(
+        &self,
+    ) -> Option<(ComPtr<IEditController>, ComPtr<IPlugFrame>, Arc<LoadedLibrary>)> {
+        let resources = self.lock_resources();
+        Some((
+            resources.controller.as_ref()?.clone(),
+            resources.plug_frame.as_ref()?.clone(),
+            Arc::clone(resources.library.as_ref()?),
+        ))
+    }
+
     /// Marks the editor as unusable and waits for its window (and view) to be released.
     ///
     /// Called before the plugin instance is terminated, on a non-audio thread. Never call it
     /// from the window's own thread unless that thread can pump messages (handled internally).
     pub(crate) fn shutdown(&self) {
         self.terminated.store(true, Ordering::Release);
-        let window = {
+        let queue_owner = self
+            .gui_queue
+            .as_ref()
+            .is_some_and(|queue| queue.is_owner_thread());
+        let started = Instant::now();
+        let window = loop {
             let mut state = self.lock_state();
-            state.opening = false;
-            state.window.take()
+            if !state.opening || (state.opening_queued && queue_owner) {
+                break state.window.take();
+            }
+            drop(state);
+            if started.elapsed() >= Duration::from_secs(5) {
+                break self.lock_state().window.take();
+            }
+            std::thread::sleep(Duration::from_millis(2));
         };
         if let Some(mut window) = window {
             window.close();
             window.join();
         }
+        // Release the controller/frame references before the library so the DLL can unload once
+        // the plugin instance also drops its own references.
+        let (controller, plug_frame, library) = {
+            let mut resources = self.lock_resources();
+            (
+                resources.controller.take(),
+                resources.plug_frame.take(),
+                resources.library.take(),
+            )
+        };
+        drop(controller);
+        drop(plug_frame);
+        drop(library);
     }
 }
 
@@ -208,14 +264,20 @@ impl PluginEditor for Vst3Editor {
 
     fn open(&self) -> Result<()> {
         if self.terminated.load(Ordering::Acquire) {
-            return Err(HostError::InvalidState(tr("the hosted plugin is unloaded", "le plugin hébergé est déchargé")));
+            return Err(HostError::InvalidState(tr(
+                "the hosted plugin is unloaded",
+                "le plugin hébergé est déchargé",
+            )));
         }
         // A previous window may still be closing (after `close()`): wait for it so only one
         // window and one view exist at a time. Never hold the state lock while joining.
         let previous = {
             let mut state = self.lock_state();
             if self.terminated.load(Ordering::Acquire) {
-                return Err(HostError::InvalidState(tr("the hosted plugin is unloaded", "le plugin hébergé est déchargé")));
+                return Err(HostError::InvalidState(tr(
+                    "the hosted plugin is unloaded",
+                    "le plugin hébergé est déchargé",
+                )));
             }
             if state.window.as_ref().is_some_and(HostedWindow::is_open) || state.opening {
                 return Ok(());
@@ -228,7 +290,10 @@ impl PluginEditor for Vst3Editor {
             previous.join();
         }
         if self.terminated.load(Ordering::Acquire) {
-            return Err(HostError::InvalidState(tr("the hosted plugin is unloaded", "le plugin hébergé est déchargé")));
+            return Err(HostError::InvalidState(tr(
+                "the hosted plugin is unloaded",
+                "le plugin hébergé est déchargé",
+            )));
         }
 
         let title = format!("{} - AllTogetherPlugin", self.name);
@@ -243,18 +308,28 @@ impl PluginEditor for Vst3Editor {
             && current_editor_host_queue().is_none()
         {
             let mut state = self.lock_state();
+            if self.terminated.load(Ordering::Acquire) {
+                return Err(HostError::InvalidState(tr(
+                    "the hosted plugin is unloaded",
+                    "le plugin hébergé est déchargé",
+                )));
+            }
             if state.window.as_ref().is_some_and(HostedWindow::is_open) || state.opening {
                 return Ok(());
             }
             state.opening = true;
+            state.opening_queued = false;
             state.pending_error = None;
             drop(state);
 
-            let attach = make_vst3_attach(
-                self.controller.clone(),
-                self.plug_frame.clone(),
-                Arc::clone(&self.library),
-            );
+            let Some((controller, plug_frame, library)) = self.attach_resources() else {
+                self.lock_state().opening = false;
+                return Err(HostError::InvalidState(tr(
+                    "the hosted plugin is unloaded",
+                    "le plugin hébergé est déchargé",
+                )));
+            };
+            let attach = make_vst3_attach(controller, plug_frame, library);
             let result = HostedWindow::create_on_host_thread(
                 title,
                 DEFAULT_WIDTH,
@@ -262,35 +337,56 @@ impl PluginEditor for Vst3Editor {
                 Arc::clone(&self.hwnd),
                 attach,
             );
-            let mut state = self.lock_state();
-            state.opening = false;
             match result {
                 Ok(window) => {
+                    let mut state = self.lock_state();
                     if self.terminated.load(Ordering::Acquire) {
                         drop(state);
                         drop(window);
-                    } else {
-                        state.window = Some(window);
+                        self.lock_state().opening = false;
+                        return Err(HostError::InvalidState(tr(
+                            "the hosted plugin is unloaded",
+                            "le plugin hébergé est déchargé",
+                        )));
                     }
-                    return Ok(());
+                    state.window = Some(window);
+                    state.opening = false;
+                    Ok(())
                 }
-                Err(err) => return Err(HostError::Other(err)),
+                Err(err) => {
+                    let mut state = self.lock_state();
+                    state.opening = false;
+                    state.pending_error = Some(err.clone());
+                    Err(HostError::Other(err))
+                }
             }
-        }
-        if let Some(queue) = &self.gui_queue {
+        } else if let Some(queue) = &self.gui_queue {
             // Normal hosting: create/attach the view on the plugin/editor host thread (same
             // thread that owns the plugin instance), never on the DAW UI thread.
             let mut state = self.lock_state();
+            if self.terminated.load(Ordering::Acquire) {
+                return Err(HostError::InvalidState(tr(
+                    "the hosted plugin is unloaded",
+                    "le plugin hébergé est déchargé",
+                )));
+            }
             if state.window.as_ref().is_some_and(HostedWindow::is_open) || state.opening {
                 return Ok(());
             }
             state.opening = true;
+            state.opening_queued = true;
             state.pending_error = None;
             drop(state);
 
-            let controller = self.controller.clone();
-            let plug_frame = self.plug_frame.clone();
-            let library = Arc::clone(&self.library);
+            let Some((controller, plug_frame, library)) = self.attach_resources() else {
+                let mut state = self.lock_state();
+                state.opening = false;
+                state.opening_queued = false;
+                return Err(HostError::InvalidState(tr(
+                    "the hosted plugin is unloaded",
+                    "le plugin hébergé est déchargé",
+                )));
+            };
             let hwnd = Arc::clone(&self.hwnd);
             let state = Arc::clone(&self.state);
             let terminated = Arc::clone(&self.terminated);
@@ -298,6 +394,7 @@ impl PluginEditor for Vst3Editor {
                 if terminated.load(Ordering::Acquire) {
                     let mut guard = lock_editor_state(&state);
                     guard.opening = false;
+                    guard.opening_queued = false;
                     return;
                 }
                 let attach = make_vst3_attach(controller, plug_frame, library);
@@ -310,41 +407,83 @@ impl PluginEditor for Vst3Editor {
                 ) {
                     Ok(window) => {
                         let mut guard = lock_editor_state(&state);
-                        guard.opening = false;
                         if terminated.load(Ordering::Acquire) {
                             drop(guard);
                             drop(window);
+                            let mut guard = lock_editor_state(&state);
+                            guard.opening = false;
+                            guard.opening_queued = false;
                             return;
                         }
                         guard.window = Some(window);
+                        guard.opening = false;
+                        guard.opening_queued = false;
                     }
                     Err(err) => {
                         let mut guard = lock_editor_state(&state);
                         guard.opening = false;
+                        guard.opening_queued = false;
                         guard.pending_error = Some(err);
                     }
                 }
             }));
-            return Ok(());
-        }
+            Ok(())
+        } else {
+            // Fallback for host-core tests/standalone tools without an installed host thread: use
+            // a dedicated editor thread.
+            let mut state = self.lock_state();
+            if self.terminated.load(Ordering::Acquire) {
+                return Err(HostError::InvalidState(tr(
+                    "the hosted plugin is unloaded",
+                    "le plugin hébergé est déchargé",
+                )));
+            }
+            if state.window.as_ref().is_some_and(HostedWindow::is_open) || state.opening {
+                return Ok(());
+            }
+            state.opening = true;
+            state.opening_queued = false;
+            state.pending_error = None;
+            drop(state);
 
-        // Fallback for host-core tests/standalone tools without an installed host thread: use a
-        // dedicated editor thread.
-        let attach = make_vst3_attach(
-            self.controller.clone(),
-            self.plug_frame.clone(),
-            Arc::clone(&self.library),
-        );
-        let window = HostedWindow::spawn(
-            title,
-            DEFAULT_WIDTH,
-            DEFAULT_HEIGHT,
-            Arc::clone(&self.hwnd),
-            attach,
-        )
-        .map_err(HostError::Other)?;
-        self.lock_state().window = Some(window);
-        Ok(())
+            let Some((controller, plug_frame, library)) = self.attach_resources() else {
+                self.lock_state().opening = false;
+                return Err(HostError::InvalidState(tr(
+                    "the hosted plugin is unloaded",
+                    "le plugin hébergé est déchargé",
+                )));
+            };
+            let attach = make_vst3_attach(controller, plug_frame, library);
+            match HostedWindow::spawn(
+                title,
+                DEFAULT_WIDTH,
+                DEFAULT_HEIGHT,
+                Arc::clone(&self.hwnd),
+                attach,
+            ) {
+                Ok(window) => {
+                    let mut state = self.lock_state();
+                    if self.terminated.load(Ordering::Acquire) {
+                        drop(state);
+                        drop(window);
+                        self.lock_state().opening = false;
+                        return Err(HostError::InvalidState(tr(
+                            "the hosted plugin is unloaded",
+                            "le plugin hébergé est déchargé",
+                        )));
+                    }
+                    state.window = Some(window);
+                    state.opening = false;
+                    Ok(())
+                }
+                Err(err) => {
+                    let mut state = self.lock_state();
+                    state.opening = false;
+                    state.pending_error = Some(err.clone());
+                    Err(HostError::Other(err))
+                }
+            }
+        }
     }
 
     fn close(&self) {

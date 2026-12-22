@@ -22,6 +22,18 @@ pub const FAVORITES_FORMAT_VERSION: u32 = 1;
 /// Version of the browser settings JSON file.
 pub const BROWSER_SETTINGS_FORMAT_VERSION: u32 = 1;
 
+/// Unique suffix source for atomic JSON writes (avoids collisions between concurrent instances
+/// or threads of the same process writing the same file).
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn unique_temp_path(path: &Path, file_name: &str) -> PathBuf {
+    let counter = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    path.with_file_name(format!(
+        "{file_name}.tmp-{}-{counter}",
+        std::process::id()
+    ))
+}
+
 /// Path of the favorites JSON file inside `base`.
 pub fn favorites_path_in(base: &Path) -> PathBuf {
     base.join("browser-favorites.json")
@@ -462,7 +474,7 @@ pub fn save_favorites_file(path: &Path, favorites: &HashSet<String>) -> Result<(
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "favorites".to_string());
-    let temp_path = path.with_file_name(format!("{file_name}.tmp-{}", std::process::id()));
+    let temp_path = unique_temp_path(path, &file_name);
     fs::write(&temp_path, json)
         .map_err(|err| tr_fmt!("could not write '{}': {err}", "écriture de '{}' impossible : {err}", temp_path.display()))?;
     if let Err(err) = fs::rename(&temp_path, path) {
@@ -569,7 +581,7 @@ pub fn save_browser_settings_file(path: &Path, settings: &BrowserSettings) -> Re
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "settings".to_string());
-    let temp_path = path.with_file_name(format!("{file_name}.tmp-{}", std::process::id()));
+    let temp_path = unique_temp_path(path, &file_name);
     fs::write(&temp_path, json)
         .map_err(|err| tr_fmt!("could not write '{}': {err}", "écriture de '{}' impossible : {err}", temp_path.display()))?;
     if let Err(err) = fs::rename(&temp_path, path) {
@@ -680,12 +692,12 @@ impl BrowserSettingsStore {
             self.shared.revision.fetch_add(1, Ordering::Release);
             state.settings.clone()
         };
-        let mut send_failed = false;
-        if let Some(sender) = lock(&self.sender).as_ref() {
-            send_failed = sender
+        let send_failed = match lock(&self.sender).as_ref() {
+            Some(sender) => sender
                 .send(BrowserSettingsCommand::Save(settings))
-                .is_err();
-        }
+                .is_err(),
+            None => true,
+        };
         if send_failed {
             let mut state = lock(&self.shared.state);
             state.error = Some(tr("Could not save settings.", "Impossible d'enregistrer les réglages.").to_string());
@@ -868,10 +880,10 @@ impl FavoritesStore {
             self.shared.revision.fetch_add(1, Ordering::Release);
             (now, list)
         };
-        let mut send_failed = false;
-        if let Some(sender) = lock(&self.sender).as_ref() {
-            send_failed = sender.send(FavoritesCommand::Save(list)).is_err();
-        }
+        let send_failed = match lock(&self.sender).as_ref() {
+            Some(sender) => sender.send(FavoritesCommand::Save(list)).is_err(),
+            None => true,
+        };
         if send_failed {
             let mut state = lock(&self.shared.state);
             state.error = Some(tr("Could not save favorites.", "Impossible d'enregistrer les favoris.").to_string());

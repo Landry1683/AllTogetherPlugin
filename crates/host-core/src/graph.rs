@@ -1186,8 +1186,14 @@ impl Graph {
                     let Some(kind) = node.module_kind else {
                         return Err(invalid(tr("module without a type", "module sans type")));
                     };
-                    if !modules.contains_key(&node.id) {
+                    let Some(processor) = modules.get(&node.id) else {
                         return Err(GraphError::MissingModuleProcessor(node.id));
+                    };
+                    if processor.kind() != kind {
+                        return Err(invalid(tr(
+                            "module processor type does not match the node type",
+                            "type du processeur de module incohérent avec le nœud",
+                        )));
                     }
                     let ports = kind.ports();
                     if node.audio_inputs != ports.audio_inputs
@@ -1890,10 +1896,18 @@ impl CompiledGraph {
                 let step = (target_gain - current) / n as f32;
                 let mut gain = current;
                 if delay.buffer.is_empty() {
-                    for (d, &s) in dst.iter_mut().zip(src.iter()) {
-                        gain += step;
-                        let sum = *d + s * gain;
-                        *d = sanitize(sum);
+                    if step == 0.0 {
+                        // Steady cable gain (the common case): no per-sample ramp update.
+                        let constant_gain = current;
+                        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                            *d = sanitize(*d + s * constant_gain);
+                        }
+                    } else {
+                        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                            gain += step;
+                            let sum = *d + s * gain;
+                            *d = sanitize(sum);
+                        }
                     }
                 } else {
                     let len = delay.buffer.len();
@@ -2052,8 +2066,10 @@ impl CompiledGraph {
                         buffer[..n].fill(0.0);
                     }
                     let inputs_slice: &[Vec<f32>] = &input_buffers[in_start..in_start + in_count];
-                    let mut in_tables: [[&[f32]; MAX_PORT_CHANNELS]; MAX_NODE_PORTS] =
-                        [[&[]; MAX_PORT_CHANNELS]; MAX_NODE_PORTS];
+                    let mut in_tables: [[MaybeUninit<&[f32]>; MAX_PORT_CHANNELS];
+                        MAX_NODE_PORTS] = std::array::from_fn(|_| {
+                        std::array::from_fn(|_| MaybeUninit::uninit())
+                    });
                     let input_port_count = input_port_channels.len().min(MAX_NODE_PORTS);
                     for port in 0..input_port_count {
                         let count = input_port_channels[port].min(MAX_PORT_CHANNELS);
@@ -2064,20 +2080,21 @@ impl CompiledGraph {
                             let Some(buffer) = inputs_slice.get(base + channel) else {
                                 return false;
                             };
-                            *slot = &buffer[..n];
+                            slot.write(&buffer[..n]);
                         }
                     }
-                    let input_buses: [AudioInputBus<'_>; MAX_NODE_PORTS] =
-                        std::array::from_fn(|port| {
-                            if port < input_port_count {
-                                AudioInputBus {
-                                    channels: &in_tables[port]
-                                        [..input_port_channels[port].min(MAX_PORT_CHANNELS)],
-                                }
-                            } else {
-                                AudioInputBus { channels: &[] }
-                            }
-                        });
+                    let mut in_buses: [MaybeUninit<AudioInputBus<'_>>; MAX_NODE_PORTS] =
+                        std::array::from_fn(|_| MaybeUninit::uninit());
+                    for (port, bus_slot) in in_buses.iter_mut().enumerate().take(input_port_count) {
+                        let count = input_port_channels[port].min(MAX_PORT_CHANNELS);
+                        // SAFETY: the first `count` slots of `in_tables[port]` were written above.
+                        let channels: &[&[f32]] =
+                            unsafe { assume_init_slice(&in_tables[port][..count]) };
+                        bus_slot.write(AudioInputBus { channels });
+                    }
+                    // SAFETY: every entry of `in_buses[..input_port_count]` was written above.
+                    let input_buses: &[AudioInputBus<'_>] =
+                        unsafe { assume_init_slice(&in_buses[..input_port_count]) };
 
                     let output_port_count = output_port_channels.len().min(MAX_NODE_PORTS);
                     let mut out_channels = &mut output_buffers[out_start..out_start + out_count];
@@ -2110,7 +2127,7 @@ impl CompiledGraph {
                     // SAFETY: every entry of `out_buses[..output_port_count]` was written above.
                     let output_buses: &mut [AudioOutputBus<'_>] =
                         unsafe { assume_init_slice_mut(&mut out_buses[..output_port_count]) };
-                    let inputs = &input_buses[..input_port_count];
+                    let inputs = input_buses;
                     let midi_in_slice: &[MidiEvent] = midi_input_buffers
                         .first()
                         .map(|buffer| buffer.as_slice())
@@ -2166,8 +2183,10 @@ impl CompiledGraph {
                         buffer[..n].fill(0.0);
                     }
                     let inputs_slice: &[Vec<f32>] = &input_buffers[in_start..in_start + in_count];
-                    let mut in_tables: [[&[f32]; MAX_PORT_CHANNELS]; MAX_NODE_PORTS] =
-                        [[&[]; MAX_PORT_CHANNELS]; MAX_NODE_PORTS];
+                    let mut in_tables: [[MaybeUninit<&[f32]>; MAX_PORT_CHANNELS];
+                        MAX_NODE_PORTS] = std::array::from_fn(|_| {
+                        std::array::from_fn(|_| MaybeUninit::uninit())
+                    });
                     let input_port_count = input_port_channels.len().min(MAX_NODE_PORTS);
                     for port in 0..input_port_count {
                         let count = input_port_channels[port].min(MAX_PORT_CHANNELS);
@@ -2176,20 +2195,21 @@ impl CompiledGraph {
                             let Some(buffer) = inputs_slice.get(base + channel) else {
                                 return false;
                             };
-                            *slot = &buffer[..n];
+                            slot.write(&buffer[..n]);
                         }
                     }
-                    let input_buses: [AudioInputBus<'_>; MAX_NODE_PORTS] =
-                        std::array::from_fn(|port| {
-                            if port < input_port_count {
-                                AudioInputBus {
-                                    channels: &in_tables[port]
-                                        [..input_port_channels[port].min(MAX_PORT_CHANNELS)],
-                                }
-                            } else {
-                                AudioInputBus { channels: &[] }
-                            }
-                        });
+                    let mut in_buses: [MaybeUninit<AudioInputBus<'_>>; MAX_NODE_PORTS] =
+                        std::array::from_fn(|_| MaybeUninit::uninit());
+                    for (port, bus_slot) in in_buses.iter_mut().enumerate().take(input_port_count) {
+                        let count = input_port_channels[port].min(MAX_PORT_CHANNELS);
+                        // SAFETY: the first `count` slots of `in_tables[port]` were written above.
+                        let channels: &[&[f32]] =
+                            unsafe { assume_init_slice(&in_tables[port][..count]) };
+                        bus_slot.write(AudioInputBus { channels });
+                    }
+                    // SAFETY: every entry of `in_buses[..input_port_count]` was written above.
+                    let input_buses: &[AudioInputBus<'_>] =
+                        unsafe { assume_init_slice(&in_buses[..input_port_count]) };
 
                     let output_port_count = output_port_channels.len().min(MAX_NODE_PORTS);
                     let mut out_channels = &mut output_buffers[out_start..out_start + out_count];
@@ -2252,7 +2272,7 @@ impl CompiledGraph {
                         sample_rate: sample_rate_value,
                         num_samples: n,
                         parameters: &parameters[..count],
-                        inputs: &input_buses[..input_port_count],
+                        inputs: input_buses,
                         outputs: output_buses,
                         midi_in: midi_input_buffers.as_slice(),
                         midi_out: midi_output_buffers.as_mut_slice(),
@@ -2337,12 +2357,20 @@ fn sort_midi_events(events: &mut [MidiEvent]) {
 }
 
 /// Flushes non-finite values and denormals to zero.
+///
+/// A float is finite and normal (or zero) exactly when its exponent bits are neither all zero
+/// (zero / subnormal) nor all one (infinity / NaN). Bit testing avoids floating-point compares
+/// in the per-sample audio loops and normalizes `-0.0` to `0.0`.
 #[inline]
 fn sanitize(value: f32) -> f32 {
-    if value.is_finite() && (value == 0.0 || value.abs() >= f32::MIN_POSITIVE) {
-        value
-    } else {
+    const EXPONENT_MASK: u32 = 0x7f80_0000;
+    const EXPONENT_MAX: u32 = EXPONENT_MASK;
+    let bits = value.to_bits();
+    let exponent = bits & EXPONENT_MASK;
+    if exponent == 0 || exponent == EXPONENT_MAX {
         0.0
+    } else {
+        f32::from_bits(bits)
     }
 }
 
@@ -2355,6 +2383,17 @@ unsafe fn assume_init_slice_mut<T>(slots: &mut [MaybeUninit<T>]) -> &mut [T] {
     // SAFETY: guaranteed by the caller's contract; all values are valid `T` and the aliasing
     // rules are those of the original mutable borrow of `slots`.
     &mut *(&mut slots[..] as *mut [MaybeUninit<T>] as *mut [T])
+}
+
+/// Splits a contiguous `&[MaybeUninit<T>]` into `&[T]`.
+///
+/// # Safety
+/// The caller must have initialized every element of `slots`. `MaybeUninit<T>` has the same
+/// size and alignment as `T`.
+unsafe fn assume_init_slice<T>(slots: &[MaybeUninit<T>]) -> &[T] {
+    // SAFETY: guaranteed by the caller's contract; all values are valid `T` and the shared
+    // borrow of `slots` is preserved.
+    &*(slots as *const [MaybeUninit<T>] as *const [T])
 }
 
 /// Converts a graph error into a [`HostError`].

@@ -26,7 +26,7 @@ const WASAPI_TARGET_PERIOD_MS: u32 = 25;
 #[cfg(target_os = "windows")]
 const WASAPI_MIN_PERIOD_SIZE: u32 = 2048;
 #[cfg(target_os = "windows")]
-const DEFAULT_SAMPLE_RATE: u32 = 48_000;
+const DEFAULT_SAMPLE_RATE: f64 = 48_000.0;
 
 fn main() {
     let args = adjust_standalone_args(std::env::args().collect());
@@ -38,9 +38,13 @@ fn main() {
 /// Smallest power-of-two period (at least 2048 frames) that leaves enough headroom for the
 /// CPAL/WASAPI callback at `sample_rate`.
 #[cfg(target_os = "windows")]
-fn wasapi_min_period_size(sample_rate: u32) -> u32 {
-    let sample_rate = sample_rate.max(8_000) as u64;
-    let target = ((sample_rate * u64::from(WASAPI_TARGET_PERIOD_MS)) / 1_000 + 1) as u32;
+fn wasapi_min_period_size(sample_rate: f64) -> u32 {
+    let sample_rate = if sample_rate.is_finite() && sample_rate > 0.0 {
+        sample_rate.max(8_000.0)
+    } else {
+        DEFAULT_SAMPLE_RATE
+    };
+    let target = (sample_rate * f64::from(WASAPI_TARGET_PERIOD_MS) / 1_000.0).ceil() as u32;
     target.next_power_of_two().max(WASAPI_MIN_PERIOD_SIZE)
 }
 
@@ -52,6 +56,7 @@ fn adjust_standalone_args(mut args: Vec<String>) -> Vec<String> {
     let mut sample_rate = DEFAULT_SAMPLE_RATE;
     let mut period_value: Option<u32> = None;
     let mut period_index: Option<usize> = None;
+    let mut period_attached = false;
 
     let mut index = 1;
     while index < args.len() {
@@ -66,7 +71,7 @@ fn adjust_standalone_args(mut args: Vec<String>) -> Vec<String> {
             }
             "-r" | "--sample-rate" => {
                 if let Some(value) = args.get(index + 1) {
-                    if let Ok(rate) = value.parse::<u32>() {
+                    if let Ok(rate) = value.parse::<f64>() {
                         sample_rate = rate;
                     }
                     index += 2;
@@ -77,6 +82,7 @@ fn adjust_standalone_args(mut args: Vec<String>) -> Vec<String> {
                 if let Some(value) = args.get(index + 1) {
                     period_value = value.parse::<u32>().ok();
                     period_index = Some(index + 1);
+                    period_attached = false;
                     index += 2;
                     continue;
                 }
@@ -85,13 +91,29 @@ fn adjust_standalone_args(mut args: Vec<String>) -> Vec<String> {
                 backend = value["--backend=".len()..].to_string();
             }
             value if value.starts_with("--sample-rate=") => {
-                if let Ok(rate) = value["--sample-rate=".len()..].parse::<u32>() {
+                if let Ok(rate) = value["--sample-rate=".len()..].parse::<f64>() {
                     sample_rate = rate;
                 }
             }
             value if value.starts_with("--period-size=") => {
                 period_value = value["--period-size=".len()..].parse::<u32>().ok();
                 period_index = Some(index);
+                period_attached = true;
+            }
+            value if value.starts_with("-b") && value.len() > 2 => {
+                backend = value[2..].to_string();
+            }
+            value if value.starts_with("-r") && value.len() > 2 => {
+                if let Ok(rate) = value[2..].parse::<f64>() {
+                    sample_rate = rate;
+                }
+            }
+            value if value.starts_with("-p") && value.len() > 2 && !value.starts_with("--") => {
+                if let Ok(period) = value[2..].parse::<u32>() {
+                    period_value = Some(period);
+                    period_index = Some(index);
+                    period_attached = true;
+                }
             }
             _ => {}
         }
@@ -102,19 +124,19 @@ fn adjust_standalone_args(mut args: Vec<String>) -> Vec<String> {
     if !uses_wasapi {
         return args;
     }
-    let minimum = wasapi_min_period_size(if sample_rate == 0 {
-        DEFAULT_SAMPLE_RATE
-    } else {
-        sample_rate
-    });
+    let minimum = wasapi_min_period_size(sample_rate);
     match (period_index, period_value) {
         (Some(index), Some(value)) if value < minimum => {
             eprintln!(
                 "AllTogetherPlugin: --period-size {value} is below the safe minimum for WASAPI \
                  ({minimum} frames at {sample_rate} Hz); using {minimum}."
             );
-            if args[index].starts_with("--period-size=") {
-                args[index] = format!("--period-size={minimum}");
+            if period_attached {
+                if args[index].starts_with("--period-size=") {
+                    args[index] = format!("--period-size={minimum}");
+                } else {
+                    args[index] = format!("-p{minimum}");
+                }
             } else {
                 args[index] = minimum.to_string();
             }
@@ -168,6 +190,28 @@ mod tests {
         assert_eq!(period_value(&adjusted), Some(8192));
         let adjusted = adjust_standalone_args(args(&["AllTogetherPlugin.exe", "-r", "44100"]));
         assert_eq!(period_value(&adjusted), Some(2048));
+        let adjusted = adjust_standalone_args(args(&[
+            "AllTogetherPlugin.exe",
+            "--sample-rate=96000.0",
+        ]));
+        assert_eq!(period_value(&adjusted), Some(4096));
+    }
+
+    #[test]
+    fn attached_short_options_and_clamped_attached_period_are_supported() {
+        let unchanged = adjust_standalone_args(args(&[
+            "AllTogetherPlugin.exe",
+            "-bwasapi",
+            "-r96000",
+            "-p4096",
+        ]));
+        assert_eq!(
+            unchanged.iter().filter(|arg| arg.starts_with("-p")).count(),
+            1
+        );
+        assert!(unchanged.iter().any(|arg| arg == "-p4096"));
+        let clamped = adjust_standalone_args(args(&["AllTogetherPlugin.exe", "-p512"]));
+        assert!(clamped.iter().any(|arg| arg == "-p2048"), "{clamped:?}");
     }
 
     #[test]

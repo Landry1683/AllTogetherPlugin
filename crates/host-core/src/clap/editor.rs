@@ -9,6 +9,7 @@ use std::ffi::c_void;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use clack_extensions::gui::{GuiApiType, GuiConfiguration, GuiSize, PluginGui, Window};
 use clack_host::prelude::*;
@@ -42,6 +43,8 @@ pub(crate) struct ClapEditor {
 struct EditorState {
     window: Option<HostedWindow>,
     opening: bool,
+    /// True when `opening` is a task queued on `gui_queue`.
+    opening_queued: bool,
     pending_error: Option<String>,
 }
 
@@ -157,6 +160,7 @@ impl ClapEditor {
             state: Arc::new(Mutex::new(EditorState {
                 window: None,
                 opening: false,
+                opening_queued: false,
                 pending_error: None,
             })),
             terminated: Arc::new(AtomicBool::new(false)),
@@ -172,10 +176,21 @@ impl ClapEditor {
     /// destroyed. Called before the plugin instance is released, on a non-audio thread.
     pub(crate) fn shutdown(&self) {
         self.terminated.store(true, Ordering::Release);
-        let window = {
+        let queue_owner = self
+            .gui_queue
+            .as_ref()
+            .is_some_and(|queue| queue.is_owner_thread());
+        let started = Instant::now();
+        let window = loop {
             let mut state = self.lock_state();
-            state.opening = false;
-            state.window.take()
+            if !state.opening || (state.opening_queued && queue_owner) {
+                break state.window.take();
+            }
+            drop(state);
+            if started.elapsed() >= Duration::from_secs(5) {
+                break self.lock_state().window.take();
+            }
+            std::thread::sleep(Duration::from_millis(2));
         };
         if let Some(mut window) = window {
             window.close();
@@ -220,10 +235,17 @@ impl PluginEditor for ClapEditor {
         let title = format!("{} — AllTogetherPlugin", self.name);
         if let Some(queue) = &self.gui_queue {
             let mut state = self.lock_state();
+            if self.terminated.load(Ordering::Acquire) {
+                return Err(HostError::InvalidState(tr(
+                    "the hosted plugin is unloaded",
+                    "le plugin hébergé est déchargé",
+                )));
+            }
             if state.window.as_ref().is_some_and(HostedWindow::is_open) || state.opening {
                 return Ok(());
             }
             state.opening = true;
+            state.opening_queued = true;
             state.pending_error = None;
             drop(state);
 
@@ -235,6 +257,7 @@ impl PluginEditor for ClapEditor {
                 if terminated.load(Ordering::Acquire) {
                     let mut guard = lock_editor_state(&state);
                     guard.opening = false;
+                    guard.opening_queued = false;
                     return;
                 }
                 let attach = make_clap_attach(main);
@@ -247,17 +270,22 @@ impl PluginEditor for ClapEditor {
                 ) {
                     Ok(window) => {
                         let mut guard = lock_editor_state(&state);
-                        guard.opening = false;
                         if terminated.load(Ordering::Acquire) {
                             drop(guard);
                             drop(window);
+                            let mut guard = lock_editor_state(&state);
+                            guard.opening = false;
+                            guard.opening_queued = false;
                             return;
                         }
                         guard.window = Some(window);
+                        guard.opening = false;
+                        guard.opening_queued = false;
                     }
                     Err(err) => {
                         let mut guard = lock_editor_state(&state);
                         guard.opening = false;
+                        guard.opening_queued = false;
                         guard.pending_error = Some(err);
                     }
                 }
@@ -266,17 +294,51 @@ impl PluginEditor for ClapEditor {
         }
 
         // Fallback for tools/tests without an installed editor host thread.
+        let mut state = self.lock_state();
+        if self.terminated.load(Ordering::Acquire) {
+            return Err(HostError::InvalidState(tr(
+                "the hosted plugin is unloaded",
+                "le plugin hébergé est déchargé",
+            )));
+        }
+        if state.window.as_ref().is_some_and(HostedWindow::is_open) || state.opening {
+            return Ok(());
+        }
+        state.opening = true;
+        state.opening_queued = false;
+        state.pending_error = None;
+        drop(state);
+
         let attach = make_clap_attach(Arc::clone(&self.main));
-        let window = HostedWindow::spawn(
+        match HostedWindow::spawn(
             title,
             DEFAULT_WIDTH,
             DEFAULT_HEIGHT,
             Arc::clone(&self.hwnd),
             attach,
-        )
-        .map_err(HostError::Other)?;
-        self.lock_state().window = Some(window);
-        Ok(())
+        ) {
+            Ok(window) => {
+                let mut state = self.lock_state();
+                if self.terminated.load(Ordering::Acquire) {
+                    drop(state);
+                    drop(window);
+                    self.lock_state().opening = false;
+                    return Err(HostError::InvalidState(tr(
+                        "the hosted plugin is unloaded",
+                        "le plugin hébergé est déchargé",
+                    )));
+                }
+                state.window = Some(window);
+                state.opening = false;
+                Ok(())
+            }
+            Err(err) => {
+                let mut state = self.lock_state();
+                state.opening = false;
+                state.pending_error = Some(err.clone());
+                Err(HostError::Other(err))
+            }
+        }
     }
 
     fn close(&self) {

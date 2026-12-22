@@ -87,13 +87,32 @@ pub const MACRO_COLOR_PALETTE: [[u8; 3]; 8] = [
 /// never locks.
 pub struct MacroPoolRouter {
     slots: [AtomicPtr<AtomicU32>; MACRO_POOL_COUNT],
+    /// Previous macro value atomics kept alive for the lifetime of the router: a lock-free
+    /// `store()` callback may have loaded an old slot pointer just before the loader rerouted
+    /// that slot, so the old atomic must not be freed until no callback can reach it anymore.
+    /// Only the loader thread locks this (never the audio thread or `store()`).
+    retired: Mutex<Vec<Arc<AtomicU32>>>,
 }
 
 impl MacroPoolRouter {
     pub fn new() -> Self {
         Self {
             slots: std::array::from_fn(|_| AtomicPtr::new(null_mut())),
+            retired: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Keeps replaced macro value atomics alive. Called on the loader thread after `route()` has
+    /// published the new pointers (off the audio thread, never called by `store()`).
+    fn retire(&self, values: Vec<Arc<AtomicU32>>) {
+        if values.is_empty() {
+            return;
+        }
+        let mut retired = self
+            .retired
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        retired.extend(values);
     }
 
     /// Clears every slot (no macro is routable).
@@ -549,6 +568,20 @@ impl HostedParamMapping {
                 f32::NAN
             };
             slot.store(value.to_bits(), Ordering::Release);
+        }
+    }
+
+    /// Stores the last delivered host value only when slot `index` is still bound to
+    /// `hosted_id`. During a rebuild the loader updates the bindings before the audio thread
+    /// swaps graphs; an old graph wrapper must not overwrite the bookkeeping of a newly shifted
+    /// binding (which could make the new wrapper skip resending the correct value).
+    fn set_host_last_for(&self, index: usize, hosted_id: ParamId, value: f32) {
+        let bound = self.entries.get(index).is_some_and(|entry| {
+            let raw = entry.load(Ordering::Acquire);
+            raw != 0 && (raw as u32) == hosted_id
+        });
+        if bound {
+            self.set_host_last(index, value);
         }
     }
 }
@@ -1010,7 +1043,8 @@ impl HostedPlugin {
             if self.macro_target_active(binding.hosted_id) {
                 // The macro drives this parameter for now; mark the generic delivery as unknown
                 // so disabling the macro later resends the touched host value.
-                self.mapping.set_host_last(index, f32::NAN);
+                self.mapping
+                    .set_host_last_for(index, binding.hosted_id, f32::NAN);
                 continue;
             }
             let Some(&raw) = control_values.get(index) else {
@@ -1022,7 +1056,8 @@ impl HostedPlugin {
             let value = raw.clamp(0.0, 1.0);
             if value != self.host_last[index] {
                 self.host_last[index] = value;
-                self.mapping.set_host_last(index, value);
+                self.mapping
+                    .set_host_last_for(index, binding.hosted_id, value);
                 if self.param_changes.len() < self.param_changes.capacity() {
                     self.param_changes.push(ParamChange {
                         id: binding.hosted_id,
@@ -1531,6 +1566,9 @@ pub struct SlotShared {
     midi_cc: Arc<MidiCcState>,
     command_tx: Mutex<Sender<LoaderCommand>>,
     status: Mutex<SlotStatus>,
+    /// Incremented after every `SlotStatus` update so the UI can reuse its snapshot instead of
+    /// cloning the full graph description every frame (lock-free revision check).
+    status_revision: AtomicU64,
 }
 
 impl SlotShared {
@@ -1816,6 +1854,12 @@ impl SlotShared {
     fn update_status(&self, update: impl FnOnce(&mut SlotStatus)) {
         let mut status = self.lock_status();
         update(&mut status);
+        self.status_revision.fetch_add(1, Ordering::Release);
+    }
+
+    /// Revision of the UI status snapshot; changes whenever [`SlotShared::status`] changed.
+    pub fn status_revision(&self) -> u64 {
+        self.status_revision.load(Ordering::Acquire)
     }
 
     /// Audio thread only: installs the staged graph as the active one, if the retired slot is
@@ -2274,6 +2318,13 @@ impl ModulePlan {
         } else {
             saved.splitter_rest_enabled
         };
+        if kind == ModuleKind::MidiSplitter && state.splitter_rest_enabled {
+            // Older/partial payloads may carry the legacy boolean without the matching exposed
+            // parameter: the parameter is now the single source of truth.
+            if let Some(rest) = state.params.first_mut() {
+                *rest = 1.0;
+            }
+        }
         for (index, rule) in saved
             .splitter_rules
             .iter()
@@ -2911,13 +2962,13 @@ impl GraphPlan {
                     let audio_inputs: Vec<usize> = plugin
                         .audio_inputs
                         .iter()
-                        .take(16)
+                        .take(MAX_BUSES)
                         .map(|&channels| channels.clamp(1, MAX_CHANNELS))
                         .collect();
                     let audio_outputs: Vec<usize> = plugin
                         .audio_outputs
                         .iter()
-                        .take(16)
+                        .take(MAX_BUSES)
                         .map(|&channels| channels.clamp(1, MAX_CHANNELS))
                         .collect();
                     PlanKind::Plugin(PluginPlan {
@@ -3156,16 +3207,16 @@ fn same_audio_structure(a: &GraphPlan, b: &GraphPlan) -> bool {
             (PlanKind::Plugin(left), PlanKind::Plugin(right)) => {
                 left.path == right.path && left.missing == right.missing
             }
+            // Mixer lane settings are shared live through `MixerControl` atomics: changing them
+            // (or undoing/redoing a change) never requires rebuilding the compiled graph.
             (
                 PlanKind::Mixer {
-                    lanes: left_lanes,
-                    settings: left_settings,
+                    lanes: left_lanes, ..
                 },
                 PlanKind::Mixer {
-                    lanes: right_lanes,
-                    settings: right_settings,
+                    lanes: right_lanes, ..
                 },
-            ) => left_lanes == right_lanes && left_settings == right_settings,
+            ) => left_lanes == right_lanes,
             _ => false,
         }
     })
@@ -4405,14 +4456,22 @@ impl Loader {
             }
             LoaderCommand::RestorePatch(saved) => {
                 let (restored, warnings) = GraphPlan::from_saved_patch(&saved);
+                let previous_macro_values: Vec<Arc<AtomicU32>> = self
+                    .plan
+                    .macros
+                    .iter()
+                    .map(|definition| Arc::clone(&definition.value))
+                    .collect();
                 self.plan = restored;
                 self.pending_place_nodes.clear();
                 self.last_connection_gain = None;
                 self.last_module_update = None;
                 self.last_sequencer_update = None;
-                // Drop references to the previous macros safely: re-route immediately so no
-                // callback can reach a value atomic that is about to be dropped.
+                // Re-route immediately so callbacks use the restored macros; the previous value
+                // atomics stay alive in the router's retired list for callbacks that loaded an
+                // old slot pointer just before the rerouting.
                 self.route_macro_pool();
+                self.macro_router.retire(previous_macro_values);
                 self.undo_stack.clear();
                 self.redo_stack.clear();
                 self.built_plan = None;
@@ -4692,7 +4751,24 @@ impl Loader {
             .plan
             .nodes
             .iter()
-            .map(|node| (node.id, node.name.clone(), node.position))
+            .map(|node| {
+                let kind = match node.kind {
+                    PlanKind::Input => NodeKind::Input,
+                    PlanKind::Output { .. } => NodeKind::Output,
+                    PlanKind::Plugin(_) => NodeKind::Plugin,
+                    PlanKind::Mixer { .. } => NodeKind::Mixer,
+                    PlanKind::Module(_) => NodeKind::Module,
+                };
+                let module_kind = match &node.kind {
+                    PlanKind::Module(module) => Some(module.kind),
+                    _ => None,
+                };
+                (
+                    node.id,
+                    localize_status_node_name(&node.name, kind, module_kind),
+                    node.position,
+                )
+            })
             .collect();
         let module_nodes: Vec<(NodeId, ModuleKind, Arc<ModuleControl>)> = self
             .plan
@@ -5964,6 +6040,7 @@ impl PluginSlot {
             midi_cc: Arc::new(MidiCcState::new()),
             command_tx: Mutex::new(tx),
             status: Mutex::new(SlotStatus::default()),
+            status_revision: AtomicU64::new(0),
         });
         let persist = PersistedPatch::new(
             Arc::clone(&shared),
@@ -6037,9 +6114,11 @@ impl PluginSlot {
         self.shared.latency_samples.load(Ordering::Acquire)
     }
 
-    /// Clears the MIDI input list for the next block (host wrapper, audio thread).
+    /// Clears the MIDI input list for the next block (host wrapper, audio thread). Also drops
+    /// the previous block's MIDI output so a zero-sample block never resends stale events.
     pub fn clear_midi_input(&mut self) {
         self.midi_in_buf.clear();
+        self.midi_out_buf.clear();
     }
 
     /// Adds one MIDI event to the next block; events past the preallocated capacity are dropped.
@@ -6340,43 +6419,49 @@ impl PluginSlot {
         }
 
         if processed {
-            // Main DAW output: crossfade from the dry input to the graph output (5 ms ramp).
-            for channel_index in 0..main_channels {
-                let Some(out) = channels[channel_index].get_mut(..num_samples) else {
-                    continue;
-                };
-                let dry_channel = &dry_scratch[channel_index][..num_samples];
-                for (sample_index, (out_sample, &dry_sample)) in
-                    out.iter_mut().zip(dry_channel.iter()).enumerate()
-                {
-                    let gain = fade.gain_at(sample_index);
-                    let wet_sample = *out_sample;
-                    let mixed = dry_sample + (wet_sample - dry_sample) * gain;
-                    *out_sample = if mixed.is_finite()
-                        && (mixed == 0.0 || mixed.abs() >= f32::MIN_POSITIVE)
-                    {
-                        mixed
-                    } else {
-                        0.0
+            // The graph's Output node already writes sanitized samples to every DAW output
+            // channel. In steady state (fade fully open) leave the buffers untouched instead of
+            // touching up to 64 channels with a unity-gain multiply every block.
+            let fully_wet = fade.gain >= 1.0 && fade.target >= 1.0;
+            if !fully_wet {
+                // Main DAW output: crossfade from the dry input to the graph output (5 ms ramp).
+                for channel_index in 0..main_channels {
+                    let Some(out) = channels[channel_index].get_mut(..num_samples) else {
+                        continue;
                     };
+                    let dry_channel = &dry_scratch[channel_index][..num_samples];
+                    for (sample_index, (out_sample, &dry_sample)) in
+                        out.iter_mut().zip(dry_channel.iter()).enumerate()
+                    {
+                        let gain = fade.gain_at(sample_index);
+                        let wet_sample = *out_sample;
+                        let mixed = dry_sample + (wet_sample - dry_sample) * gain;
+                        *out_sample = if mixed.is_finite()
+                            && (mixed == 0.0 || mixed.abs() >= f32::MIN_POSITIVE)
+                        {
+                            mixed
+                        } else {
+                            0.0
+                        };
+                    }
                 }
-            }
-            // Additional stereo outputs to the DAW: no dry signal, only fade the graph output in
-            // from silence so graph swaps do not click.
-            for channel in channels.iter_mut().skip(main_channels) {
-                let Some(out) = channel.get_mut(..num_samples) else {
-                    continue;
-                };
-                for (sample_index, out_sample) in out.iter_mut().enumerate() {
-                    let gain = fade.gain_at(sample_index);
-                    let mixed = *out_sample * gain;
-                    *out_sample = if mixed.is_finite()
-                        && (mixed == 0.0 || mixed.abs() >= f32::MIN_POSITIVE)
-                    {
-                        mixed
-                    } else {
-                        0.0
+                // Additional stereo outputs to the DAW: no dry signal, only fade the graph output
+                // in from silence so graph swaps do not click.
+                for channel in channels.iter_mut().skip(main_channels) {
+                    let Some(out) = channel.get_mut(..num_samples) else {
+                        continue;
                     };
+                    for (sample_index, out_sample) in out.iter_mut().enumerate() {
+                        let gain = fade.gain_at(sample_index);
+                        let mixed = *out_sample * gain;
+                        *out_sample = if mixed.is_finite()
+                            && (mixed == 0.0 || mixed.abs() >= f32::MIN_POSITIVE)
+                        {
+                            mixed
+                        } else {
+                            0.0
+                        };
+                    }
                 }
             }
         } else {

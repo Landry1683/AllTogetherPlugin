@@ -453,7 +453,11 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String>
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "data".to_string());
-    let temp_path = path.with_file_name(format!("{file_name}.tmp-{}", std::process::id()));
+    let unique = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp_path = path.with_file_name(format!(
+        "{file_name}.tmp-{}-{unique}",
+        std::process::id()
+    ));
     fs::write(&temp_path, json)
         .map_err(|err| tr_fmt!("could not write '{}': {err}", "écriture de '{}' impossible : {err}", temp_path.display()))?;
     if let Err(err) = fs::rename(&temp_path, path) {
@@ -590,6 +594,24 @@ fn scan_temp_paths() -> (PathBuf, PathBuf) {
     )
 }
 
+/// Kills a scanner child process and waits briefly for it, never blocking indefinitely if the
+/// kill fails.
+fn terminate_child(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}
+
 fn truncate_message(message: &str, max_chars: usize) -> String {
     let collapsed: String = message.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.chars().count() <= max_chars {
@@ -658,21 +680,19 @@ pub fn scan_plugin_process(
         }
     };
 
-    let deadline = Instant::now().checked_add(timeout);
+    let started = Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if cancel() {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_child(&mut child);
                     let _ = fs::remove_file(&output_path);
                     let _ = fs::remove_file(&error_path);
                     return ScanOneOutcome::Cancelled;
                 }
-                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                if started.elapsed() >= timeout {
+                    terminate_child(&mut child);
                     let _ = fs::remove_file(&output_path);
                     let _ = fs::remove_file(&error_path);
                     return ScanOneOutcome::Failed(tr_fmt!(
@@ -683,8 +703,7 @@ pub fn scan_plugin_process(
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_child(&mut child);
                 let _ = fs::remove_file(&output_path);
                 let _ = fs::remove_file(&error_path);
                 return ScanOneOutcome::Failed(host_core::tr_fmt!(

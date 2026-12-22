@@ -488,6 +488,9 @@ fn run(opts: Options) -> Result<(), HostError> {
         ));
     }
 
+    // Configure first: some plugins negotiate their bus layout during activation and
+    // `configure()` refreshes the declared buses, so buffers must be sized afterwards.
+    plugin.configure(opts.sample_rate, opts.block_size)?;
     let input_layout = plugin.audio_input_buses().to_vec();
     let output_layout = plugin.audio_output_buses().to_vec();
     let mut input_data: Vec<Vec<Vec<f32>>> = input_layout
@@ -499,7 +502,6 @@ fn run(opts: Options) -> Result<(), HostError> {
         .map(|bus| vec![vec![0.0f32; opts.block_size]; bus.channel_count])
         .collect();
 
-    plugin.configure(opts.sample_rate, opts.block_size)?;
     plugin.start()?;
     println!(
         "Latence après démarrage (activation + traitement actif) : {} échantillon(s)",

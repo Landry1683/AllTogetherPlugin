@@ -165,11 +165,11 @@ impl IPlugFrameTrait for PlugFrame {
         if hwnd == 0 {
             return kResultOk;
         }
-        // The synchronous `WM_SIZE` sent by `SetWindowPos` forwards the new client size to the
-        // view through `IPlugView::onSize`.
+        // Post the resize to the window's owner thread: synchronous `WM_SIZE` inside the plugin's
+        // `onSize`/`setFrame` call would re-enter `IPlugView::onSize` recursively.
         #[cfg(windows)]
         {
-            if crate::editor::resize_window_client(hwnd, width, height) {
+            if crate::editor::request_window_resize(hwnd, width, height) {
                 kResultOk
             } else {
                 kResultFalse
@@ -602,6 +602,10 @@ impl Class for MemoryStream {
     type Interfaces = (IBStream,);
 }
 
+/// Hard upper bound for in-memory VST3 state streams: protects the host from a plugin seeking or
+/// writing an absurd amount of memory.
+const MAX_MEMORY_STREAM_BYTES: usize = 256 * 1024 * 1024;
+
 impl IBStreamTrait for MemoryStream {
     unsafe fn read(
         &self,
@@ -653,10 +657,15 @@ impl IBStreamTrait for MemoryStream {
             // SAFETY: the caller guarantees `buffer` is readable for `numBytes` bytes.
             unsafe { std::slice::from_raw_parts(buffer as *const u8, numBytes as usize) }
         };
+        let Some(end) = pos.checked_add(src.len()) else {
+            return kInvalidArgument;
+        };
+        if pos > MAX_MEMORY_STREAM_BYTES || end > MAX_MEMORY_STREAM_BYTES {
+            return kInvalidArgument;
+        }
         if pos > data.len() {
             data.resize(pos, 0);
         }
-        let end = pos + src.len();
         if end > data.len() {
             data.resize(end, 0);
         }
@@ -675,12 +684,15 @@ impl IBStreamTrait for MemoryStream {
         let len = self.data.borrow().len() as i64;
         let current = self.position.get() as i64;
         let new_pos = match mode as IBStream_::IStreamSeekMode {
-            IBStream_::IStreamSeekMode_::kIBSeekSet => pos,
-            IBStream_::IStreamSeekMode_::kIBSeekCur => current + pos,
-            IBStream_::IStreamSeekMode_::kIBSeekEnd => len + pos,
+            IBStream_::IStreamSeekMode_::kIBSeekSet => Some(pos),
+            IBStream_::IStreamSeekMode_::kIBSeekCur => current.checked_add(pos),
+            IBStream_::IStreamSeekMode_::kIBSeekEnd => len.checked_add(pos),
             _ => return kInvalidArgument,
         };
-        if new_pos < 0 {
+        let Some(new_pos) = new_pos else {
+            return kInvalidArgument;
+        };
+        if new_pos < 0 || new_pos as u64 > MAX_MEMORY_STREAM_BYTES as u64 {
             return kInvalidArgument;
         }
         self.position.set(new_pos as usize);

@@ -34,6 +34,11 @@ const FX_FEATURE: &str = "fx-plugin";
 const FX_BUNDLE_NAME: &str = "AllTogetherPluginFX";
 
 fn main() -> Result<()> {
+    // Always resolve bundler.toml, target/ and the copied artifacts from the workspace root,
+    // even when `cargo xtask` is invoked from a subdirectory.
+    if let Some(root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
+        std::env::set_current_dir(root).context("Could not enter the workspace root directory")?;
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let bundles_plugin = bundles_plugin(&args, PLUGIN_PACKAGE);
     // Build the FX variant first. The standard build below then leaves the standard DLL in

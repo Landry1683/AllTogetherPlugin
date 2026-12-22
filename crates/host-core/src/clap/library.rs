@@ -17,7 +17,11 @@ pub(crate) fn resolve_clap_binary(path: &Path) -> Result<PathBuf> {
         path: path.to_path_buf(),
         source,
     })?;
-    if !binary.is_file() {
+    let is_clap_extension = binary
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("clap"));
+    if !binary.is_file() || !is_clap_extension {
         return Err(HostError::Other(tr_fmt!(
             "invalid CLAP plugin '{}': expected a .clap file",
             "plugin CLAP invalide '{}' : un fichier .clap est attendu",

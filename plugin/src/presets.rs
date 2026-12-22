@@ -146,8 +146,32 @@ pub fn write_preset_file(path: &Path, patch: &SavedPatch) -> Result<(), String> 
     }
     let json = serde_json::to_string_pretty(patch)
         .map_err(|err| tr_fmt!("could not serialize preset: {err}", "sérialisation du preset impossible : {err}"))?;
-    fs::write(path, json)
-        .map_err(|err| tr_fmt!("could not write '{}': {err}", "écriture de '{}' impossible : {err}", path.display()))
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "preset".to_string());
+    static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let temp_path = path.with_file_name(format!(
+        "{file_name}.tmp-{}-{}",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    fs::write(&temp_path, json).map_err(|err| {
+        tr_fmt!(
+            "could not write '{}': {err}",
+            "écriture de '{}' impossible : {err}",
+            temp_path.display()
+        )
+    })?;
+    if let Err(err) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(tr_fmt!(
+            "could not write '{}': {err}",
+            "écriture de '{}' impossible : {err}",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Reads and parses a preset file.

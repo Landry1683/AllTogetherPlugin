@@ -227,9 +227,9 @@ mod imp {
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW,
         GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetParent, GetWindowThreadProcessId,
-        IsWindow, PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-        GA_ROOT, GA_ROOTOWNER, GUITHREADINFO, HHOOK, KBDLLHOOKSTRUCT, WH_KEYBOARD_LL, WM_KEYDOWN,
-        WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        IsWindow, PeekMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage,
+        UnhookWindowsHookEx, GA_ROOT, GA_ROOTOWNER, GUITHREADINFO, HHOOK, KBDLLHOOKSTRUCT,
+        PM_NOREMOVE, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
     };
 
     struct HookContext {
@@ -286,21 +286,29 @@ mod imp {
                         SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), instance, 0)
                     } {
                         Ok(hook) => {
+                            // Create the thread message queue before publishing readiness so a
+                            // later `PostThreadMessageW(WM_QUIT)` from `Drop` cannot fail.
+                            let mut msg =
+                                unsafe { zeroed::<windows::Win32::UI::WindowsAndMessaging::MSG>() };
+                            // SAFETY: `msg` is writable and this only creates the calling
+                            // thread's message queue.
+                            let _ = unsafe { PeekMessageW(&mut msg, HWND(0), 0, 0, PM_NOREMOVE) };
                             // SAFETY: GetCurrentThreadId only reads the calling thread id.
                             let thread_id = unsafe { GetCurrentThreadId() };
-                            let _ = ready_tx.send(Ok((thread_id, hook)));
-                            let mut msg = unsafe { zeroed::<windows::Win32::UI::WindowsAndMessaging::MSG>() };
-                            loop {
-                                // SAFETY: `msg` is writable; a null HWND retrieves thread
-                                // messages, which is how low-level hook callbacks are delivered.
-                                let status = unsafe { GetMessageW(&mut msg, HWND(0), 0, 0) };
-                                if status.0 <= 0 {
-                                    break;
-                                }
-                                // SAFETY: `msg` was filled by GetMessageW.
-                                unsafe {
-                                    let _ = TranslateMessage(&msg);
-                                    DispatchMessageW(&msg);
+                            if ready_tx.send(Ok((thread_id, hook))).is_ok() {
+                                loop {
+                                    // SAFETY: `msg` is writable; a null HWND retrieves thread
+                                    // messages, which is how low-level hook callbacks are
+                                    // delivered.
+                                    let status = unsafe { GetMessageW(&mut msg, HWND(0), 0, 0) };
+                                    if status.0 <= 0 {
+                                        break;
+                                    }
+                                    // SAFETY: `msg` was filled by GetMessageW.
+                                    unsafe {
+                                        let _ = TranslateMessage(&msg);
+                                        DispatchMessageW(&msg);
+                                    }
                                 }
                             }
                             // SAFETY: `hook` was installed by this thread and is not used after.
@@ -390,33 +398,48 @@ mod imp {
         if target == 0 {
             return false;
         }
-        let target = HWND(target);
+        let target_hwnd = HWND(target);
         // SAFETY: IsWindow only checks whether the handle is still a valid window.
-        if !unsafe { IsWindow(target) }.as_bool() {
+        if !unsafe { IsWindow(target_hwnd) }.as_bool() {
             return false;
         }
+        // SAFETY: GetAncestor only queries the window tree.
+        let root = unsafe { GetAncestor(target_hwnd, GA_ROOT) };
+        let root_owner = HWND(root_owner_window(target));
+        let is_host_root = |window: HWND| {
+            window.0 != 0 && (window == root_owner || window == root)
+        };
+        // Returns whether `window` is a host container between the baseview and the DAW root
+        // (e.g. Ableton's plugin wrapper). The DAW's main/root window itself must never count:
+        // otherwise focusing REAPER would make the hook swallow REAPER's own shortcuts.
+        let is_host_container = |window: HWND| {
+            window.0 != 0
+                && !is_host_root(window)
+                && window != target_hwnd
+                && is_ancestor_or_self(window, target_hwnd)
+        };
         if let Some(focus) = focused_window() {
             // Focus is on the baseview window or one of its children.
-            if focus == target || is_ancestor_or_self(target, focus) {
+            if focus == target_hwnd || is_ancestor_or_self(target_hwnd, focus) {
                 return true;
             }
-            // Focus stayed on a host container that contains the editor (Ableton plugin wrapper,
-            // standalone parent window, ...).
-            return is_ancestor_or_self(focus, target);
+            return is_host_container(focus);
         }
         // Some hosts do not expose a focus window through GetGUIThreadInfo. Fall back to checking
-        // whether the editor belongs to the foreground top-level window.
-        // SAFETY: both calls only query the foreground window and the window tree.
+        // whether the editor (or a host container strictly below the DAW root) is the active
+        // foreground window.
+        // SAFETY: GetForegroundWindow only queries the foreground window.
         let foreground = unsafe { GetForegroundWindow() };
         if foreground.0 == 0 {
             return false;
         }
-        if foreground == target {
+        if foreground == target_hwnd || is_ancestor_or_self(target_hwnd, foreground) {
             return true;
         }
-        // SAFETY: GetAncestor with GA_ROOT returns the top-level ancestor of the editor window.
-        let root = unsafe { GetAncestor(target, GA_ROOT) };
-        root == foreground || is_ancestor_or_self(foreground, target)
+        if is_host_root(foreground) {
+            return false;
+        }
+        is_host_container(foreground)
     }
 
     fn key_down(vk: u16) -> bool {

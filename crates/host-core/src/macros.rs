@@ -388,6 +388,9 @@ impl CompiledMacros {
     /// atomics at the start of a block. Empty slices leave the atomics untouched.
     #[inline]
     pub fn apply_pool_values(&self, pool_values: &[f32]) {
+        if pool_values.is_empty() {
+            return;
+        }
         for entry in &self.macros {
             let Some(slot) = entry.pool_slot else {
                 continue;
@@ -424,16 +427,23 @@ impl CompiledMacros {
 /// Sums enabled contributions from a `NodeMacroContext` for one target parameter, clamping the
 /// result to `0..=1`. Returns `None` when no enabled assignment targets `parameter`.
 ///
-/// `assignments` must be sorted by parameter id (as produced by [`MacroPlan::compile`]); a linear
-/// scan is still used so callers do not have to rely on ordering for correctness.
+/// `assignments` must be sorted by parameter id (as produced by [`MacroPlan::compile`]): a binary
+/// search locates the matching parameter range directly.
 #[inline]
 pub fn resolve_node_parameter(context: NodeMacroContext<'_>, parameter: ParamId) -> Option<f32> {
+    // Compiled assignment slices are sorted by parameter id: locate the matching range directly
+    // instead of scanning every assignment of the node for each parameter.
+    let assignments = context.assignments;
+    let start = assignments.partition_point(|assignment| assignment.parameter < parameter);
+    if start >= assignments.len() || assignments[start].parameter != parameter {
+        return None;
+    }
+    let end = start
+        + assignments[start..]
+            .partition_point(|assignment| assignment.parameter == parameter);
     let mut sum = 0.0f32;
     let mut any = false;
-    for assignment in context.assignments {
-        if assignment.parameter != parameter {
-            continue;
-        }
+    for assignment in &assignments[start..end] {
         if let Some(contribution) = assignment.contribution(context.macro_value(assignment.macro_index)) {
             sum += contribution;
             any = true;

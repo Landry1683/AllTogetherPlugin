@@ -742,13 +742,15 @@ impl<V: TogetherVariant> Plugin for AllTogetherPlugin<V> {
     }
 
     fn deactivate(&mut self) {
-        // Standalone: save the session before tearing the graph down (snapshot captures live
-        // hosted-plugin states through the loader thread).
+        // Non-audio thread: hand the active hosted graph back to the loader for disposal. The
+        // loader then captures the latest hosted-plugin states into the persisted patch before
+        // stopping the instances (needed by the standalone autosave below).
+        self.slot.deactivate();
+        // Standalone: save the session after the loader captured the live hosted-plugin states
+        // (snapshot waits for the loader's queued Deactivate + CaptureStates commands).
         if V::STANDALONE_AUTOSAVE {
             save_standalone_autosave(&self.params);
         }
-        // Non-audio thread: hand the active hosted graph back to the loader for disposal.
-        self.slot.deactivate();
     }
 }
 

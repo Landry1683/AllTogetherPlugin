@@ -185,11 +185,13 @@ impl HostGuiImpl for ClapHostShared {
         }
         let width = new_size.width.clamp(1, 16384) as i32;
         let height = new_size.height.clamp(1, 16384) as i32;
-        // Called from the plugin's GUI thread (never the audio thread): resizing the host window
-        // posts WM_SIZE to the editor window thread, which forwards it to the plugin.
+        // Called from the plugin's GUI thread (never the audio thread). The resize is posted to
+        // the window's owner thread instead of running synchronously: `clap_plugin_gui.set_size`
+        // may call this callback while the host holds the plugin instance mutex, and a synchronous
+        // WM_SIZE would re-enter `on_resize` -> mutex deadlock.
         #[cfg(windows)]
         {
-            if crate::editor::resize_window_client(hwnd, width, height) {
+            if crate::editor::request_window_resize(hwnd, width, height) {
                 Ok(())
             } else {
                 Err(ClackHostError::Message(
