@@ -60,8 +60,8 @@ use crate::{HostParamState, PendingHostEdits, TogetherParams};
 // Palette and geometry constants
 // ---------------------------------------------------------------------------------------------
 
-/// Accent of the step-sequencer modulator card (distinct from the LFO cyan and envelope orange).
-const SEQUENCER_COLOR: Color32 = Color32::from_rgb(126, 214, 140);
+/// Accent of the step-sequencer modulator card: matches macro Color 4 (hot pink).
+const SEQUENCER_COLOR: Color32 = Color32::from_rgb(255, 59, 157);
 /// Accent of the Mid/Side splitter card.
 const MID_SIDE_COLOR: Color32 = Color32::from_rgb(124, 204, 240);
 /// Source color of incoming MIDI CC rows in the matrix and assignment overlays.
@@ -159,6 +159,10 @@ const MODULE_CHOICE_DROPDOWN_ID: &str = "together_module_choice_dropdown";
 const MODULE_CHOICE_POPUP_ID: &str = "together_module_choice_popup";
 /// Stable ids for the custom LFO timing buttons and horizontal value sliders.
 const MODULE_LFO_TIMING_ID: &str = "together_module_lfo_timing";
+/// Stable id salt of the step-sequencer page navigation buttons.
+const MODULE_SEQUENCER_PAGE_ID: &str = "together_sequencer_page";
+/// Number of visible step bars per page of the step sequencer (1..8 pages for up to 64 steps).
+const SEQUENCER_STEPS_PER_PAGE: usize = 8;
 const MODULE_VALUE_SLIDER_ID: &str = "together_module_lfo_slider";
 /// Height of the macro strip under the top bar (control row + centered macro knob row).
 const MACRO_STRIP_HEIGHT: f32 = 120.0;
@@ -741,6 +745,8 @@ struct CanvasState {
     selected_connection: Option<Connection>,
     /// Multi-output plugin nodes whose output port grid is hidden to save canvas space.
     hidden_outputs: HashSet<NodeId>,
+    /// Current visible 8-step page of each Step Sequencer node (UI-only state).
+    sequencer_pages: HashMap<NodeId, usize>,
     drag: Drag,
     /// Displayed positions (canvas coordinates), including the live position while dragging.
     positions: HashMap<NodeId, Pos2>,
@@ -762,6 +768,7 @@ impl Default for CanvasState {
             selected_node: None,
             selected_connection: None,
             hidden_outputs: HashSet::new(),
+            sequencer_pages: HashMap::new(),
             drag: Drag::None,
             positions: HashMap::new(),
             known_status_positions: HashMap::new(),
@@ -1248,6 +1255,37 @@ struct ModuleControlLayout {
     splitter_rest: Option<Rect>,
 }
 
+/// Number of 8-step pages needed for `step_count` (1..=64 steps -> 1..=8 pages).
+fn sequencer_page_count(step_count: usize) -> usize {
+    step_count
+        .clamp(1, MODULE_SEQUENCER_MAX_STEPS)
+        .div_ceil(SEQUENCER_STEPS_PER_PAGE)
+        .max(1)
+}
+
+/// Inner drawing area of the sequencer bar display (inside its padding).
+fn sequencer_display_inner(display: Rect, zoom: f32) -> Rect {
+    let pad = (4.0 * zoom).max(2.0);
+    Rect::from_min_max(
+        pos2(display.min.x + pad, display.min.y + pad),
+        pos2(display.max.x - pad, display.max.y - pad),
+    )
+}
+
+/// Footer rects under the bar display: previous page, page indicator, next page, status text.
+fn sequencer_footer_layout(display: Rect) -> (Rect, Rect, Rect, Rect) {
+    let height = 22.0;
+    let top = display.max.y + 6.0;
+    let prev = Rect::from_min_size(pos2(display.min.x, top), vec2(28.0, height));
+    let next = Rect::from_min_size(pos2(prev.max.x + 4.0, top), vec2(28.0, height));
+    let indicator = Rect::from_min_size(pos2(next.max.x + 6.0, top), vec2(86.0, height));
+    let status = Rect::from_min_max(
+        pos2(indicator.max.x + 6.0, top),
+        pos2(display.max.x, top + height),
+    );
+    (prev, indicator, next, status)
+}
+
 fn module_knob_label_rect(knob: Rect) -> Rect {
     let width = 70.0f32.max(knob.width());
     Rect::from_min_max(
@@ -1363,23 +1401,42 @@ fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout
             }
         }
         ModuleKind::StepSequencer => {
-            // Top row: Rate and Direction dropdowns, Steps/Smooth/Amount knobs; the rest of the
-            // card is the interactive 64-step bar editor (display) plus a footer status line.
-            layout.choices.push((
-                1,
-                Rect::from_min_max(pos2(x0, y0 + 14.0), pos2(x0 + 90.0, y0 + 38.0)),
-            ));
+            // Top-left: four LFO-style timing mode buttons, Direction dropdown beside them and
+            // the Rate dropdown (sync modes) / frequency slider (free mode) below. Top-right:
+            // Steps, Smooth and Amount knobs. Below: a large 8-bar page display and a footer with
+            // page navigation and the active step readout.
+            let row1_top = y0 + 12.0;
+            let mode_gap = 4.0;
+            let mode_width = 32.0;
+            for (index, mode) in LfoTimingMode::ALL.into_iter().enumerate() {
+                let left = x0 + index as f32 * (mode_width + mode_gap);
+                layout.lfo_timing_modes.push((
+                    mode,
+                    Rect::from_min_max(pos2(left, row1_top), pos2(left + mode_width, row1_top + 24.0)),
+                ));
+            }
+            let rate_rect = Rect::from_min_max(
+                pos2(x0, y0 + 48.0),
+                pos2(x0 + 296.0, y0 + 72.0),
+            );
+            layout.choices.push((1, rate_rect));
+            layout.sliders.push((7, rate_rect));
             layout.choices.push((
                 3,
-                Rect::from_min_max(pos2(x0 + 98.0, y0 + 14.0), pos2(x0 + 214.0, y0 + 38.0)),
+                Rect::from_min_max(
+                    pos2(x0 + 150.0, row1_top),
+                    pos2(x0 + 296.0, row1_top + 24.0),
+                ),
             ));
+            let knob_left = x0 + 310.0;
+            let knob_width = (x0 + w - knob_left).max(120.0);
             for (index, id) in [2u32, 4, 5].into_iter().enumerate() {
-                let cx = x0 + 264.0 + index as f32 * 62.0;
+                let cx = knob_left + knob_width * [1.0 / 6.0, 0.5, 5.0 / 6.0][index];
                 layout.knobs.push((id, knob(cx, y0 + 28.0)));
             }
             layout.display = Some(Rect::from_min_max(
-                pos2(x0, y0 + 78.0),
-                pos2(x0 + w, y0 + 212.0),
+                pos2(x0, y0 + 80.0),
+                pos2(x0 + w, y0 + 200.0),
             ));
         }
         ModuleKind::AudioSidechain => {
@@ -1715,13 +1772,31 @@ fn paint_sequencer_extra_labels(
     zoom: f32,
     control: &ModuleControl,
     layout: &ModuleControlLayout,
+    sequencer_page: usize,
 ) {
     let label_font = FontId::proportional((8.5 * zoom).max(1.0));
+    let sync = control.parameter(6) >= 0.5;
     for (id, choice) in &layout.choices {
+        let screen = rect_to_screen(origin, view, *choice);
+        if *id == 1 {
+            // The sync rate dropdown gets a "Rate" label; in free mode the slider draws its own
+            // "Frequency" label.
+            if sync {
+                if let Some(descriptor) = module_parameter_descriptor(ModuleKind::StepSequencer, 1) {
+                    painter.text(
+                        pos2(screen.min.x, screen.min.y - 6.0 * zoom),
+                        Align2::LEFT_CENTER,
+                        descriptor.short_title(),
+                        label_font.clone(),
+                        TEXT_DIM,
+                    );
+                }
+            }
+            continue;
+        }
         let Some(descriptor) = module_parameter_descriptor(ModuleKind::StepSequencer, *id) else {
             continue;
         };
-        let screen = rect_to_screen(origin, view, *choice);
         painter.text(
             pos2(screen.min.x, screen.min.y - 6.0 * zoom),
             Align2::LEFT_CENTER,
@@ -1731,24 +1806,52 @@ fn paint_sequencer_extra_labels(
         );
     }
     if let Some(display) = layout.display {
-        let screen = rect_to_screen(origin, view, display);
         let count = module_plain_value(ModuleKind::StepSequencer, control, 2)
             .round()
             .clamp(1.0, MODULE_SEQUENCER_MAX_STEPS as f64) as usize;
+        let page_count = sequencer_page_count(count);
+        let page = sequencer_page.min(page_count.saturating_sub(1));
         let active = ((control.phase() * MODULE_SEQUENCER_MAX_STEPS as f32).floor() as usize)
             .min(MODULE_SEQUENCER_MAX_STEPS - 1)
             .min(count.saturating_sub(1));
+        let (_prev, indicator, _next, status) = sequencer_footer_layout(display);
+        let footer_screen = rect_to_screen(origin, view, status);
+        if page_count > 1 {
+            let indicator_screen = rect_to_screen(origin, view, indicator);
+            let active_page = active / SEQUENCER_STEPS_PER_PAGE;
+            painter.text(
+                indicator_screen.center(),
+                Align2::CENTER_CENTER,
+                tr_fmt!(
+                    "Page {}/{}",
+                    "Page {}/{}",
+                    page + 1,
+                    page_count
+                ),
+                label_font.clone(),
+                if active_page == page {
+                    TEXT_COLOR
+                } else {
+                    TEXT_DIM
+                },
+            );
+        }
+        let status_left = if page_count > 1 {
+            status.min.x
+        } else {
+            display.min.x
+        };
         let text = tr_fmt!(
-            "Step {}/{}  -  click or drag the bars (up to 64 steps)",
-            "Pas {}/{}  -  cliquez ou glissez les barres (jusqu'à 64 pas)",
+            "Step {}/{}  -  click or drag the bars",
+            "Pas {}/{}  -  cliquez ou glissez les barres",
             active + 1,
             count
         );
         painter.text(
-            pos2(screen.center().x, screen.max.y + 13.0 * zoom),
-            Align2::CENTER_CENTER,
+            to_screen(origin, view, pos2(status_left, footer_screen.center().y)),
+            Align2::LEFT_CENTER,
             text,
-            FontId::proportional((8.5 * zoom).max(1.0)),
+            label_font,
             TEXT_DIM,
         );
     }
@@ -2465,6 +2568,7 @@ fn sync_canvas_state(canvas: &mut CanvasState, graph: &GraphInfo) {
         .meter_levels
         .retain(|(id, _), _| ids.contains(id));
     canvas.hidden_outputs.retain(|id| ids.contains(id));
+    canvas.sequencer_pages.retain(|id, _| ids.contains(id));
     if let Some(node) = canvas.selected_node {
         if !ids.contains(&node) {
             canvas.selected_node = None;
@@ -3088,6 +3192,7 @@ fn paint_module_display(
     display_canvas: Rect,
     accent: Color32,
     sample_rate: f32,
+    sequencer_page: usize,
 ) {
     let display = rect_to_screen(origin, view, display_canvas);
     if display.width() <= 4.0 || display.height() <= 4.0 {
@@ -3638,18 +3743,18 @@ fn paint_module_display(
             let step_count = module_plain_value(kind, control, 2)
                 .round()
                 .clamp(1.0, MODULE_SEQUENCER_MAX_STEPS as f64) as usize;
+            let page_count = sequencer_page_count(step_count);
+            let page = sequencer_page.min(page_count.saturating_sub(1));
             let active = ((control.phase() * MODULE_SEQUENCER_MAX_STEPS as f32).floor() as usize)
                 .min(MODULE_SEQUENCER_MAX_STEPS - 1);
-            let pad = (4.0 * zoom).max(2.0);
-            let inner = Rect::from_min_max(
-                pos2(display.min.x + pad, display.min.y + pad),
-                pos2(display.max.x - pad, display.max.y - pad),
-            );
-            let total = MODULE_SEQUENCER_MAX_STEPS as f32;
-            let gap = (1.0 * zoom).max(1.0);
+            let inner = sequencer_display_inner(display, zoom);
+            let total = SEQUENCER_STEPS_PER_PAGE as f32;
+            let gap = (3.0 * zoom).max(1.0);
             let cell_w = ((inner.width() - gap * (total - 1.0)) / total).max(1.0);
-            for index in 0..MODULE_SEQUENCER_MAX_STEPS {
-                let left = inner.min.x + index as f32 * (cell_w + gap);
+            let page_start = page * SEQUENCER_STEPS_PER_PAGE;
+            for slot in 0..SEQUENCER_STEPS_PER_PAGE {
+                let index = page_start + slot;
+                let left = inner.min.x + slot as f32 * (cell_w + gap);
                 let cell = Rect::from_min_max(
                     pos2(left, inner.min.y),
                     pos2(left + cell_w, inner.max.y),
@@ -3685,7 +3790,7 @@ fn paint_module_display(
                         );
                     }
                 }
-                if index > 0 && index % 4 == 0 {
+                if slot == SEQUENCER_STEPS_PER_PAGE / 2 {
                     clipped.line_segment(
                         [
                             pos2(left - gap * 0.5, inner.min.y),
@@ -3695,8 +3800,9 @@ fn paint_module_display(
                     );
                 }
             }
-            if active < step_count {
-                let left = inner.min.x + active as f32 * (cell_w + gap);
+            if active >= page_start && active < page_start + SEQUENCER_STEPS_PER_PAGE && active < step_count {
+                let slot = active - page_start;
+                let left = inner.min.x + slot as f32 * (cell_w + gap);
                 let active_rect = Rect::from_min_max(
                     pos2(left - gap * 0.5, inner.min.y - 2.0),
                     pos2(left + cell_w + gap * 0.5, inner.max.y + 2.0),
@@ -3727,6 +3833,7 @@ fn paint_node(
     hover_value: &mut Option<f32>,
     pointer_screen: Option<Pos2>,
     sample_rate: f32,
+    sequencer_page: usize,
 ) {
     let rect = rect_to_screen(origin, view, layout.rect);
     if !rect.intersects(painter.clip_rect()) {
@@ -4140,6 +4247,7 @@ fn paint_node(
                     display_canvas,
                     accent,
                     sample_rate,
+                    sequencer_page,
                 );
             }
             let label_painter = painter.with_clip_rect(content);
@@ -4170,6 +4278,7 @@ fn paint_node(
                         zoom,
                         control,
                         &module_layout,
+                        sequencer_page,
                     );
                 }
                 for (id, knob_canvas) in &module_layout.knobs {
@@ -5392,6 +5501,345 @@ fn draw_lfo_controls(
             if !pointer_over_overlay && clicked {
                 commit(state, 8, if active { 0.0 } else { 1.0 });
             }
+        }
+    }
+}
+
+/// Rate selector of the step sequencer, using the same four timing-mode icon buttons as the LFO
+/// (free Hz, tempo sync, dotted, triplet), plus page navigation for the 8-bar-per-page display.
+#[allow(clippy::too_many_arguments)]
+fn draw_sequencer_rate_controls(
+    ui: &mut Ui,
+    graph: &GraphInfo,
+    shared: &Arc<SlotShared>,
+    node: &NodeStatus,
+    control: &ModuleControl,
+    layout: &ModuleControlLayout,
+    origin: Pos2,
+    view: CanvasView,
+    pointer_over_overlay: bool,
+    state: &mut UiState,
+    host_sync: Option<(&Arc<TogetherParams>, &ParamSetter)>,
+) {
+    let zoom = view.zoom;
+    let choice_rect = |id: ParamId| {
+        layout
+            .choices
+            .iter()
+            .find(|(candidate, _)| *candidate == id)
+            .map(|(_, rect)| *rect)
+    };
+    let slider_rect = |id: ParamId| {
+        layout
+            .sliders
+            .iter()
+            .find(|(candidate, _)| *candidate == id)
+            .map(|(_, rect)| *rect)
+    };
+    let commit = |state: &mut UiState, id: ParamId, value: f32| {
+        commit_module_parameter_edit(
+            graph,
+            shared,
+            node.id,
+            control,
+            state,
+            host_sync,
+            id,
+            value,
+        );
+    };
+
+    let sync = control.parameter(6) >= 0.5;
+    let division_descriptor = module_parameter_descriptor(ModuleKind::StepSequencer, 1);
+    let division_labels = match division_descriptor.map(|descriptor| descriptor.format) {
+        Some(ModuleParamFormat::Enum(labels)) => labels.labels(language()),
+        _ => &[],
+    };
+    let division_count = division_labels.len().max(1);
+    let current_division = module_plain_value(ModuleKind::StepSequencer, control, 1)
+        .round()
+        .clamp(0.0, (division_count - 1) as f64) as usize;
+    let current_mode = lfo_timing_mode_for(sync, current_division);
+
+    for (mode, canvas_rect) in &layout.lfo_timing_modes {
+        let screen = rect_to_screen(origin, view, *canvas_rect);
+        if screen.width() < 4.0 || screen.height() < 4.0 {
+            continue;
+        }
+        let response = ui.interact(
+            screen,
+            Id::new((MODULE_LFO_TIMING_ID, node.id, 100 + mode.id())),
+            if pointer_over_overlay {
+                Sense::hover()
+            } else {
+                Sense::click()
+            },
+        );
+        let active = *mode == current_mode;
+        let fill = if active {
+            HIGHLIGHT
+        } else if response.hovered() {
+            CARD_HOVER
+        } else {
+            CARD_BG
+        };
+        let painter = ui.painter();
+        let radius = corner_radius(zoom, 2.0);
+        painter.rect_filled(screen, radius, fill);
+        if !active {
+            painter.rect_stroke(
+                screen,
+                radius,
+                Stroke::new(1.0_f32, BORDER_DIM),
+                StrokeKind::Inside,
+            );
+        }
+        paint_lfo_timing_icon(
+            painter,
+            screen.center(),
+            screen.height() * 0.85,
+            *mode,
+            if active { VOID_BG } else { TEXT_COLOR },
+        );
+        let modulation = module_parameter_modulation(graph, node.id, 6);
+        paint_module_modulation_overlay(ui.painter(), screen, &modulation, false);
+        let title = match mode {
+            LfoTimingMode::Free => tr("Free rate (Hz)", "Fréquence libre (Hz)"),
+            LfoTimingMode::Sync => tr("Tempo sync", "Synchronisé au tempo"),
+            LfoTimingMode::Dotted => tr("Dotted (tempo sync)", "Pointé (synchronisé)"),
+            LfoTimingMode::Triplet => tr("Triplet (tempo sync)", "Triolets (synchronisé)"),
+        };
+        let clicked = response.clicked();
+        let _ = response.on_hover_text(title.to_string());
+        if !pointer_over_overlay && clicked && !active {
+            let next_sync = *mode != LfoTimingMode::Free;
+            let next_division = lfo_mode_division(*mode, current_division);
+            if next_sync != sync {
+                commit(state, 6, if next_sync { 1.0 } else { 0.0 });
+            }
+            if next_division != current_division {
+                commit(
+                    state,
+                    1,
+                    next_division as f32 / (division_count - 1) as f32,
+                );
+            }
+        }
+    }
+
+    if current_mode == LfoTimingMode::Free {
+        if let Some(canvas_rect) = slider_rect(7) {
+            let screen = rect_to_screen(origin, view, canvas_rect);
+            if screen.width() >= 4.0 && screen.height() >= 4.0 {
+                let descriptor = module_parameter_descriptor(ModuleKind::StepSequencer, 7);
+                let modulation = module_parameter_modulation(graph, node.id, 7);
+                let current = control.parameter(7);
+                let value_text = descriptor
+                    .map(|descriptor| descriptor.display(current))
+                    .unwrap_or_default();
+                let tooltip = format!(
+                    "{} : {}{}",
+                    descriptor.map(|descriptor| descriptor.title()).unwrap_or("Frequency"),
+                    value_text,
+                    module_assignment_tooltip_suffix(&modulation)
+                );
+                let editing = module_value_edit_matches(state, node.id, 7);
+                let result = draw_module_slider(
+                    ui,
+                    screen,
+                    Id::new((MODULE_VALUE_SLIDER_ID, node.id, 7u32)),
+                    tr("Frequency", "Fréquence"),
+                    &value_text,
+                    current,
+                    HIGHLIGHT,
+                    zoom,
+                    pointer_over_overlay,
+                    editing,
+                    &modulation,
+                    &tooltip,
+                );
+                if editing {
+                    if let Some(descriptor) = descriptor {
+                        match draw_module_value_editor(
+                            ui,
+                            result.value_rect,
+                            state,
+                            node.id,
+                            7,
+                            descriptor,
+                            zoom,
+                        ) {
+                            ModuleValueEditResult::Commit(value) => commit(state, 7, value),
+                            ModuleValueEditResult::ResetDefault => {
+                                commit(state, 7, descriptor.default_normalized)
+                            }
+                            ModuleValueEditResult::Cancel | ModuleValueEditResult::StillEditing => {}
+                        }
+                    }
+                } else {
+                    if result.hovered {
+                        state.hover_value = Some(current);
+                    }
+                    if let Some(value) = result.changed {
+                        commit(state, 7, value);
+                    } else if result.double_clicked {
+                        if let Some(descriptor) = descriptor {
+                            commit(state, 7, descriptor.default_normalized);
+                        }
+                    } else if result.clicked {
+                        start_module_value_edit(state, node.id, 7, value_text.clone());
+                    }
+                }
+            }
+        }
+    } else if let (Some(canvas_rect), Some(descriptor)) = (choice_rect(1), division_descriptor) {
+        let screen = rect_to_screen(origin, view, canvas_rect);
+        if screen.width() >= 4.0 && screen.height() >= 4.0 && division_count > 1 {
+            let modulation = module_parameter_modulation(graph, node.id, 1);
+            let current = control.parameter(1);
+            let current_index = descriptor
+                .normalized_to_plain(current)
+                .round()
+                .clamp(0.0, (division_count - 1) as f64) as usize;
+            let mut chosen_index = current_index;
+            let mut choice_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt((MODULE_CHOICE_DROPDOWN_ID, node.id, 1u32))
+                    .max_rect(screen)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            choice_ui.set_clip_rect(ui.clip_rect().intersect(screen.expand(2.0)));
+            choice_ui.spacing_mut().interact_size.y = screen.height().max(1.0);
+            choice_ui.spacing_mut().button_padding =
+                vec2((6.0 * zoom).max(0.5), (2.0 * zoom).max(0.0));
+            let response = choice_ui
+                .add_enabled_ui(!pointer_over_overlay, |ui| {
+                    egui::ComboBox::from_id_salt((MODULE_CHOICE_POPUP_ID, node.id, 1u32))
+                        .selected_text(
+                            egui::RichText::new(division_labels[current_index])
+                                .size((10.0 * zoom).max(1.0)),
+                        )
+                        .width(screen.width().max(1.0))
+                        .show_ui(ui, |ui| {
+                            ui.set_min_width(screen.width().max(120.0));
+                            for index in lfo_mode_divisions(current_mode) {
+                                let Some(label) = division_labels.get(*index) else {
+                                    continue;
+                                };
+                                if ui.selectable_label(*index == current_index, *label).clicked() {
+                                    chosen_index = *index;
+                                }
+                            }
+                        })
+                        .response
+                })
+                .inner;
+            let _ = response.on_hover_text(format!(
+                "{}{}",
+                descriptor.title(),
+                module_assignment_tooltip_suffix(&modulation)
+            ));
+            paint_module_modulation_overlay(ui.painter(), screen, &modulation, false);
+            if !pointer_over_overlay && chosen_index != current_index {
+                let value = chosen_index as f32 / (division_count - 1) as f32;
+                commit(state, 1, value);
+            }
+        }
+    }
+
+    // Page navigation for the 8-steps-per-page bar display.
+    let Some(display_canvas) = layout.display else {
+        return;
+    };
+    let step_count = module_plain_value(ModuleKind::StepSequencer, control, 2)
+        .round()
+        .clamp(1.0, MODULE_SEQUENCER_MAX_STEPS as f64) as usize;
+    let page_count = sequencer_page_count(step_count);
+    let current_page = {
+        let entry = state.canvas.sequencer_pages.entry(node.id).or_insert(0);
+        *entry = (*entry).min(page_count.saturating_sub(1));
+        *entry
+    };
+    if page_count <= 1 {
+        return;
+    }
+    let (prev_canvas, _indicator_canvas, next_canvas, _status_canvas) =
+        sequencer_footer_layout(display_canvas);
+    for (is_prev, canvas_rect) in [(true, prev_canvas), (false, next_canvas)] {
+        let screen = rect_to_screen(origin, view, canvas_rect);
+        if screen.width() < 4.0 || screen.height() < 4.0 {
+            continue;
+        }
+        let enabled = if is_prev {
+            current_page > 0
+        } else {
+            current_page + 1 < page_count
+        };
+        let response = ui.interact(
+            screen,
+            Id::new((MODULE_SEQUENCER_PAGE_ID, node.id, u8::from(!is_prev))),
+            if pointer_over_overlay || !enabled {
+                Sense::hover()
+            } else {
+                Sense::click()
+            },
+        );
+        let fill = if enabled && response.hovered() {
+            CARD_HOVER
+        } else {
+            CARD_BG
+        };
+        let painter = ui.painter();
+        let radius = corner_radius(zoom, 2.0);
+        painter.rect_filled(screen, radius, fill);
+        painter.rect_stroke(
+            screen,
+            radius,
+            Stroke::new(1.0_f32, BORDER_DIM),
+            StrokeKind::Inside,
+        );
+        let icon_color = if !enabled {
+            TEXT_MUTED
+        } else if response.hovered() {
+            TEXT_COLOR
+        } else {
+            TEXT_DIM
+        };
+        let cx = screen.center().x;
+        let cy = screen.center().y;
+        let s = (screen.height() * 0.22).max(2.0);
+        let points = if is_prev {
+            vec![
+                pos2(cx + s * 0.5, cy - s),
+                pos2(cx - s * 0.5, cy),
+                pos2(cx + s * 0.5, cy + s),
+            ]
+        } else {
+            vec![
+                pos2(cx - s * 0.5, cy - s),
+                pos2(cx + s * 0.5, cy),
+                pos2(cx - s * 0.5, cy + s),
+            ]
+        };
+        painter.add(egui::Shape::convex_polygon(
+            points,
+            icon_color,
+            Stroke::NONE,
+        ));
+        let tooltip = if is_prev {
+            tr("Previous step page", "Page de pas précédente")
+        } else {
+            tr("Next step page", "Page de pas suivante")
+        };
+        let clicked = response.clicked();
+        let _ = response.on_hover_text(tooltip.to_string());
+        if !pointer_over_overlay && enabled && clicked {
+            let next_page = if is_prev {
+                current_page.saturating_sub(1)
+            } else {
+                (current_page + 1).min(page_count - 1)
+            };
+            state.canvas.sequencer_pages.insert(node.id, next_page);
         }
     }
 }
@@ -6954,6 +7402,21 @@ fn draw_module_controls(
         );
         return;
     }
+    if kind == ModuleKind::StepSequencer {
+        draw_sequencer_rate_controls(
+            ui,
+            graph,
+            shared,
+            node,
+            control,
+            &layout,
+            origin,
+            view,
+            pointer_over_overlay,
+            state,
+            host_sync,
+        );
+    }
 
     for (id, knob_rect) in &layout.knobs {
         let screen = rect_to_screen(origin, view, *knob_rect);
@@ -7146,6 +7609,11 @@ fn draw_module_controls(
     }
 
     for (id, choice_rect) in &layout.choices {
+        // The step sequencer's rate dropdown is filtered by the LFO-style timing mode buttons and
+        // handled by `draw_sequencer_rate_controls`.
+        if kind == ModuleKind::StepSequencer && *id == 1 {
+            continue;
+        }
         let screen = rect_to_screen(origin, view, *choice_rect);
         if screen.width() < 4.0 || screen.height() < 4.0 {
             continue;
@@ -7300,6 +7768,23 @@ fn draw_module_controls(
         if let Some(display_canvas) = layout.display {
             let screen = rect_to_screen(origin, view, display_canvas);
             if screen.width() > 8.0 && screen.height() > 8.0 {
+                let step_count = module_plain_value(ModuleKind::StepSequencer, control, 2)
+                    .round()
+                    .clamp(1.0, MODULE_SEQUENCER_MAX_STEPS as f64) as usize;
+                let page_count = sequencer_page_count(step_count);
+                let current_page = state
+                    .canvas
+                    .sequencer_pages
+                    .get(&node.id)
+                    .copied()
+                    .unwrap_or(0)
+                    .min(page_count.saturating_sub(1));
+                let inner = sequencer_display_inner(screen, view.zoom);
+                let slot_at = |pointer: Pos2| -> usize {
+                    let nx = ((pointer.x - inner.min.x) / inner.width().max(1.0)).clamp(0.0, 1.0);
+                    ((nx * SEQUENCER_STEPS_PER_PAGE as f32).floor() as usize)
+                        .min(SEQUENCER_STEPS_PER_PAGE - 1)
+                };
                 let response = ui.interact(
                     screen,
                     Id::new(("together_sequencer_bars", node.id)),
@@ -7311,44 +7796,47 @@ fn draw_module_controls(
                 );
                 if !pointer_over_overlay && (response.clicked() || response.dragged()) {
                     if let Some(pointer) = response.interact_pointer_pos() {
-                        let nx = ((pointer.x - screen.min.x) / screen.width()).clamp(0.0, 1.0);
-                        let index = ((nx * MODULE_SEQUENCER_MAX_STEPS as f32).floor() as usize)
-                            .min(MODULE_SEQUENCER_MAX_STEPS - 1);
-                        let ny = (1.0 - (pointer.y - screen.min.y) / screen.height())
-                            .clamp(0.0, 1.0);
-                        if (control.sequencer_step(index) - ny).abs() > 0.002 {
-                            control.set_sequencer_step(index, ny);
-                            shared.request_set_sequencer_step(node.id, index, ny);
-                            state.hover_value = Some(ny);
+                        let index = current_page * SEQUENCER_STEPS_PER_PAGE + slot_at(pointer);
+                        if index < step_count {
+                            let ny = (1.0 - (pointer.y - inner.min.y) / inner.height().max(1.0))
+                                .clamp(0.0, 1.0);
+                            if (control.sequencer_step(index) - ny).abs() > 0.002 {
+                                control.set_sequencer_step(index, ny);
+                                shared.request_set_sequencer_step(node.id, index, ny);
+                                state.hover_value = Some(ny);
+                            }
                         }
                     }
                 }
                 if !pointer_over_overlay && response.double_clicked() {
                     if let Some(pointer) = response.interact_pointer_pos() {
-                        let nx = ((pointer.x - screen.min.x) / screen.width()).clamp(0.0, 1.0);
-                        let index = ((nx * MODULE_SEQUENCER_MAX_STEPS as f32).floor() as usize)
-                            .min(MODULE_SEQUENCER_MAX_STEPS - 1);
-                        let default =
-                            host_core::modules::step_sequencer_default_step(index);
-                        control.set_sequencer_step(index, default);
-                        shared.request_set_sequencer_step(node.id, index, default);
+                        let index = current_page * SEQUENCER_STEPS_PER_PAGE + slot_at(pointer);
+                        if index < step_count {
+                            let default =
+                                host_core::modules::step_sequencer_default_step(index);
+                            control.set_sequencer_step(index, default);
+                            shared.request_set_sequencer_step(node.id, index, default);
+                        }
                     }
                 }
                 let hovered_step = response.hover_pos().map(|pointer| {
-                    let nx = ((pointer.x - screen.min.x) / screen.width()).clamp(0.0, 1.0);
-                    ((nx * MODULE_SEQUENCER_MAX_STEPS as f32).floor() as usize)
-                        .min(MODULE_SEQUENCER_MAX_STEPS - 1)
+                    current_page * SEQUENCER_STEPS_PER_PAGE + slot_at(pointer)
                 });
                 let tooltip = match hovered_step {
-                    Some(index) => tr_fmt!(
+                    Some(index) if index < step_count => tr_fmt!(
                         "Step {}: {:.0} % - click/drag to set, double-click for default",
                         "Pas {} : {:.0} % - cliquez/glissez pour régler, double-clic pour le défaut",
                         index + 1,
                         control.sequencer_step(index) * 100.0
                     ),
+                    Some(index) => tr_fmt!(
+                        "Step {} (inactive: increase Steps to enable it)",
+                        "Pas {} (inactif : augmentez Pas pour l'activer)",
+                        index + 1
+                    ),
                     None => tr(
-                        "Step sequencer: click/drag the bars to draw up to 64 steps",
-                        "Séquenceur pas-à-pas : cliquez/glissez les barres pour dessiner jusqu'à 64 pas",
+                        "Step sequencer: click/drag the bars to draw steps",
+                        "Séquenceur pas-à-pas : cliquez/glissez les barres pour dessiner les pas",
                     )
                     .to_string(),
                 };
@@ -8645,6 +9133,12 @@ fn draw_canvas_inner(
             .thumbnails
             .get(&node.id)
             .and_then(|entry| entry.texture.as_ref());
+        let sequencer_page = state
+            .canvas
+            .sequencer_pages
+            .get(&layout.id)
+            .copied()
+            .unwrap_or(0);
         paint_node(
             &painter,
             origin,
@@ -8658,6 +9152,7 @@ fn draw_canvas_inner(
             &mut state.hover_value,
             pointer_over_canvas,
             graph.sample_rate as f32,
+            sequencer_page,
         );
     }
 
@@ -21698,19 +22193,67 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![2, 4, 5]
         );
+        assert_eq!(
+            seq_layout
+                .sliders
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![7]
+        );
+        assert_eq!(seq_layout.lfo_timing_modes.len(), 4);
+        assert_eq!(
+            module_color(ModuleKind::StepSequencer),
+            Color32::from_rgb(255, 59, 157)
+        );
         let bars_canvas = seq_layout.display.expect("sequencer bar display");
+        let (page_prev, page_indicator, page_next, page_status) =
+            sequencer_footer_layout(bars_canvas);
         for (id, rect) in seq_layout
             .choices
             .iter()
-            .chain(seq_layout.knobs.iter())
             .map(|(id, rect)| (*id, *rect))
-            .chain(std::iter::once((0, bars_canvas)))
+            .chain(seq_layout.knobs.iter().map(|(id, rect)| (*id, *rect)))
+            .chain(seq_layout.sliders.iter().map(|(id, rect)| (*id, *rect)))
+            .chain(
+                seq_layout
+                    .lfo_timing_modes
+                    .iter()
+                    .map(|(_, rect)| (9u32, *rect)),
+            )
+            .chain(std::iter::once((0u32, bars_canvas)))
+            .chain([
+                (10u32, page_prev),
+                (11, page_indicator),
+                (12, page_next),
+                (13, page_status),
+            ])
         {
             assert!(
                 seq_content.contains(rect.min) && seq_content.contains(rect.max),
                 "Step Sequencer control {id} outside content: {rect:?} in {seq_content:?}"
             );
         }
+        // New layout: rate timing modes top-left, direction beside them, rate row below them,
+        // knobs on the right, display and page footer at the bottom.
+        let rate_choice = seq_layout
+            .choices
+            .iter()
+            .find(|(id, _)| *id == 1)
+            .map(|(_, rect)| *rect)
+            .expect("rate choice");
+        let direction_choice = seq_layout
+            .choices
+            .iter()
+            .find(|(id, _)| *id == 3)
+            .map(|(_, rect)| *rect)
+            .expect("direction choice");
+        assert!(seq_layout
+            .lfo_timing_modes
+            .iter()
+            .all(|(_, rect)| rect.max.x <= direction_choice.min.x));
+        assert!(direction_choice.max.x <= seq_layout.knobs.iter().map(|(_, r)| r.min.x).fold(f32::INFINITY, f32::min));
+        assert!(rate_choice.max.y <= bars_canvas.min.y);
 
         let rect_of = |entries: &[(ParamId, Rect)], id: ParamId| {
             entries
@@ -21778,13 +22321,18 @@ mod tests {
             "Steps",
             "Smooth",
             "Amount",
-            "Step 1/16  -  click or drag the bars (up to 64 steps)",
+            "Step 1/16  -  click or drag the bars",
         ] {
             assert!(
                 rendered_text_center(&initial_output, label).is_some(),
                 "module panels should render the label \"{label}\""
             );
         }
+        assert!(
+            rendered_text_center(&initial_output, "Page 1/8").is_none()
+                && rendered_text_center(&initial_output, "Page 1/2").is_some(),
+            "the 16-step default displays two 8-step pages with page navigation"
+        );
 
         // Utility: channel mode dropdown, phase L/R, bass mono, audition, DC and mute switches.
         let channel_mode = rect_to_screen(Pos2::ZERO, view, rect_of(&utility_layout.choices, 7));
@@ -21861,6 +22409,52 @@ mod tests {
             utility_control.parameter(2)
         );
 
+        // Step sequencer Rate uses the same four timing-mode buttons as the LFO: Triplet/Dotted
+        // switch the tempo division family, Free disables sync and shows the frequency slider.
+        let timing_button = |mode: LfoTimingMode| -> Pos2 {
+            let rect = seq_layout
+                .lfo_timing_modes
+                .iter()
+                .find(|(candidate, _)| *candidate == mode)
+                .expect("timing mode button")
+                .1;
+            rect_to_screen(Pos2::ZERO, view, rect).center()
+        };
+        click(&ctx, &mut state, timing_button(LfoTimingMode::Triplet));
+        assert!(
+            sequencer_control.parameter(6) >= 0.5,
+            "Triplet keeps tempo sync enabled"
+        );
+        assert!(
+            (sequencer_control.parameter(1) - 7.0 / 18.0).abs() < 1e-4,
+            "Triplet should select 1/16T (index 7 of 19), got {}",
+            sequencer_control.parameter(1)
+        );
+        click(&ctx, &mut state, timing_button(LfoTimingMode::Dotted));
+        assert!(
+            (sequencer_control.parameter(1) - 11.0 / 18.0).abs() < 1e-4,
+            "Dotted should select 1/16. (index 11 of 19), got {}",
+            sequencer_control.parameter(1)
+        );
+        click(&ctx, &mut state, timing_button(LfoTimingMode::Free));
+        assert!(
+            sequencer_control.parameter(6) < 0.5,
+            "Free timing mode must disable tempo sync"
+        );
+        let free_output =
+            headless_canvas_frame_output(&ctx, &mut state, &shared, &status, Vec::new());
+        assert!(
+            rendered_text_center(&free_output, "Frequency").is_some(),
+            "Free rate mode should show the frequency slider"
+        );
+        click(&ctx, &mut state, timing_button(LfoTimingMode::Sync));
+        assert!(sequencer_control.parameter(6) >= 0.5);
+        assert!(
+            (sequencer_control.parameter(1) - 2.0 / 18.0).abs() < 1e-4,
+            "returning to Sync should select the 1/16 division, got {}",
+            sequencer_control.parameter(1)
+        );
+
         // Step sequencer: Direction dropdown list.
         let direction_choice =
             rect_to_screen(Pos2::ZERO, view, rect_of(&seq_layout.choices, 3));
@@ -21912,11 +22506,31 @@ mod tests {
             sequencer_control.parameter(4)
         );
 
-        // Clicking a step bar programs that step (x = step 10, y = 20 % from the top -> ~80 %).
+        // 32 steps -> 4 pages of 8 bars. Page navigation is active and clicking a bar programs
+        // the absolute step on the current page.
         let bars_screen = rect_to_screen(Pos2::ZERO, view, bars_canvas);
+        let inner = sequencer_display_inner(bars_screen, view.zoom);
+        let next_page_screen = rect_to_screen(
+            Pos2::ZERO,
+            view,
+            sequencer_footer_layout(bars_canvas).2,
+        );
+        click(&ctx, &mut state, next_page_screen.center());
+        assert_eq!(
+            state.canvas.sequencer_pages.get(&sequencer.id).copied(),
+            Some(1),
+            "the next page button must move to page 2"
+        );
+        let page_output =
+            headless_canvas_frame_output(&ctx, &mut state, &shared, &status, Vec::new());
+        assert!(
+            rendered_text_center(&page_output, "Page 2/4").is_some(),
+            "page indicator should show Page 2/4 for 32 steps"
+        );
+        // Page 2 shows steps 9..16; local bar 3 is step 11 (index 10), 20 % from top -> ~80 %.
         let step_point = pos2(
-            bars_screen.min.x + bars_screen.width() * (10.5 / MODULE_SEQUENCER_MAX_STEPS as f32),
-            bars_screen.min.y + bars_screen.height() * 0.2,
+            inner.min.x + inner.width() * (2.5 / SEQUENCER_STEPS_PER_PAGE as f32),
+            inner.min.y + inner.height() * 0.2,
         );
         click(&ctx, &mut state, step_point);
         assert!(
@@ -21924,12 +22538,39 @@ mod tests {
                 || (sequencer_control.sequencer_step(10) - 0.8).abs() < 0.03,
                 Duration::from_secs(5)
             ),
-            "clicking the bar should program step 11 to ~80 %, got {}",
+            "clicking page bar 3 should program step 11 to ~80 %, got {}",
             sequencer_control.sequencer_step(10)
         );
+
+        // 64 steps -> 8 pages. Navigate to the last page and program step 64.
+        let steps_knob = rect_to_screen(Pos2::ZERO, view, rect_of(&seq_layout.knobs, 2));
+        click(&ctx, &mut state, steps_knob.center());
+        assert!(module_value_edit_matches(&state, sequencer.id, 2));
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        state
+            .text_input
+            .push(TextInputEvent::Text("64".to_string()));
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        state.text_input.push(TextInputEvent::Key {
+            key: TextInputKey::Enter,
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        assert!((sequencer_control.parameter(2) - 1.0).abs() < 1e-4);
+        while state.canvas.sequencer_pages.get(&sequencer.id).copied().unwrap_or(0) < 7 {
+            click(&ctx, &mut state, next_page_screen.center());
+        }
+        let last_page_output =
+            headless_canvas_frame_output(&ctx, &mut state, &shared, &status, Vec::new());
+        assert!(
+            rendered_text_center(&last_page_output, "Page 8/8").is_some(),
+            "64 steps must expose 8 pages"
+        );
         let edge_point = pos2(
-            bars_screen.min.x + bars_screen.width() * (63.5 / MODULE_SEQUENCER_MAX_STEPS as f32),
-            bars_screen.min.y + bars_screen.height() * 0.05,
+            inner.min.x + inner.width() * (7.5 / SEQUENCER_STEPS_PER_PAGE as f32),
+            inner.min.y + inner.height() * 0.05,
         );
         click(&ctx, &mut state, edge_point);
         assert!(
@@ -21937,7 +22578,7 @@ mod tests {
                 || sequencer_control.sequencer_step(63) > 0.9,
                 Duration::from_secs(5)
             ),
-            "clicking the last bar should program step 64"
+            "clicking page 8 bar 8 should program step 64"
         );
         let saved = slot.persisted_patch().snapshot();
         let saved_steps = saved

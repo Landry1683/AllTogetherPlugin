@@ -266,18 +266,21 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
     `Note Retrigger` button.
 - **ADSR envelope**: adjustable attack, decay, sustain, release and curves, triggered by MIDI notes
   on its input; the node displays the curve and current level.
-- **Step sequencer**: modulator producing a `0..1` value usable in the matrix, synchronized to the
-  DAW's tempo and position:
-  - `Rate` dropdown (19 divisions, from `1/4` to `1/64` with dotted and triplet variants; `1/16` by
-    default) and `Direction` dropdown (`Forward`, `Reverse`, `Ping-Pong`, `Random`);
+- **Step sequencer**: modulator producing a `0..1` value usable in the matrix, with the same
+  LFO-style rate controls and hot-pink accent as macro color 4:
+  - four timing mode buttons (free frequency in Hz, tempo sync, dotted, triplet); tempo modes show
+    a filtered `Rate` dropdown (19 divisions, from 1 bar to `1/64` with dotted and triplet
+    variants; `1/16` synced by default), while free mode shows a `Frequency` slider;
+  - `Direction` dropdown (`Forward`, `Reverse`, `Ping-Pong`, `Random`) beside the timing buttons;
   - rotary buttons `Steps` (1 to 64 steps), `Smooth` (0 to 100%: linear transition between two steps
     over the chosen fraction of the step) and `Amount` (0 to 100%);
-  - interactive **64-bar editor**: click or drag to draw each step's value, double-click to return
-    to the default pattern; steps beyond the chosen length remain editable but are grayed out, the
-    current step is outlined in white and the active bar is illuminated; card footer `Step N/M`;
-  - playback locked to the transport position (re-sync on jumps/loops), free-running mode when
-    stopped, reset on `Panic MIDI`/playback stop, no lock or allocation on the audio thread (pattern
-    stored in fixed-size atomics).
+  - large **8-bar-per-page editor**: click or drag to draw each step's value, double-click to
+    return to the default pattern. Increasing `Steps` activates pages (up to 8 pages for 64 steps)
+    with previous/next buttons and a `Page P/N` indicator; the current step is outlined in white
+    and the active bar is illuminated; footer `Step N/M`;
+  - playback locked to the transport position in tempo modes (re-sync on jumps/loops), free-running
+    mode when stopped or in free frequency mode, reset on `Panic MIDI`/playback stop, no lock or
+    allocation on the audio thread (pattern stored in fixed-size atomics).
 - **Audio Sidechain**: tracks the level of an external audio input (DAW `Sidechain` bus, main
   input) or an internal one (output of a plugin or module) and produces a `0..1` modulation usable
   in the matrix. Stereo input, no audio output (detection/side-effect node); parameters Attack

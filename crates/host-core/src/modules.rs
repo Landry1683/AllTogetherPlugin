@@ -925,7 +925,7 @@ const STEP_SEQUENCER_DIRECTION_LABELS: EnumLabels = EnumLabels {
     fr: &["Avant", "Arrière", "Aller-retour", "Aléatoire"],
 };
 
-const STEP_SEQUENCER_PARAMS: [ModuleParamDescriptor; 5] = [
+const STEP_SEQUENCER_PARAMS: [ModuleParamDescriptor; 7] = [
     ModuleParamDescriptor {
         id: 1,
         key: "rate",
@@ -1000,6 +1000,36 @@ const STEP_SEQUENCER_PARAMS: [ModuleParamDescriptor; 5] = [
         max_plain: 1.0,
         scale: ModuleParamScale::Linear,
         format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 6,
+        key: "sync",
+        title_en: "Tempo sync",
+        title_fr: "Synchronisation tempo",
+        short_title_en: "Sync",
+        short_title_fr: "Sync",
+        units: "",
+        default_normalized: 1.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::OnOff,
+    },
+    ModuleParamDescriptor {
+        id: 7,
+        key: "frequency",
+        title_en: "Frequency",
+        title_fr: "Fréquence",
+        short_title_en: "Freq.",
+        short_title_fr: "Frq.",
+        units: "Hz",
+        default_normalized: 0.638_78,
+        step_count: 0,
+        min_plain: 0.01,
+        max_plain: 40.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Hertz,
     },
 ];
 
@@ -3025,6 +3055,7 @@ impl BuiltinModule for StepSequencerModule {
             return false;
         }
         let parameters = context.parameters;
+        let sync = toggle(parameters, 6);
         let division = discrete(parameters, 1, LFO_DIVISION_BEATS.len());
         let step_beats = division_beats(division, &context.transport);
         let tempo = if context.transport.tempo.is_finite() && context.transport.tempo > 0.0 {
@@ -3032,7 +3063,17 @@ impl BuiltinModule for StepSequencerModule {
         } else {
             120.0
         };
-        let step_seconds = (60.0 / tempo) * step_beats;
+        let step_seconds = if sync {
+            (60.0 / tempo) * step_beats
+        } else {
+            let frequency = STEP_SEQUENCER_PARAMS[6]
+                .normalized_to_plain(param(parameters, 7));
+            if frequency.is_finite() && frequency > 0.0 {
+                1.0 / frequency
+            } else {
+                0.5
+            }
+        };
         let step_samples = (step_seconds * self.sample_rate).max(1.0);
         let step_count = STEP_SEQUENCER_PARAMS[1]
             .normalized_to_plain(param(parameters, 2))
@@ -3042,7 +3083,7 @@ impl BuiltinModule for StepSequencerModule {
         let smooth = param(parameters, 4);
         let amount = param(parameters, 5);
 
-        let clock = if context.transport.playing {
+        let clock = if sync && context.transport.playing {
             // Grid-synced to the DAW transport position (in quarter notes).
             (context.transport.pos_beats / step_beats).max(0.0)
         } else {
@@ -6939,6 +6980,46 @@ mod tests {
     }
 
     #[test]
+    fn step_sequencer_free_rate_uses_frequency_in_hz_independently_of_transport() {
+        let (control, mut sequencer) = control_and_module(ModuleKind::StepSequencer);
+        let mut params = ModuleState::default_for(ModuleKind::StepSequencer).params;
+        params[1] = STEP_SEQUENCER_PARAMS[1].plain_to_normalized(2.0); // 2 steps
+        params[5] = 0.0; // id 6: tempo sync off
+        params[6] = STEP_SEQUENCER_PARAMS[6].plain_to_normalized(2.0); // id 7: 2 Hz -> 0.5 s/step
+        assert!(control.set_sequencer_step(0, 0.0));
+        assert!(control.set_sequencer_step(1, 1.0));
+        sequencer.configure(48_000.0, 2048).expect("configure");
+        let mut values = Vec::new();
+        for block in 0..4usize {
+            let transport = TransportState {
+                playing: true,
+                tempo: 120.0,
+                // Jumping transport positions must not affect the free-running clock.
+                pos_beats: block as f64 * 10.0,
+                ..TransportState::default()
+            };
+            let mut outputs: [AudioOutputBus<'_>; 0] = [];
+            let midi_in: &[Vec<MidiEvent>] = &[];
+            let midi_out: &mut [Vec<MidiEvent>] = &mut [];
+            let mut context = ModuleProcessContext {
+                transport,
+                sample_rate: 48_000.0,
+                // One step at 2 Hz (48000 / 2 = 24000), plus one sample of margin so the
+                // logarithmic frequency normalization rounding never lands just below a step.
+                num_samples: 24_001,
+                parameters: &params,
+                inputs: &[],
+                outputs: &mut outputs,
+                midi_in,
+                midi_out,
+            };
+            assert!(sequencer.process(&mut context));
+            values.push(control.modulation());
+        }
+        assert_eq!(values, vec![0.0, 1.0, 0.0, 1.0]);
+    }
+
+    #[test]
     fn utility_matches_ableton_controls_phase_mode_width_mono_bass_and_dc() {
         let (control, mut utility) = control_and_module(ModuleKind::Utility);
         let mut params = ModuleState::default_for(ModuleKind::Utility).params;
@@ -7933,7 +8014,9 @@ mod tests {
         );
         assert!(ModuleKind::StepSequencer.is_modulator());
         let step_params = ModuleKind::StepSequencer.parameters();
-        assert_eq!(step_params.len(), 5);
+        assert_eq!(step_params.len(), 7);
+        assert_eq!(step_params[5].format, ModuleParamFormat::OnOff);
+        assert_eq!(step_params[6].format, ModuleParamFormat::Hertz);
         assert_eq!(step_params[1].format, ModuleParamFormat::Integer);
         assert_eq!(step_params[1].normalized_to_plain(0.0), 1.0);
         assert_eq!(step_params[1].normalized_to_plain(1.0), 64.0);
