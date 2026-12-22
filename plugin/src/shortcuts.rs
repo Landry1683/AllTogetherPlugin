@@ -161,6 +161,21 @@ pub fn new_baseview_window(before: &[isize], parent_hwnd: isize) -> isize {
     }
 }
 
+/// Returns the root owner window (typically the DAW's main window) of `hwnd`, or `0` when
+/// unknown. Used to give hosted plugin editor windows the same owner as the DAW's own FX windows
+/// so focusing them does not make the DAW consider its application inactive.
+pub fn root_owner_window(hwnd: isize) -> isize {
+    #[cfg(target_os = "windows")]
+    {
+        imp::root_owner_window(hwnd)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd;
+        0
+    }
+}
+
 /// Handle to the low-level keyboard hook installed for one open plugin editor. Dropping it
 /// unhooks and joins the hook thread.
 pub struct EditorShortcutHook {
@@ -213,8 +228,8 @@ mod imp {
         CallNextHookEx, DispatchMessageW, EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW,
         GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetParent, GetWindowThreadProcessId,
         IsWindow, PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-        GA_ROOT, GUITHREADINFO, HHOOK, KBDLLHOOKSTRUCT, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP,
-        WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        GA_ROOT, GA_ROOTOWNER, GUITHREADINFO, HHOOK, KBDLLHOOKSTRUCT, WH_KEYBOARD_LL, WM_KEYDOWN,
+        WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
     };
 
     struct HookContext {
@@ -678,6 +693,20 @@ mod imp {
         // descendants of `hwnd`.
         let _ = unsafe { EnumChildWindows(hwnd, Some(collect_baseview_child), lparam) };
         BOOL(1)
+    }
+
+    pub(super) fn root_owner_window(hwnd: isize) -> isize {
+        if hwnd == 0 {
+            return 0;
+        }
+        // SAFETY: GetAncestor only queries the window tree; an invalid handle returns 0.
+        let root_owner = unsafe { GetAncestor(HWND(hwnd), GA_ROOTOWNER) };
+        if root_owner.0 != 0 {
+            root_owner.0
+        } else {
+            // SAFETY: same query for the top-level ancestor as a fallback.
+            unsafe { GetAncestor(HWND(hwnd), GA_ROOT) }.0
+        }
     }
 
     pub(super) fn baseview_windows_in_current_process() -> Vec<isize> {

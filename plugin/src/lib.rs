@@ -380,6 +380,7 @@ impl Drop for GuiContextCaptureHandle {
         }
         // Closing the host plugin's editor must also close every hosted plugin's floating window.
         (self.on_close)();
+        host_core::uninstall_editor_ui_thread();
     }
 }
 
@@ -397,12 +398,28 @@ impl Editor for GuiContextCaptureEditor {
             ParentWindowHandle::Win32Hwnd(hwnd) => hwnd as isize,
             _ => 0,
         };
+        // This callback runs on the DAW UI thread: register it so hosted editor top-level frames
+        // are created on the same thread (keeps REAPER's UI thread active for audio).
+        host_core::install_editor_ui_thread();
         // Snapshot every baseview window in this process before spawning: some hosts (Ableton
         // Live, etc.) do not expose the editor as a direct/descendant child of the HWND passed to
         // `attached`/`set_parent`, so a parent-only `EnumChildWindows` can miss it.
         let windows_before = shortcuts::baseview_windows_in_current_process();
         let inner = self.inner.spawn(parent, context);
         let editor_hwnd = shortcuts::new_baseview_window(&windows_before, parent_hwnd);
+        // Hosted editor windows are owned by the DAW's main window (the root owner of the window
+        // REAPER/hosts provide for our editor), like the DAW's own FX windows, so focusing them
+        // does not make the DAW treat its application as inactive (which closes REAPER's audio
+        // device when stopped and silences hosted virtual keyboards).
+        let owner_source = if parent_hwnd != 0 {
+            parent_hwnd
+        } else {
+            editor_hwnd
+        };
+        let owner_hwnd = shortcuts::root_owner_window(owner_source);
+        if owner_hwnd != 0 {
+            host_core::set_host_editor_owner_window(owner_hwnd);
+        }
         let shortcut_hook = shortcuts::EditorShortcutHook::install(
             editor_hwnd,
             Arc::clone(&self.shortcuts),

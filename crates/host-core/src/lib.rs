@@ -35,14 +35,24 @@ pub use clap::{list_clap_classes, ClapClassInfo, ClapInstance};
 pub use vst3::{list_vst3_classes, Vst3ClassInfo, Vst3Instance};
 #[cfg(all(feature = "editor", windows))]
 pub use editor::{
-    install_editor_host_thread, service_editor_host_thread, uninstall_editor_host_thread,
+    install_editor_host_thread, install_editor_ui_thread, service_editor_host_thread,
+    service_editor_ui_thread, set_host_editor_owner_window, uninstall_editor_host_thread,
+    uninstall_editor_ui_thread,
 };
 #[cfg(not(all(feature = "editor", windows)))]
 pub fn install_editor_host_thread() {}
 #[cfg(not(all(feature = "editor", windows)))]
 pub fn service_editor_host_thread() {}
 #[cfg(not(all(feature = "editor", windows)))]
+pub fn set_host_editor_owner_window(_hwnd: isize) {}
+#[cfg(not(all(feature = "editor", windows)))]
 pub fn uninstall_editor_host_thread() {}
+#[cfg(not(all(feature = "editor", windows)))]
+pub fn install_editor_ui_thread() {}
+#[cfg(not(all(feature = "editor", windows)))]
+pub fn service_editor_ui_thread() {}
+#[cfg(not(all(feature = "editor", windows)))]
+pub fn uninstall_editor_ui_thread() {}
 
 use std::path::Path;
 

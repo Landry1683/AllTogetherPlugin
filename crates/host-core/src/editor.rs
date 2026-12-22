@@ -14,7 +14,7 @@ use std::ffi::c_void;
 use std::mem::zeroed;
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -32,18 +32,44 @@ use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HWND_TOPMOST, LoadCursorW,
-    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+    GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HWND_TOPMOST, IsWindow,
+    LoadCursorW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW, CS_HREDRAW,
     CS_OWNDC, CS_VREDRAW, GWLP_USERDATA, HMENU, IDC_ARROW, MSG, PM_REMOVE, SM_CXSCREEN,
     SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE,
-    WM_CLOSE, WM_CREATE, WM_NCDESTROY, WM_QUIT, WM_SIZE, WNDCLASSW, WS_EX_TOPMOST,
-    WS_OVERLAPPEDWINDOW,
+    WM_CLOSE, WM_CREATE, WM_NCDESTROY, WM_QUIT, WM_SIZE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 /// Window class and style shared by every hosted editor window (also used by `resizeView`).
 const CLASS_NAME: PCWSTR = windows::core::w!("AllTogetherPluginHostedEditor");
 const WINDOW_STYLE: windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE = WS_OVERLAPPEDWINDOW;
+/// Top-level frame class created on the DAW UI thread in front of the plugin view child window.
+const FRAME_CLASS_NAME: PCWSTR = windows::core::w!("AllTogetherPluginHostedFrame");
+/// Frame messages (private to this module; both windows run in the same process).
+const WM_FRAME_CLIENT_SIZE: u32 = 0x8001;
+const WM_FRAME_RESIZE_CLIENT: u32 = 0x8002;
+const WM_FRAME_SHOW: u32 = 0x8003;
+const WM_FRAME_USER_CLOSE: u32 = 0x8004;
+const WM_FRAME_USER_DESTROY: u32 = 0x8005;
+
+/// Top-level host window (the DAW's main window) that owns every hosted editor window.
+///
+/// Owned windows stay associated with the DAW: activating a hosted editor does not make the DAW
+/// consider its application inactive. Without an owner, DAWs such as REAPER close the audio device
+/// when the transport is stopped and a hosted editor has focus (with "Close audio device when
+/// stopped and application is inactive" enabled), which also silences the hosted plugin's internal
+/// virtual keyboard. The value is checked with `IsWindow` before use; a stale handle after the DAW
+/// closes falls back to an unowned window.
+static HOST_EDITOR_OWNER: AtomicIsize = AtomicIsize::new(0);
+
+/// Registers the DAW window that should own subsequently created hosted editor windows.
+///
+/// Called from the host plugin's editor thread when the DAW provides the plugin's parent window
+/// (never from the audio thread). Pass `0` to clear. Existing windows keep their current owner.
+pub fn set_host_editor_owner_window(hwnd: isize) {
+    HOST_EDITOR_OWNER.store(hwnd, Ordering::Release);
+}
 
 type EditorHostTask = Box<dyn FnOnce() + Send>;
 
@@ -129,6 +155,61 @@ pub fn uninstall_editor_host_thread() {
     });
 }
 
+/// Queue of tasks run on the DAW/host UI thread (creating top-level frame windows). It is
+/// serviced by [`service_editor_ui_thread`], called from the host plugin's egui update callback.
+static EDITOR_UI_QUEUE: OnceLock<EditorHostQueue> = OnceLock::new();
+static EDITOR_UI_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static EDITOR_UI_INSTALLS: AtomicU32 = AtomicU32::new(0);
+
+/// Registers the calling thread as the DAW UI thread (from the host plugin's editor `spawn`
+/// callback). Hosted editor frames are created on that thread so foreground activation keeps the
+/// DAW's own UI thread active (REAPER closes its audio device when another thread owns the
+/// foreground window while stopped and "application is inactive" is enabled).
+pub fn install_editor_ui_thread() {
+    // SAFETY: GetCurrentThreadId has no precondition.
+    let tid = unsafe { GetCurrentThreadId() };
+    EDITOR_UI_INSTALLS.fetch_add(1, Ordering::AcqRel);
+    EDITOR_UI_THREAD_ID.store(tid, Ordering::Release);
+}
+
+/// Unregisters one DAW UI thread registration. When the last host editor is closed, queued frame
+/// creation stops.
+pub fn uninstall_editor_ui_thread() {
+    if EDITOR_UI_INSTALLS.fetch_sub(1, Ordering::AcqRel) <= 1 {
+        EDITOR_UI_INSTALLS.store(0, Ordering::Release);
+        EDITOR_UI_THREAD_ID.store(0, Ordering::Release);
+    }
+}
+
+/// Runs queued frame creation/destruction tasks on the DAW UI thread. Call once per host UI frame
+/// (never from the audio thread); returns immediately on other threads.
+pub fn service_editor_ui_thread() {
+    let ui_tid = EDITOR_UI_THREAD_ID.load(Ordering::Acquire);
+    if ui_tid == 0 {
+        return;
+    }
+    // SAFETY: GetCurrentThreadId has no precondition.
+    if unsafe { GetCurrentThreadId() } != ui_tid {
+        return;
+    }
+    let tasks = EDITOR_UI_QUEUE
+        .get_or_init(EditorHostQueue::default)
+        .drain();
+    for task in tasks {
+        task();
+    }
+}
+
+fn enqueue_ui_task(task: EditorHostTask) -> bool {
+    if EDITOR_UI_THREAD_ID.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    EDITOR_UI_QUEUE
+        .get_or_init(EditorHostQueue::default)
+        .push(task);
+    true
+}
+
 /// Dispatches every currently pending Win32 message for the calling thread (non-blocking).
 fn pump_thread_messages() {
     let mut msg: MSG = unsafe { zeroed() };
@@ -141,6 +222,27 @@ fn pump_thread_messages() {
         }
         if msg.message == WM_QUIT {
             // A plugin must not terminate the host thread's loop; ignore stray WM_QUIT messages.
+            continue;
+        }
+        // SAFETY: `msg` was filled by PeekMessageW.
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// Dispatches pending messages for a single window owned by the calling thread (used by the DAW
+/// UI thread while it waits for the editor thread to destroy a hosted view child window).
+fn pump_window_messages(window: HWND) {
+    let mut msg: MSG = unsafe { zeroed() };
+    loop {
+        // SAFETY: `msg` is writable and `window` is a live window of this thread.
+        let has_message = unsafe { PeekMessageW(&mut msg, window, 0, 0, PM_REMOVE) }.as_bool();
+        if !has_message {
+            break;
+        }
+        if msg.message == WM_QUIT {
             continue;
         }
         // SAFETY: `msg` was filled by PeekMessageW.
@@ -183,6 +285,8 @@ pub(crate) struct HostedWindow {
     thread: Option<JoinHandle<()>>,
     /// Owning thread id when the window lives on an external host GUI thread.
     host_thread: Option<u32>,
+    /// Top-level frame HWND created on the DAW UI thread (`0` for legacy top-level windows).
+    frame_hwnd: Arc<AtomicIsize>,
 }
 
 /// Per-window state stored in `GWLP_USERDATA` and freed in `WM_NCDESTROY`.
@@ -192,6 +296,15 @@ struct WindowContext {
     open_flag: Arc<AtomicBool>,
     closed: Arc<(Mutex<bool>, Condvar)>,
     post_quit_on_destroy: bool,
+    /// Top-level DAW-thread frame wrapping this child window (`0` for legacy top-level windows).
+    frame_hwnd: isize,
+    /// Shared child HWND slot read by the frame's window procedure (frame thread).
+    frame_child: Option<Arc<AtomicIsize>>,
+}
+
+/// State shared with a top-level frame window created on the DAW UI thread.
+struct FrameContext {
+    child: Arc<AtomicIsize>,
 }
 
 impl HostedWindow {
@@ -207,10 +320,12 @@ impl HostedWindow {
         let open = Arc::new(AtomicBool::new(false));
         let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let closed = Arc::new((Mutex::new(false), Condvar::new()));
+        let frame_hwnd = Arc::new(AtomicIsize::new(0));
         let thread_hwnd = Arc::clone(&hwnd);
         let thread_open = Arc::clone(&open);
         let thread_error = Arc::clone(&error);
         let thread_closed = Arc::clone(&closed);
+        let thread_frame = Arc::clone(&frame_hwnd);
         let thread = std::thread::Builder::new()
             .name("together-hosted-editor".to_string())
             .spawn(move || {
@@ -223,6 +338,7 @@ impl HostedWindow {
                     thread_open,
                     thread_closed,
                     thread_error,
+                    thread_frame,
                 );
             })
             .map_err(|err| {
@@ -238,6 +354,7 @@ impl HostedWindow {
             closed,
             thread: Some(thread),
             host_thread: None,
+            frame_hwnd,
         })
     }
 
@@ -254,6 +371,7 @@ impl HostedWindow {
         let open = Arc::new(AtomicBool::new(false));
         let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let closed = Arc::new((Mutex::new(false), Condvar::new()));
+        let frame_hwnd = Arc::new(AtomicIsize::new(0));
         create_hosted_window(
             title,
             width,
@@ -263,6 +381,7 @@ impl HostedWindow {
             Arc::clone(&open),
             Arc::clone(&closed),
             false,
+            Arc::clone(&frame_hwnd),
         )?;
         // SAFETY: GetCurrentThreadId has no precondition.
         let thread_id = unsafe { GetCurrentThreadId() };
@@ -273,6 +392,7 @@ impl HostedWindow {
             closed,
             thread: None,
             host_thread: Some(thread_id),
+            frame_hwnd,
         })
     }
 
@@ -320,11 +440,20 @@ impl HostedWindow {
                 pump_thread_messages();
                 std::thread::sleep(Duration::from_millis(2));
             } else {
+                // When called from the DAW UI thread (editor teardown), the editor thread may
+                // send parent notifications to the frame window while destroying the child view:
+                // dispatch that frame's pending messages so it cannot deadlock against this wait.
+                let frame_raw = self.frame_hwnd.load(Ordering::Acquire);
+                if frame_raw != 0
+                    && EDITOR_UI_THREAD_ID.load(Ordering::Acquire) == current_thread
+                {
+                    pump_window_messages(HWND(frame_raw));
+                }
                 let (lock, cvar) = &*self.closed;
                 let done = lock
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let _ = cvar.wait_timeout(done, Duration::from_millis(100));
+                let _ = cvar.wait_timeout(done, Duration::from_millis(10));
             }
         }
     }
@@ -369,10 +498,46 @@ pub(crate) fn resize_window_client(hwnd_raw: isize, width: i32, height: i32) -> 
     // client area already has the requested size.
     let mut client = RECT::default();
     // SAFETY: `hwnd_raw` is a live window handle and `client` is writable.
-    if unsafe { GetClientRect(HWND(hwnd_raw), &mut client) }.as_bool()
+    let same_size = unsafe { GetClientRect(HWND(hwnd_raw), &mut client) }.as_bool()
         && client.right - client.left == width
-        && client.bottom - client.top == height
-    {
+        && client.bottom - client.top == height;
+    // SAFETY: GWLP_USERDATA is either 0 or the WindowContext pointer installed in WM_CREATE; we
+    // only read the frame handle while the window is live on this thread.
+    let context_ptr =
+        unsafe { GetWindowLongPtrW(HWND(hwnd_raw), GWLP_USERDATA) } as *const WindowContext;
+    if !context_ptr.is_null() {
+        // SAFETY: the window belongs to the calling editor thread.
+        let frame_hwnd = unsafe { (*context_ptr).frame_hwnd };
+        if frame_hwnd != 0 {
+            // Child view window: resize it directly on this thread (so the plugin sees the new
+            // client size immediately) and ask the DAW-thread frame to wrap it with its title bar.
+            if !same_size {
+                // SAFETY: `hwnd_raw` is a live child window on this thread.
+                unsafe {
+                    let _ = SetWindowPos(
+                        HWND(hwnd_raw),
+                        HWND(0),
+                        0,
+                        0,
+                        width,
+                        height,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            // SAFETY: `frame_hwnd` is the live owner frame window; PostMessageW is thread-safe.
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(frame_hwnd),
+                    WM_FRAME_RESIZE_CLIENT,
+                    WPARAM(width as usize),
+                    LPARAM(height as isize),
+                );
+            }
+            return true;
+        }
+    }
+    if same_size {
         return true;
     }
     let mut outer = RECT {
@@ -383,7 +548,7 @@ pub(crate) fn resize_window_client(hwnd_raw: isize, width: i32, height: i32) -> 
     };
     // SAFETY: `outer` is a valid RECT and the style matches the one used at creation.
     unsafe {
-        let _ = AdjustWindowRectEx(&mut outer, WINDOW_STYLE, false, WINDOW_EX_STYLE(0));
+        let _ = AdjustWindowRectEx(&mut outer, WINDOW_STYLE, false, WS_EX_TOPMOST);
         let width = (outer.right - outer.left).max(1);
         let height = (outer.bottom - outer.top).max(1);
         SetWindowPos(
@@ -428,7 +593,33 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 }
                 return LRESULT(0);
             }
-            WM_CLOSE => {
+            WM_FRAME_CLIENT_SIZE => {
+                // Frame resized on the DAW UI thread: resize this child on the editor thread so
+                // the synchronous WM_SIZE below reports the new size to the plugin view.
+                let width = (lparam.0 & 0xffff) as i32;
+                let height = ((lparam.0 >> 16) & 0xffff) as i32;
+                let mut client = RECT::default();
+                // SAFETY: `hwnd` is live and `client` is writable.
+                let same = unsafe { GetClientRect(hwnd, &mut client) }.as_bool()
+                    && client.right - client.left == width
+                    && client.bottom - client.top == height;
+                if !same {
+                    // SAFETY: `hwnd` is a live child window on its owner thread.
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND(0),
+                            0,
+                            0,
+                            width.max(1),
+                            height.max(1),
+                            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_CLOSE | WM_FRAME_USER_CLOSE => {
                 if let Some(view) = context.view.take() {
                     view.detach();
                 }
@@ -446,6 +637,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let open_flag = Arc::clone(&context.open_flag);
                 let closed = Arc::clone(&context.closed);
                 let post_quit = context.post_quit_on_destroy;
+                let frame_hwnd = context.frame_hwnd;
+                let frame_child = context.frame_child.clone();
                 // SAFETY: clears the slot before the context allocation is freed just below.
                 unsafe {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -455,6 +648,21 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let _ = unsafe { Box::from_raw(context_ptr) };
                 hwnd_slot.store(0, Ordering::Release);
                 open_flag.store(false, Ordering::Release);
+                if let Some(slot) = frame_child {
+                    slot.store(0, Ordering::Release);
+                }
+                if frame_hwnd != 0 {
+                    // SAFETY: PostMessageW is thread-safe; the frame lives on the DAW UI thread
+                    // and destroys itself when it receives this message.
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(frame_hwnd),
+                            WM_FRAME_USER_DESTROY,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
                 {
                     let (lock, cvar) = &*closed;
                     let mut done = lock
@@ -469,6 +677,130 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         PostQuitMessage(0);
                     }
                 }
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+    }
+    // SAFETY: default handling of a valid window message.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Window procedure for the top-level frame window created on the DAW UI thread.
+unsafe extern "system" fn frame_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_CREATE {
+        // SAFETY: WM_CREATE's lparam points to the CREATESTRUCTW built by CreateWindowExW and
+        // its lpCreateParams field holds the Box<FrameContext> raw pointer passed below.
+        unsafe {
+            let create = &*(lparam.0 as *const CREATESTRUCTW);
+            let context = create.lpCreateParams as isize;
+            if context != 0 {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, context);
+            }
+        }
+        return LRESULT(0);
+    }
+
+    // SAFETY: GWLP_USERDATA holds either 0 or the context pointer installed in WM_CREATE; the
+    // box is owned by the DAW UI thread and freed in WM_NCDESTROY.
+    let context_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut FrameContext;
+    if !context_ptr.is_null() {
+        // SAFETY: only the DAW UI thread accesses the context, one message at a time; `child` is
+        // atomic because the editor thread updates it.
+        let context = unsafe { &*context_ptr };
+        match msg {
+            WM_SIZE => {
+                let child = context.child.load(Ordering::Acquire);
+                if child != 0 {
+                    // SAFETY: PostMessageW is thread-safe; only forwards the new client size.
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(child),
+                            WM_FRAME_CLIENT_SIZE,
+                            wparam,
+                            lparam,
+                        );
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_CLOSE => {
+                let child = context.child.load(Ordering::Acquire);
+                if child != 0 {
+                    // Let the editor thread detach the native view and destroy the child first;
+                    // the child posts WM_FRAME_USER_DESTROY back when it is gone.
+                    // SAFETY: PostMessageW is thread-safe.
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(child),
+                            WM_FRAME_USER_CLOSE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                    return LRESULT(0);
+                }
+                // SAFETY: no child view is left; destroy the frame on its owner thread.
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                return LRESULT(0);
+            }
+            WM_FRAME_USER_DESTROY => {
+                // SAFETY: the editor thread finished detaching/destroying the child view.
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                return LRESULT(0);
+            }
+            WM_FRAME_RESIZE_CLIENT => {
+                let width = wparam.0.clamp(1, 16384) as i32;
+                let height = lparam.0.clamp(1, 16384) as i32;
+                let mut outer = RECT {
+                    left: 0,
+                    top: 0,
+                    right: width,
+                    bottom: height,
+                };
+                // SAFETY: `outer` is a valid RECT and the frame uses WS_OVERLAPPEDWINDOW with
+                // the topmost extended style.
+                unsafe {
+                    let _ = AdjustWindowRectEx(&mut outer, WINDOW_STYLE, false, WS_EX_TOPMOST);
+                    let outer_width = (outer.right - outer.left).max(1);
+                    let outer_height = (outer.bottom - outer.top).max(1);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND(0),
+                        0,
+                        0,
+                        outer_width,
+                        outer_height,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                return LRESULT(0);
+            }
+            WM_FRAME_SHOW => {
+                // SAFETY: `hwnd` is the live frame window on the DAW UI thread.
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                    let _ = SetForegroundWindow(hwnd);
+                }
+                return LRESULT(0);
+            }
+            WM_NCDESTROY => {
+                // SAFETY: clears the slot before the context allocation is freed just below.
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                }
+                // SAFETY: context was allocated with Box::into_raw in request_frame_window and
+                // is freed exactly once here on the DAW UI thread.
+                let _ = unsafe { Box::from_raw(context_ptr) };
                 return LRESULT(0);
             }
             _ => {}
@@ -514,6 +846,157 @@ fn register_class() -> Result<(), String> {
         .clone()
 }
 
+fn register_frame_class() -> Result<(), String> {
+    static REGISTERED: OnceLock<Result<(), String>> = OnceLock::new();
+    REGISTERED
+        .get_or_init(|| {
+            // SAFETY: GetModuleHandleW(NULL) returns the module handle of the executable.
+            let hinstance = unsafe { GetModuleHandleW(None) }.map_err(|err| {
+                crate::tr_fmt!("GetModuleHandleW failed: {err}", "GetModuleHandleW failed: {err}")
+            })?;
+            // SAFETY: loading a standard system cursor has no precondition.
+            let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+            let class = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(frame_wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinstance,
+                hIcon: Default::default(),
+                hCursor: cursor,
+                hbrBackground: Default::default(),
+                lpszMenuName: PCWSTR::null(),
+                lpszClassName: FRAME_CLASS_NAME,
+            };
+            // SAFETY: `class` is a valid WNDCLASSW for the duration of the call and references
+            // static strings / function pointers that live for the whole process.
+            let atom = unsafe { RegisterClassW(&class) };
+            if atom == 0 {
+                return Err(tr("RegisterClassW failed", "RegisterClassW failed").into());
+            }
+            Ok(())
+        })
+        .clone()
+}
+
+/// Creates the top-level frame window on the DAW UI thread (hidden until the child view is
+/// attached). Returns the frame HWND; the caller then creates the child window with this frame
+/// as parent on the editor thread.
+fn create_frame_window(
+    title: String,
+    width: i32,
+    height: i32,
+    owner: isize,
+    child: Arc<AtomicIsize>,
+) -> Result<isize, String> {
+    register_frame_class()?;
+    // SAFETY: GetModuleHandleW(NULL) returns the module handle of the executable.
+    let hinstance = unsafe { GetModuleHandleW(None) }.map_err(|err| {
+        crate::tr_fmt!("GetModuleHandleW failed: {err}", "GetModuleHandleW failed: {err}")
+    })?;
+    let width = width.clamp(1, 16384);
+    let height = height.clamp(1, 16384);
+    let mut outer = RECT {
+        left: 0,
+        top: 0,
+        right: width,
+        bottom: height,
+    };
+    // SAFETY: `outer` is a valid RECT.
+    unsafe {
+        let _ = AdjustWindowRectEx(&mut outer, WINDOW_STYLE, false, WS_EX_TOPMOST);
+    }
+    let outer_width = (outer.right - outer.left).max(1);
+    let outer_height = (outer.bottom - outer.top).max(1);
+    // SAFETY: GetSystemMetrics has no precondition.
+    let screen_width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let screen_height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let x = ((screen_width - outer_width) / 2).max(0);
+    let y = ((screen_height - outer_height) / 2).max(0);
+    let context = Box::new(FrameContext { child });
+    let context_ptr = Box::into_raw(context);
+    let wide_title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: the frame class is registered, `wide_title` is NUL-terminated, the context pointer
+    // stays valid until WM_NCDESTROY frees it on this thread, and the window is created hidden
+    // (no WS_VISIBLE) until the child view is attached.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST,
+            FRAME_CLASS_NAME,
+            PCWSTR(wide_title.as_ptr()),
+            WINDOW_STYLE,
+            x,
+            y,
+            outer_width,
+            outer_height,
+            HWND(owner),
+            HMENU(0),
+            hinstance,
+            Some(context_ptr as *const c_void),
+        )
+    };
+    if hwnd.0 == 0 {
+        // SAFETY: CreateWindowExW failed, so the window never took ownership of the context.
+        let _ = unsafe { Box::from_raw(context_ptr) };
+        return Err(tr("CreateWindowExW failed", "CreateWindowExW failed").into());
+    }
+    Ok(hwnd.0)
+}
+
+/// Creates a frame window on the registered DAW UI thread and waits briefly for it. Returns
+/// `None` when no UI thread is registered (legacy top-level window fallback).
+fn request_frame_window(
+    title: String,
+    width: i32,
+    height: i32,
+    owner: isize,
+    child: Arc<AtomicIsize>,
+) -> Option<Result<isize, String>> {
+    if EDITOR_UI_THREAD_ID.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let task_cancel = Arc::clone(&cancel);
+    let task_child = Arc::clone(&child);
+    let queued = enqueue_ui_task(Box::new(move || {
+        if task_cancel.load(Ordering::Acquire) {
+            let _ = tx.send(Err(tr(
+                "the host UI thread did not create the editor frame in time",
+                "the host UI thread did not create the editor frame in time",
+            )
+            .to_string()));
+            return;
+        }
+        let result = create_frame_window(title, width, height, owner, task_child);
+        if task_cancel.load(Ordering::Acquire) {
+            if let Ok(raw) = result {
+                // SAFETY: `raw` is the frame just created on this thread; destroy it now.
+                unsafe {
+                    let _ = DestroyWindow(HWND(raw));
+                }
+            }
+            let _ = tx.send(Err(tr(
+                "the host UI thread did not create the editor frame in time",
+                "the host UI thread did not create the editor frame in time",
+            )
+            .to_string()));
+            return;
+        }
+        let _ = tx.send(result);
+    }));
+    if !queued {
+        return None;
+    }
+    match rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(result) => Some(result),
+        Err(_) => {
+            cancel.store(true, Ordering::Release);
+            None
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn create_hosted_window(
     title: String,
@@ -524,29 +1007,73 @@ fn create_hosted_window(
     open: Arc<AtomicBool>,
     closed: Arc<(Mutex<bool>, Condvar)>,
     post_quit_on_destroy: bool,
+    frame_hwnd_slot: Arc<AtomicIsize>,
 ) -> Result<HWND, String> {
     register_class()?;
     // SAFETY: GetModuleHandleW(NULL) returns the module handle of the executable.
     let hinstance = unsafe { GetModuleHandleW(None) }.map_err(|err| {
-        crate::tr_fmt!(
-            "GetModuleHandleW failed: {err}",
-            "GetModuleHandleW a échoué : {err}"
-        )
+        crate::tr_fmt!("GetModuleHandleW failed: {err}", "GetModuleHandleW failed: {err}")
     })?;
     let width = width.clamp(1, 16384);
     let height = height.clamp(1, 16384);
+    // Owned by the DAW's main window when one was registered: the hosted window then stays
+    // associated with the DAW (and does not make it consider itself inactive while focused).
+    let owner_raw = HOST_EDITOR_OWNER.load(Ordering::Acquire);
+    // SAFETY: IsWindow only queries whether the handle is a live window; a stale handle from a
+    // closed DAW window is ignored below.
+    let owner = if owner_raw != 0 && unsafe { IsWindow(HWND(owner_raw)) }.as_bool() {
+        HWND(owner_raw)
+    } else {
+        HWND(0)
+    };
+    // When a DAW UI thread is registered and this editor thread is different (normal plugin
+    // hosting), create the top-level frame on the DAW UI thread and a child view window here on
+    // the editor thread. The frame owns the foreground activation, so the DAW remains active
+    // (REAPER keeps its audio device open while stopped). Without a registered DAW UI thread
+    // (host-core tests/tools), keep the legacy standalone top-level window.
+    // SAFETY: GetCurrentThreadId has no precondition.
+    let current_thread = unsafe { GetCurrentThreadId() };
+    let ui_thread = EDITOR_UI_THREAD_ID.load(Ordering::Acquire);
+    let use_frame = owner.0 != 0 && ui_thread != 0 && current_thread != ui_thread;
+    let frame_child_slot = Arc::new(AtomicIsize::new(0));
+    let mut frame_hwnd: isize = 0;
+    if use_frame {
+        if let Some(Ok(hwnd)) = request_frame_window(
+            title.clone(),
+            width,
+            height,
+            owner.0,
+            Arc::clone(&frame_child_slot),
+        ) {
+            frame_hwnd = hwnd;
+            frame_hwnd_slot.store(frame_hwnd, Ordering::Release);
+        }
+    }
+    let wide_title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let context = Box::new(WindowContext {
+        view: None,
+        hwnd_slot: Arc::clone(&hwnd_slot),
+        open_flag: Arc::clone(&open),
+        closed: Arc::clone(&closed),
+        post_quit_on_destroy,
+        frame_hwnd,
+        frame_child: if frame_hwnd != 0 {
+            Some(Arc::clone(&frame_child_slot))
+        } else {
+            None
+        },
+    });
+    let context_ptr = Box::into_raw(context);
+
     let mut outer = RECT {
         left: 0,
         top: 0,
         right: width,
         bottom: height,
     };
-    // Hosted plugin windows stay above every other window (including the DAW and other plugin
-    // editors), so their controls remain reachable while working in the host UI.
-    let ex_style = WS_EX_TOPMOST;
     // SAFETY: `outer` is a valid RECT.
     unsafe {
-        let _ = AdjustWindowRectEx(&mut outer, WINDOW_STYLE, false, ex_style);
+        let _ = AdjustWindowRectEx(&mut outer, WINDOW_STYLE, false, WS_EX_TOPMOST);
     }
     let outer_width = (outer.right - outer.left).max(1);
     let outer_height = (outer.bottom - outer.top).max(1);
@@ -556,47 +1083,69 @@ fn create_hosted_window(
     let x = ((screen_width - outer_width) / 2).max(0);
     let y = ((screen_height - outer_height) / 2).max(0);
 
-    let context = Box::new(WindowContext {
-        view: None,
-        hwnd_slot: Arc::clone(&hwnd_slot),
-        open_flag: Arc::clone(&open),
-        closed: Arc::clone(&closed),
-        post_quit_on_destroy,
-    });
-    let context_ptr = Box::into_raw(context);
-    let wide_title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-
     // SAFETY: the class is registered, `wide_title` is NUL-terminated for the call, the
     // context pointer passed as lpCreateParams stays valid until WM_NCDESTROY frees it, and the
-    // context is only dereferenced on this thread.
+    // context is only dereferenced on this thread. In frame mode this is a WS_CHILD view window
+    // parented to the DAW-thread frame; otherwise it is the top-level window owned by the DAW.
     let hwnd = unsafe {
-        CreateWindowExW(
-            ex_style,
-            CLASS_NAME,
-            PCWSTR(wide_title.as_ptr()),
-            WINDOW_STYLE,
-            x,
-            y,
-            outer_width,
-            outer_height,
-            HWND(0),
-            HMENU(0),
-            hinstance,
-            Some(context_ptr as *const c_void),
-        )
+        if frame_hwnd != 0 {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                CLASS_NAME,
+                PCWSTR(wide_title.as_ptr()),
+                WS_CHILD | WS_CLIPCHILDREN | WS_VISIBLE,
+                0,
+                0,
+                width,
+                height,
+                HWND(frame_hwnd),
+                HMENU(0),
+                hinstance,
+                Some(context_ptr as *const c_void),
+            )
+        } else {
+            CreateWindowExW(
+                WS_EX_TOPMOST,
+                CLASS_NAME,
+                PCWSTR(wide_title.as_ptr()),
+                WINDOW_STYLE,
+                x,
+                y,
+                outer_width,
+                outer_height,
+                owner,
+                HMENU(0),
+                hinstance,
+                Some(context_ptr as *const c_void),
+            )
+        }
     };
     if hwnd.0 == 0 {
         // SAFETY: CreateWindowExW failed, so the window never took ownership of the context.
         let _ = unsafe { Box::from_raw(context_ptr) };
-        return Err(tr("CreateWindowExW failed", "CreateWindowExW a échoué").into());
+        if frame_hwnd != 0 {
+            // SAFETY: the frame was created hidden and has no child; destroy it on its thread.
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(frame_hwnd),
+                    WM_FRAME_USER_DESTROY,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+        return Err(tr("CreateWindowExW failed", "CreateWindowExW failed").into());
     }
     hwnd_slot.store(hwnd.0, Ordering::Release);
+    if frame_hwnd != 0 {
+        frame_child_slot.store(hwnd.0, Ordering::Release);
+    }
 
     let view = match attach(hwnd.0) {
         Ok(view) => view,
         Err(err) => {
             // SAFETY: `hwnd` is a live window; DestroyWindow runs WM_NCDESTROY which frees the
-            // context.
+            // context (and asks the frame to destroy itself in frame mode).
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }
@@ -621,21 +1170,25 @@ fn create_hosted_window(
     // dispatch WM_PAINT before the message loop runs, which hangs plugins whose paint handler
     // waits for messages/timers (e.g. AIR Mini Grand Qt UI). The paint message is dispatched
     // normally by the message loop / host message pump.
-    // SAFETY: `hwnd` is a live window created on this thread.
+    // SAFETY: `hwnd`/`frame_hwnd` are live windows created by this process.
     unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        // Re-assert the topmost z-order after showing (some plugins recreate or reparent their
-        // native window while attaching, which can drop the extended style).
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
-        let _ = SetForegroundWindow(hwnd);
+        if frame_hwnd != 0 {
+            let _ = PostMessageW(HWND(frame_hwnd), WM_FRAME_SHOW, WPARAM(0), LPARAM(0));
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            // Re-assert the topmost z-order after showing (some plugins recreate or reparent
+            // their native window while attaching, which can drop the extended style).
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            let _ = SetForegroundWindow(hwnd);
+        }
     }
     open.store(true, Ordering::Release);
     Ok(hwnd)
@@ -651,6 +1204,7 @@ fn run_dedicated_window(
     open: Arc<AtomicBool>,
     closed: Arc<(Mutex<bool>, Condvar)>,
     error: Arc<Mutex<Option<String>>>,
+    frame_hwnd_slot: Arc<AtomicIsize>,
 ) {
     // The editor thread hosts native plugin UIs (Win32 child windows, drag-and-drop, menus).
     // Initialize OLE/COM in STA mode like a regular GUI thread, as most plugins expect
@@ -668,6 +1222,7 @@ fn run_dedicated_window(
             Arc::clone(&open),
             Arc::clone(&closed),
             true,
+            frame_hwnd_slot,
         )?;
         let mut msg: MSG = unsafe { zeroed() };
         loop {

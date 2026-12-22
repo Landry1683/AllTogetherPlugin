@@ -172,7 +172,13 @@ in a CLAP DAW (REAPER, Bitwig, etc.).
   saved with the patch. The `Input` and `Output` nodes cannot be duplicated.
 - **Plugin windows always on top**: floating windows of hosted VST3 and CLAP interfaces are
   created with the `WS_EX_TOPMOST` (`HWND_TOPMOST`) style and stay above all other windows,
-  including the DAW.
+  including the DAW. Their top-level frame is created on the DAW UI thread and owns the native
+  plugin view created on the loader thread, so focusing a hosted plugin window (for example to
+  play its internal virtual keyboard) does not make REAPER consider its application inactive.
+  Note: when you switch to another application entirely, REAPER's own preference
+  `Preferences -> Audio -> Playback -> Close audio device when stopped and application is inactive`
+  still closes the audio device while stopped; disable it in REAPER if you want REAPER to keep
+  its audio device open while stopped in the background.
 - **Adaptive layout**: the editor opens at 1280×800 by default, with a center column guaranteed to
   be at least 360 px wide; the left and right browsers shrink and then collapse to narrow bars when
   the window is smaller, and the top bar, macro strip and footer adapt so they never overlap.

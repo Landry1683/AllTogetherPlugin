@@ -14576,6 +14576,9 @@ pub fn ui_update(
     host_params: &Arc<HostParamState>,
     pending_edits: &Arc<PendingHostEdits>,
 ) {
+    // Create hosted editor top-level frames on this (DAW) UI thread; they are owned by the DAW
+    // so focusing them does not make REAPER close its audio device while stopped.
+    host_core::service_editor_ui_thread();
     // Inject text-editing events captured by the low-level keyboard hook (REAPER intercepts
     // printable keys before the hosted plugin window receives them).
     inject_text_input(egui_ctx, &state.text_input);
