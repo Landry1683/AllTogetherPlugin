@@ -8,6 +8,9 @@ members = [
     "standalone",
     "xtask",
 ]
+# Local patched third-party crates are path dependencies, not workspace members (they must keep
+# their own feature sets instead of being built with `--workspace`'s default features).
+exclude = ["vendor/egui-baseview", "vendor/gpu-allocator"]
 
 [workspace.package]
 version = "1.0.0"
@@ -22,3 +25,9 @@ strip = "symbols"
 inherits = "release"
 debug = true
 strip = "none"
+
+# `wgpu` 24's `gpu-allocator` dependency declares `windows >=0.53,<=0.58`, which Cargo resolves
+# to `windows 0.54` because `cpal` also depends on that version; `wgpu-hal` requires `windows 0.58`,
+# causing type mismatches. Pin the local copy to `windows 0.58` (no API change).
+[patch.crates-io]
+gpu-allocator = { path = "vendor/gpu-allocator" }

@@ -38,7 +38,7 @@ use host_core::modules::{
 };
 use host_core::ParamId;
 use nih_plug::prelude::ParamSetter;
-use nih_plug_egui::resizable_window::ResizableWindow;
+use crate::egui_editor::ResizableWindow;
 
 use crate::patch::SavedPatch;
 use crate::presets::{self, PresetEntry};
@@ -15321,65 +15321,11 @@ pub fn ui_update(
         }
     }
 
-    // Keep repainting while a build is running, a hosted editor window is open (to refresh the
-    // thumbnail preview), a mixer node is present (level meters), or an animated modulator
-    // module (LFO waveform, envelope curve, sidechain meter) is on the canvas.
-    let has_mixer = status
-        .graph
-        .as_ref()
-        .is_some_and(|graph| graph.nodes.iter().any(|node| node.kind == NodeKind::Mixer));
-    let has_animated_module = status.graph.as_ref().is_some_and(|graph| {
-        graph.nodes.iter().any(|node| {
-            node.kind == NodeKind::Module
-                && matches!(
-                    node.module_kind,
-                    Some(
-                        ModuleKind::Lfo
-                            | ModuleKind::Envelope
-                            | ModuleKind::StepSequencer
-                            | ModuleKind::AudioSidechain
-                    )
-                )
-        })
-    });
-    let has_cc_assignments = status.graph.as_ref().is_some_and(|graph| {
-        graph
-            .macro_assignments
-            .iter()
-            .any(|assignment| is_midi_cc_source_id(assignment.macro_id))
-    });
-    let preset_running = lock_preset_task(&state.preset_task).running;
-    let scanner_busy = state.scanner.is_some()
-        && (!scanner_snapshot.loaded || scanner_snapshot.running);
-    let favorites_loading = state.favorites_store.is_some() && !state.browser_favorites_loaded;
-    let settings_loading = state.settings_store.is_some() && !state.settings_loaded;
-    if status.loading
-        || has_mixer
-        || has_animated_module
-        || has_cc_assignments
-        || state.dialog_was_open
-        || state.folder_dialog_was_open
-        || folder_dialog_open
-        || preset_running
-        || scanner_busy
-        || favorites_loading
-        || settings_loading
-        || state.browser_drag.is_some()
-        || state.browser_show_new_folder
-    {
-        let repaint_ms = if has_animated_module { 16 } else { 33 };
-        egui_ctx.request_repaint_after(Duration::from_millis(repaint_ms));
-    } else {
-        // Keep the CPU/RAM footer readout fresh even when the rest of the editor is idle.
-        egui_ctx.request_repaint_after(Duration::from_millis(500));
-    }
-    if state
-        .learn_status
-        .as_ref()
-        .is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(4))
-    {
-        egui_ctx.request_repaint_after(Duration::from_millis(250));
-    }
+    // The editor requests a repaint on every window tick and the GPU backend presents with vsync:
+    // the UI refreshes continuously at 60 fps on a 60 Hz display, including meters, modulators,
+    // drags and hover highlights (no more 30 fps / idle throttling). Keep a 16 ms deadline for
+    // headless or alternate editor hosts.
+    egui_ctx.request_repaint_after(Duration::from_millis(16));
 
     // Keep the title in sync with the loader unless the user is currently editing it (a rebuild
     // or restore arriving while typing must not overwrite the text field).
@@ -15675,7 +15621,7 @@ pub fn ui_update(
     // rules, cable volume slider) whose ids are generated dynamically.
     sync_text_input_capture(egui_ctx, &state.text_input);
     if lock_preset_task(&state.preset_task).running {
-        egui_ctx.request_repaint_after(Duration::from_millis(33));
+        egui_ctx.request_repaint_after(Duration::from_millis(16));
     }
 }
 

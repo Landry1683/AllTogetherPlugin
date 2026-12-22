@@ -3,6 +3,7 @@
 #![allow(semicolon_in_expressions_from_non_local_macros)]
 
 mod browser;
+mod egui_editor;
 mod patch;
 mod presets;
 mod scanner;
@@ -17,7 +18,7 @@ use host_core::macros::MACRO_POOL_COUNT;
 use host_core::modules::TransportState;
 use host_core::MidiEvent;
 use nih_plug::prelude::*;
-use nih_plug_egui::{create_egui_editor, egui, EguiState};
+use crate::egui_editor::{create_egui_editor, egui, EguiState};
 use std::any::Any;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU32, Ordering};

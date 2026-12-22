@@ -197,6 +197,23 @@ in a CLAP DAW (REAPER, Bitwig, etc.).
   controls) and orange `#ffb432` (active tab, envelope, MIDI, selected cables), light gray text.
   The palette is centralized in `plugin/src/theme.rs`.
 
+## Rendering and performance
+
+- The interface is rendered on the GPU with **wgpu**: **Direct3D 12 / Vulkan** on Windows and
+  **Vulkan** on Linux. GPU selection is automatic and cross-vendor (AMD, Intel, NVIDIA); the
+  `WGPU_BACKEND` environment variable (`dx12`, `vulkan`, `gl`) can force a backend for
+  troubleshooting on a specific machine.
+- Textures (font atlas, plugin thumbnails) and the per-frame vertex/index buffers live in GPU
+  memory (VRAM), with 4x MSAA and a vsync-paced swap chain. CPU-side shape tessellation is
+  parallelized with Rayon.
+- The editor requests a repaint on every window tick: the whole interface refreshes continuously at
+  **60 fps** on a 60 Hz display (meters, LFO/envelope/sequencer animations, drags, hover highlights),
+  without the former 30 fps / idle throttling. This uses a little more CPU than before; the audio
+  thread is unaffected.
+- The local patched crates in `vendor/` keep their permissive licenses: `egui-baseview` (MIT, with
+  the Windows `wgpu` handle fix and backend selection update) and `gpu-allocator` (MIT/Apache-2.0,
+  `windows 0.58` pin needed by `wgpu` 24 when `cpal` also pulls an older `windows`).
+
 ## Macros and matrix
 
 - Each patch starts with 8 macros; the `Add a macro`/`Ajouter une macro` button in the macro strip
@@ -258,7 +275,7 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
     falling saw, square/pulse) and extended shapes (Sample & Hold, smooth random/noise);
   - **animated waveform display**: bright trace, translucent fill, playhead with a triangle,
     glowing trail behind the current phase and a pulsing dot following the instantaneous value;
-    refreshed at ~60 fps as long as an animated modulator is displayed;
+    refreshed continuously at 60 fps with the rest of the interface;
   - four mode icon buttons: free frequency in Hz, tempo sync, dotted and triplets; tempo mode
     displays the division in a dropdown (from 1 bar to 1/64, with dotted and triplet variants:
     `1/32`, `1/64`, `1/32.`, `1/64.`, `1/32T`, `1/64T`);

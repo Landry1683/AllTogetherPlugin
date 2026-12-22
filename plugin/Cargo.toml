@@ -21,12 +21,18 @@ fx-plugin = []
 [dependencies]
 # The `vst3` feature of nih-plug pulls in the GPLv3 `vst3-sys` bindings.
 nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683", features = ["assert_process_allocs"] }
-# egui editor support from the same pinned nih-plug revision (ISC).
-nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683" }
-# Same pinned revision as nih_plug_egui's transitive dependency. Enabling `windows_keyboard_workaround`
+# Local patched copy of egui-baseview using the wgpu renderer (Direct3D 12 / Vulkan on Windows,
+# Vulkan on Linux) instead of OpenGL: GPU textures/buffers live in VRAM and presentation is
+# vsync-paced. MIT license, see vendor/egui-baseview/LICENSE. Enabling `windows_keyboard_workaround`
 # calls `Window::focus()` while an egui text field/IME is active, so Windows hosts such as Ableton
-# Live route keyboard events to the embedded baseview editor (MIT).
-egui-baseview = { git = "https://github.com/BillyDM/egui-baseview.git", rev = "ec70c3fe6b2f070dcacbc22924431edbe24bd1c0", features = ["windows_keyboard_workaround"] }
+# Live route keyboard events to the embedded baseview editor. `rayon` parallelizes CPU tessellation.
+egui-baseview = { path = "../vendor/egui-baseview", default-features = false, features = ["wgpu", "default_fonts", "rayon", "windows_keyboard_workaround"] }
+# Window types used when spawning the parented egui editor (same pinned revision as egui-baseview).
+baseview = { git = "https://github.com/RustAudio/baseview.git", rev = "9a0b42c09d712777b2edb4c5e0cb6baf21e988f0" }
+# Editor state synchronization with the UI implementation (same versions as nih-plug).
+crossbeam = "0.8"
+parking_lot = "0.12"
+raw-window-handle = "0.5"
 # Format-agnostic hosting core (trait PluginInstance, backends); no nih-plug dependency.
 host-core = { path = "../crates/host-core", features = ["vst3", "clap"] }
 # Out-of-process plugin scanner coordination and JSON cache (no nih-plug dependency).
