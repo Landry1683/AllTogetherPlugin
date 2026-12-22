@@ -308,7 +308,8 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
   RMS); real-time level display in the node.
 - **Filter**: same vertical layout as the LFO on a gray background: **Type** dropdown grouped by
   family, **frequency response display** (magnitude curve computed live from the model, cutoff,
-  resonance and character settings, with a cutoff marker), horizontal rows `Cutoff` and `Resonance`
+  resonance and character settings, with a cutoff marker; it follows the live modulated values, so
+  an assigned LFO/envelope/macro visibly sweeps the curve and cutoff marker), horizontal rows `Cutoff` and `Resonance`
   (keyboard input, `Shift` + drag for fine adjustment, double-click for default), then
   model-specific controls:
   - **Standards (12 / 24 dB)**: low-pass, high-pass, band-pass, notch, **Analog** (classic warmth,
@@ -376,8 +377,10 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
 - **Uniform gray background**: all built-in modules use the global theme gray (`PANEL_BG`) instead
   of the black well, with light gray display areas (`CONTROL_BG`).
 - **Assignment visualization in the graph**: a module parameter assigned to a macro or modulator
-  displays an outline/ring in the source color, one dot per source and, on rotary buttons, a marker
-  for the current modulated value; the tooltip shows the source(s) ("Assigned to: …").
+  displays an outline/ring in the source color, one dot per source, a marker for the current
+  modulated value on rotary buttons and a moving fill/marker inside horizontal value rows; the
+  Filter response display also animates with the modulated cutoff/resonance/character settings; the
+  tooltip shows the source(s) ("Assigned to: …").
 - **Editing module values**:
   - a **single click** on a rotary button, a value or an `Amount`/`Phase`/`Frequency` row opens a
     keyboard input field (the displayed value is selected; `Enter` or a click elsewhere confirms,

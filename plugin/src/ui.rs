@@ -2034,6 +2034,63 @@ fn module_parameter_modulation(
     modulation
 }
 
+/// Current live value (`0..=1`) of one modulation source without building display data.
+fn modulation_source_value(graph: &GraphInfo, source_id: MacroId) -> Option<f32> {
+    if let Some(controller) = midi_cc_source_controller(source_id) {
+        return Some(graph.midi_cc.value(controller));
+    }
+    if let Some(node_id) = modulator_source_node(source_id) {
+        let node = graph.nodes.iter().find(|node| node.id == node_id)?;
+        let kind = node.module_kind?;
+        if node.kind != NodeKind::Module || !kind.is_modulator() {
+            return None;
+        }
+        return Some(
+            node.module
+                .as_ref()
+                .map(|control| control.modulation())
+                .unwrap_or(0.5),
+        );
+    }
+    graph
+        .macros
+        .iter()
+        .find(|definition| definition.id == source_id)
+        .map(|definition| definition.value())
+}
+
+/// Effective normalized parameter value after enabled modulation assignments, or `base` when the
+/// parameter is not modulated. Mirrors the audio-thread rule: enabled contributions sum and clamp
+/// to `0..=1`; any enabled assignment replaces the base value.
+fn module_parameter_effective(
+    graph: &GraphInfo,
+    node_id: NodeId,
+    parameter: ParamId,
+    base: f32,
+) -> f32 {
+    let mut sum = 0.0f32;
+    let mut any = false;
+    for assignment in graph.macro_assignments.iter().filter(|assignment| {
+        assignment.node == node_id && assignment.parameter == parameter && assignment.enabled
+    }) {
+        let Some(value) = modulation_source_value(graph, assignment.macro_id) else {
+            continue;
+        };
+        if let Some(contribution) = assignment.contribution(value) {
+            sum += contribution;
+            any = true;
+        }
+    }
+    if !any {
+        return base;
+    }
+    if sum.is_finite() {
+        sum.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 fn module_assignment_tooltip_suffix(modulation: &ModuleParameterModulation) -> String {
     if modulation.source_names.is_empty() {
         String::new()
@@ -3195,6 +3252,8 @@ fn paint_module_display(
     view: CanvasView,
     zoom: f32,
     kind: ModuleKind,
+    graph: &GraphInfo,
+    node_id: NodeId,
     control: &ModuleControl,
     display_canvas: Rect,
     accent: Color32,
@@ -3353,21 +3412,30 @@ fn paint_module_display(
             );
         }
         ModuleKind::Filter => {
-            let filter_kind = module_plain_value(kind, control, 1)
+            // The frequency response follows the live modulated values (LFO, envelope,
+            // sequencer, macro automation, MIDI CC) rather than only the base knob positions,
+            // so activating a modulation source visibly sweeps the curve and cutoff marker.
+            let effective = |id: ParamId| {
+                module_parameter_effective(graph, node_id, id, control.parameter(id))
+            };
+            let effective_plain = |id: ParamId| {
+                module_parameter_descriptor(kind, id)
+                    .map(|descriptor| descriptor.normalized_to_plain(effective(id)))
+                    .unwrap_or(0.0)
+            };
+            let filter_kind = effective_plain(1)
                 .round()
                 .clamp(0.0, (FILTER_UI_TYPE_COUNT - 1) as f64) as usize;
-            let cutoff_hz = module_plain_value(kind, control, 2).clamp(10.0, 20_000.0) as f32;
-            let resonance = control.parameter(3).clamp(0.0, 1.0);
-            let slope_24 = control.parameter(4) >= 0.5;
-            let morph = control.parameter(6).clamp(0.0, 1.0);
-            let spread = control.parameter(7).clamp(0.0, 1.0);
-            let transpose = module_plain_value(kind, control, 8) as f32;
+            let cutoff_hz = effective_plain(2).clamp(10.0, 20_000.0) as f32;
+            let resonance = effective(3).clamp(0.0, 1.0);
+            let slope_24 = effective(4) >= 0.5;
+            let morph = effective(6).clamp(0.0, 1.0);
+            let spread = effective(7).clamp(0.0, 1.0);
+            let transpose = effective_plain(8) as f32;
             let transpose_factor = 2.0f32.powf(transpose / 12.0);
-            let mix = control.parameter(9).clamp(0.0, 1.0);
-            let vowel_set =
-                module_plain_value(kind, control, 10).round().clamp(0.0, 1.0) as usize;
-            let phaser_variant =
-                module_plain_value(kind, control, 12).round().clamp(0.0, 1.0) as usize;
+            let mix = effective(9).clamp(0.0, 1.0);
+            let vowel_set = effective_plain(10).round().clamp(0.0, 1.0) as usize;
+            let phaser_variant = effective_plain(12).round().clamp(0.0, 1.0) as usize;
             let sr = if sample_rate.is_finite() && sample_rate > 0.0 {
                 sample_rate
             } else {
@@ -3833,6 +3901,7 @@ fn paint_node(
     view: CanvasView,
     layout: &NodeLayout,
     node: &NodeStatus,
+    graph: &GraphInfo,
     selected: bool,
     hovered: bool,
     texture: Option<&egui::TextureHandle>,
@@ -4250,6 +4319,8 @@ fn paint_node(
                     view,
                     zoom,
                     kind,
+                    graph,
+                    node.id,
                     control,
                     display_canvas,
                     accent,
@@ -4946,6 +5017,30 @@ fn draw_module_slider(
         ),
     );
     if !editing {
+        // Show the live modulated value as a colored fill and vertical marker inside the value
+        // box (the same cue the knob ring marker gives), while the printed text stays the base
+        // value that dragging/typing edits.
+        if let (Some(effective), Some((color, true))) =
+            (modulation.effective, modulation.primary_color())
+        {
+            let effective = effective.clamp(0.0, 1.0);
+            let inner = Rect::from_min_max(
+                pos2(value_rect.min.x + pad_x, value_rect.min.y + pad_y),
+                pos2(value_rect.max.x - pad_x, value_rect.max.y - pad_y),
+            );
+            let x = inner.min.x + inner.width() * effective;
+            if x > inner.min.x && inner.width() > 1.0 {
+                painter.rect_filled(
+                    Rect::from_min_max(inner.min, pos2(x, inner.max.y)),
+                    0.0,
+                    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 80),
+                );
+            }
+            painter.line_segment(
+                [pos2(x, inner.min.y), pos2(x, inner.max.y)],
+                Stroke::new((1.5 * zoom).max(1.0), color),
+            );
+        }
         painter.rect_filled(bar, 0.0, bar_color);
         painter.text(
             pos2(bar.max.x + (4.0 * zoom).max(0.5), value_rect.center().y),
@@ -9152,6 +9247,7 @@ fn draw_canvas_inner(
             view,
             layout,
             node,
+            graph,
             state.canvas.selected_node == Some(layout.id),
             hovered_node == Some(layout.id),
             texture,
@@ -21660,6 +21756,97 @@ mod tests {
             .learn_status
             .as_ref()
             .is_some_and(|(message, _)| message.contains("Learned")));
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn filter_display_follows_live_lfo_modulation_and_enabled_state() {
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        shared.request_add_module_at(ModuleKind::Filter, Some((320.0, 40.0)));
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.module_kind == Some(ModuleKind::Filter))
+        });
+        let filter = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Filter))
+            .expect("Filter node")
+            .clone();
+        let filter_control = filter.module.clone().expect("Filter control");
+        shared.request_add_module_at(ModuleKind::Lfo, Some((40.0, 40.0)));
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.module_kind == Some(ModuleKind::Lfo))
+        });
+        let lfo_control = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Lfo))
+            .and_then(|node| node.module.clone())
+            .expect("LFO control");
+        let lfo_id = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Lfo))
+            .expect("LFO node")
+            .id;
+        let base_cutoff = filter_control.parameter(2);
+        shared.request_add_macro_assignment(modulator_source_id(lfo_id), filter.id, 2);
+        let graph = wait_for_graph(&shared, |graph| graph.macro_assignments.len() == 1);
+        let mut assignment = graph.macro_assignments[0].clone();
+        assignment.min = 0.2;
+        assignment.max = 0.8;
+        shared.request_update_macro_assignment(assignment);
+        let graph = wait_for_graph(&shared, |graph| {
+            graph.macro_assignments.first().is_some_and(|assignment| {
+                (assignment.min - 0.2).abs() < 1e-5 && (assignment.max - 0.8).abs() < 1e-5
+            })
+        });
+
+        lfo_control.set_modulation(0.0);
+        let low = module_parameter_effective(&graph, filter.id, 2, filter_control.parameter(2));
+        assert!((low - 0.2).abs() < 1e-5, "low LFO value should map to min, got {low}");
+        lfo_control.set_modulation(1.0);
+        let high = module_parameter_effective(&graph, filter.id, 2, filter_control.parameter(2));
+        assert!((high - 0.8).abs() < 1e-5, "high LFO value should map to max, got {high}");
+        assert!(
+            (filter_control.parameter(2) - base_cutoff).abs() < 1e-5,
+            "the editable base cutoff must remain untouched"
+        );
+
+        // The Filter response display renders the modulated cutoff without touching base state.
+        let status = SlotStatus {
+            graph: Some(graph.clone()),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+
+        let mut disabled = graph.macro_assignments[0].clone();
+        disabled.enabled = false;
+        shared.request_update_macro_assignment(disabled);
+        let graph = wait_for_graph(&shared, |graph| {
+            graph.macro_assignments.first().is_some_and(|assignment| !assignment.enabled)
+        });
+        let idle = module_parameter_effective(&graph, filter.id, 2, filter_control.parameter(2));
+        assert!(
+            (idle - base_cutoff).abs() < 1e-5,
+            "a disabled assignment should leave the base cutoff visible, got {idle}"
+        );
         slot.deactivate();
         drop(slot);
     }
