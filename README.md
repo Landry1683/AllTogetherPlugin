@@ -286,8 +286,9 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
   - four mode icon buttons: free frequency in Hz, tempo sync, dotted and triplets; tempo mode
     displays the division in a dropdown (from 1 bar to 1/64, with dotted and triplet variants:
     `1/32`, `1/64`, `1/32.`, `1/64.`, `1/32T`, `1/64T`);
-  - adjustable horizontal rows `Amount` and `Phase`, `Bipolar` button (unipolar/bipolar) and
-    `Note Retrigger` button.
+  - adjustable horizontal rows `Amount` and `Phase`, `Polarity` dropdown (`Negative`, `Centered`,
+    `Positive`: modulation moving only below the centre, around it both ways, or only above it;
+    the waveform display follows the chosen direction and Amount) and `Note Retrigger` button.
 - **ADSR envelope**: adjustable attack, decay, sustain, release and curves, triggered by MIDI notes
   on its input; the node displays the curve and current level.
 - **Step sequencer**: modulator producing a `0..1` value usable in the matrix, with the same

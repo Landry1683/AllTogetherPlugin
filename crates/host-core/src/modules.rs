@@ -609,10 +609,34 @@ const LFO_DIVISION_LABELS: EnumLabels = EnumLabels {
         "1/32", "1/64", "1/32.", "1/64.", "1/32T", "1/64T",
     ],
 };
+/// Number of LFO polarity modes: `0` Negative, `1` Centered, `2` Positive.
+pub const LFO_POLARITY_COUNT: usize = 3;
 const LFO_POLARITY_LABELS: EnumLabels = EnumLabels {
-    en: &["Unipolar", "Bipolar"],
-    fr: &["Unipolaire", "Bipolaire"],
+    en: &["Negative", "Centered", "Positive"],
+    fr: &["Négative", "Centrée", "Positive"],
 };
+
+/// Maps a raw LFO waveform sample (`-1..=1`) to the normalized modulation output (`0..=1`) for
+/// the selected polarity mode (`0` Negative, `1` Centered, `2` Positive) and depth (`0..=1`).
+///
+/// - Negative: only below the 0.5 centre (`0.5 - 0.5 * u * depth`), moving down.
+/// - Centered: bipolar around 0.5 (`0.5 + 0.5 * wave * depth`), moving both ways.
+/// - Positive: only above the 0.5 centre (`0.5 + 0.5 * u * depth`), moving up.
+pub fn lfo_polarity_output(polarity: usize, wave: f32, depth: f32) -> f32 {
+    let wave = if wave.is_finite() {
+        wave.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let depth = sanitize_normalized(depth);
+    let unipolar = 0.5 + 0.5 * wave;
+    let value = match polarity {
+        0 => 0.5 - 0.5 * unipolar * depth,
+        1 => 0.5 + 0.5 * wave * depth,
+        _ => 0.5 + 0.5 * unipolar * depth,
+    };
+    sanitize_normalized(value)
+}
 const FILTER_TYPE_LABELS: EnumLabels = EnumLabels {
     en: &[
         "Low-pass",
@@ -774,16 +798,16 @@ const LFO_PARAMS: [ModuleParamDescriptor; 8] = [
     ModuleParamDescriptor {
         id: 7,
         key: "polarity",
-        title_en: "Bipolar",
+        title_en: "Polarity",
 
-        title_fr: "Bipolaire",
-        short_title_en: "Bipolar",
-        short_title_fr: "Bipolaire",
+        title_fr: "Polarité",
+        short_title_en: "Polarity",
+        short_title_fr: "Polarité",
         units: "",
-        default_normalized: 1.0,
-        step_count: 1,
+        default_normalized: 0.5,
+        step_count: 2,
         min_plain: 0.0,
-        max_plain: 1.0,
+        max_plain: 2.0,
         scale: ModuleParamScale::Linear,
         format: ModuleParamFormat::Enum(&LFO_POLARITY_LABELS),
     },
@@ -2900,7 +2924,7 @@ impl BuiltinModule for LfoModule {
             }
         }
         let waveform = discrete(parameters, 1, LFO_WAVEFORM_LABELS.en.len());
-        let polarity_bipolar = toggle(parameters, 7);
+        let polarity = discrete(parameters, 7, LFO_POLARITY_COUNT);
         let depth = param(parameters, 6);
         let period = self
             .period_seconds(parameters, &context.transport)
@@ -2908,13 +2932,10 @@ impl BuiltinModule for LfoModule {
         let delta = context.num_samples as f64 / (period * self.sample_rate);
 
         // Compute the output for the current phase before advancing for this block. The depth
-        // scales the waveform once: bipolar keeps 0.5 as centre, unipolar spans 0..=depth.
+        // scales the waveform once around the 0.5 centre; the polarity selects which side of the
+        // centre the modulation uses (Negative below, Centered both ways, Positive above).
         let wave = self.waveform(waveform, self.phase);
-        let normalized = if polarity_bipolar {
-            0.5 + 0.5 * wave * depth
-        } else {
-            (0.5 + 0.5 * wave) * depth
-        };
+        let normalized = lfo_polarity_output(polarity, wave, depth);
         self.control.set_modulation(normalized);
 
         let mut new_phase = self.phase + delta;
@@ -6395,9 +6416,9 @@ mod tests {
         params[1] = 1.0; // sync
         params[3] = 0.0; // 1/4
         params[5] = 1.0; // full depth
-        params[6] = 1.0; // bipolar
+        params[6] = 0.5; // centered polarity
         // 0.5 s at 48 kHz = 24000 samples. Process 32-sample blocks and detect upward zero
-        // crossings of the bipolar output (normalized 0.5 centre).
+        // crossings of the centered output (normalized 0.5 centre).
         let transport = TransportState {
             tempo: 120.0,
             ..TransportState::default()
@@ -6522,7 +6543,7 @@ mod tests {
         let (control, mut lfo) = control_and_module(ModuleKind::Lfo);
         let mut params = ModuleState::default_for(ModuleKind::Lfo).params;
         params[5] = 1.0; // full depth
-        params[6] = 1.0; // bipolar
+        params[6] = 0.5; // centered polarity
         params[4] = 0.25; // start phase 25%
         control.set_parameter(5, 0.25);
         let run_sample = |lfo: &mut Box<dyn BuiltinModule>, params: &[f32]| -> f32 {
@@ -6543,13 +6564,13 @@ mod tests {
             control.modulation()
         };
 
-        // Saw Up: -0.5 at 25% phase -> bipolar normalized 0.25.
+        // Saw Up: -0.5 at 25% phase -> centered normalized 0.25.
         params[0] = 2.0 / 6.0;
         lfo.all_notes_off();
         let saw_up = run_sample(&mut lfo, &params);
         assert!((saw_up - 0.25).abs() < 1e-3, "saw up at 25%: {saw_up}");
 
-        // Saw Down: +0.5 at 25% phase -> bipolar normalized 0.75.
+        // Saw Down: +0.5 at 25% phase -> centered normalized 0.75.
         params[0] = 3.0 / 6.0;
         lfo.all_notes_off();
         let saw_down = run_sample(&mut lfo, &params);
@@ -8282,50 +8303,82 @@ mod tests {
     }
 
     #[test]
-    fn lfo_unipolar_applies_depth_once_and_bar_divisions_follow_time_signature() {
+    fn lfo_polarity_modes_indicate_direction_and_apply_depth_once() {
+        // Pure mapping: at centre phase (wave = 0) the three choices point down, stay centred
+        // or point up; at full depth Positive stays in 0.5..=1, Negative in 0..=0.5 and Centered
+        // spans the whole 0..=1 range.
+        let depth = 0.5;
+        assert!((lfo_polarity_output(0, 0.0, depth) - 0.375).abs() < 1e-6);
+        assert!((lfo_polarity_output(1, 0.0, depth) - 0.5).abs() < 1e-6);
+        assert!((lfo_polarity_output(2, 0.0, depth) - 0.625).abs() < 1e-6);
+        for wave in [-1.0f32, -0.25, 0.0, 0.5, 1.0] {
+            let negative = lfo_polarity_output(0, wave, 1.0);
+            let centered = lfo_polarity_output(1, wave, 1.0);
+            let positive = lfo_polarity_output(2, wave, 1.0);
+            assert!((0.0..=0.5).contains(&negative), "negative: {negative}");
+            assert!((0.0..=1.0).contains(&centered), "centered: {centered}");
+            assert!((0.5..=1.0).contains(&positive), "positive: {positive}");
+        }
+        assert!((lfo_polarity_output(0, 1.0, 1.0)).abs() < 1e-6);
+        assert!((lfo_polarity_output(1, 1.0, 1.0) - 1.0).abs() < 1e-6);
+        assert!((lfo_polarity_output(2, 1.0, 1.0) - 1.0).abs() < 1e-6);
+        assert!((lfo_polarity_output(0, -1.0, 1.0) - 0.5).abs() < 1e-6);
+        assert!((lfo_polarity_output(1, -1.0, 1.0)).abs() < 1e-6);
+        assert!((lfo_polarity_output(2, -1.0, 1.0) - 0.5).abs() < 1e-6);
+
         let (control, mut lfo) = control_and_module(ModuleKind::Lfo);
         let mut params = ModuleState::default_for(ModuleKind::Lfo).params;
         params[0] = 4.0 / 6.0; // square: +1 at phase 0
         params[4] = 0.0; // start phase
         params[5] = 0.5; // 50 % depth
-        params[6] = 0.0; // unipolar
         let midi_in: &[Vec<MidiEvent>] = &[];
-        {
+        let run_sample = |lfo: &mut Box<dyn BuiltinModule>, params: &[f32]| {
             let mut outputs: [AudioOutputBus<'_>; 0] = [];
             let mut midi_out: [Vec<MidiEvent>; 0] = [];
             let mut context = ModuleProcessContext {
                 transport: TransportState::default(),
                 sample_rate: 48_000.0,
                 num_samples: 1,
-                parameters: &params,
+                parameters: params,
                 inputs: &[],
                 outputs: &mut outputs,
                 midi_in,
                 midi_out: &mut midi_out,
             };
             assert!(lfo.process(&mut context));
-        }
-        let unipolar = control.modulation();
-        assert!((unipolar - 0.5).abs() < 1e-4, "unipolar depth once: {unipolar}");
-        params[6] = 1.0; // bipolar
+        };
+        params[6] = 0.0; // Negative
         lfo.all_notes_off();
-        {
-            let mut outputs: [AudioOutputBus<'_>; 0] = [];
-            let mut midi_out: [Vec<MidiEvent>; 0] = [];
-            let mut context = ModuleProcessContext {
-                transport: TransportState::default(),
-                sample_rate: 48_000.0,
-                num_samples: 1,
-                parameters: &params,
-                inputs: &[],
-                outputs: &mut outputs,
-                midi_in,
-                midi_out: &mut midi_out,
-            };
-            assert!(lfo.process(&mut context));
-        }
-        let bipolar = control.modulation();
-        assert!((bipolar - 0.75).abs() < 1e-4, "bipolar depth once: {bipolar}");
+        run_sample(&mut lfo, &params);
+        let negative = control.modulation();
+        assert!((negative - 0.25).abs() < 1e-4, "negative depth once: {negative}");
+        params[6] = 0.5; // Centered
+        lfo.all_notes_off();
+        run_sample(&mut lfo, &params);
+        let centered = control.modulation();
+        assert!((centered - 0.75).abs() < 1e-4, "centered depth once: {centered}");
+        params[6] = 1.0; // Positive
+        lfo.all_notes_off();
+        run_sample(&mut lfo, &params);
+        let positive = control.modulation();
+        assert!((positive - 0.75).abs() < 1e-4, "positive depth once: {positive}");
+
+        // At wave -1 (square second half) Positive and Negative sit at the 0.5 centre while
+        // Centered reaches the bottom of its range.
+        params[4] = 0.5;
+        control.set_parameter(5, 0.5);
+        lfo.all_notes_off();
+        params[6] = 1.0;
+        run_sample(&mut lfo, &params);
+        assert!((control.modulation() - 0.5).abs() < 1e-4);
+        params[6] = 0.5;
+        lfo.all_notes_off();
+        run_sample(&mut lfo, &params);
+        assert!((control.modulation() - 0.25).abs() < 1e-4);
+        params[6] = 0.0;
+        lfo.all_notes_off();
+        run_sample(&mut lfo, &params);
+        assert!((control.modulation() - 0.5).abs() < 1e-4);
 
         let three_four = TransportState {
             time_sig_numerator: 3,

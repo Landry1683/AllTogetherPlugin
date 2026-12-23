@@ -31,10 +31,10 @@ use host_core::macros::{
 #[cfg(test)]
 use host_core::macros::MidiCcState;
 use host_core::modules::{
-    is_midi_cc_source_id, is_modulator_source_id, midi_cc_source_controller, midi_cc_source_id,
-    module_parameter_descriptor, modulator_source_id, modulator_source_node, ModuleControl,
-    ModuleKind, ModuleParamDescriptor, ModuleParamFormat, MIDI_CC_COUNT,
-    MODULE_SEQUENCER_MAX_STEPS, MODULE_SPLITTER_RULE_COUNT,
+    is_midi_cc_source_id, is_modulator_source_id, lfo_polarity_output, midi_cc_source_controller,
+    midi_cc_source_id, module_parameter_descriptor, modulator_source_id, modulator_source_node,
+    ModuleControl, ModuleKind, ModuleParamDescriptor, ModuleParamFormat, LFO_POLARITY_COUNT,
+    MIDI_CC_COUNT, MODULE_SEQUENCER_MAX_STEPS, MODULE_SPLITTER_RULE_COUNT,
 };
 use host_core::ParamId;
 use nih_plug::prelude::ParamSetter;
@@ -1340,7 +1340,8 @@ fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout
     match kind {
         ModuleKind::Lfo => {
             // Vertical compact layout: waveform dropdown first, live waveform display, timing
-            // mode buttons, rate/division, Amount, Phase, Bipolar and Note Retrigger. No Per-Voice.
+            // mode buttons, rate/division, Amount, Phase, Polarity dropdown and Note Retrigger.
+            // No Per-Voice.
             let row = |top: f32, height: f32| {
                 Rect::from_min_max(pos2(x0, top), pos2(x0 + w, top + height))
             };
@@ -1367,7 +1368,7 @@ fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout
             y += 24.0 + 8.0;
             layout.sliders.push((5, row(y, 24.0)));
             y += 24.0 + 8.0;
-            layout.toggles.push((7, row(y, 24.0)));
+            layout.choices.push((7, row(y, 24.0)));
             y += 24.0 + 8.0;
             layout.toggles.push((8, row(y, 24.0)));
         }
@@ -1946,7 +1947,6 @@ fn paint_utility_module_labels(
 fn module_toggle_label(kind: ModuleKind, id: ParamId) -> &'static str {
     match (kind, id) {
         (ModuleKind::Lfo, 2) => "Sync",
-        (ModuleKind::Lfo, 7) => tr("Polarity", "Polarité"),
         (ModuleKind::Lfo, 8) => "Retrig.",
         (ModuleKind::Utility, 3) => tr("Ø L", "Ø G"),
         (ModuleKind::Utility, 4) => "Mono",
@@ -1963,7 +1963,7 @@ fn module_toggle_label(kind: ModuleKind, id: ParamId) -> &'static str {
 fn module_parameter_uses_dropdown(kind: ModuleKind, id: ParamId) -> bool {
     matches!(
         (kind, id),
-        (ModuleKind::Lfo, 1)
+        (ModuleKind::Lfo, 1 | 7)
             | (ModuleKind::Filter, 1)
             | (ModuleKind::Utility, 7)
             | (ModuleKind::StepSequencer, 1 | 3)
@@ -3281,6 +3281,10 @@ fn paint_module_display(
     match kind {
         ModuleKind::Lfo => {
             let waveform = module_plain_value(kind, control, 1).round().max(0.0) as usize;
+            let depth = control.parameter(6).clamp(0.0, 1.0);
+            let polarity = module_plain_value(kind, control, 7)
+                .round()
+                .clamp(0.0, (LFO_POLARITY_COUNT - 1) as f64) as usize;
             let amplitude = display.height() * 0.34;
             let sample_at = |phase: f32| -> f32 {
                 let wave = match waveform {
@@ -3309,7 +3313,10 @@ fn paint_module_display(
                         from + (to - from) * smooth
                     }
                 };
-                display.center().y - wave * amplitude
+                // Match the audio LFO exactly: Negative draws below the centre line, Centered
+                // around it and Positive above it, scaled by Amount.
+                let value = lfo_polarity_output(polarity, wave, depth);
+                mid_y - (value - 0.5) * 2.0 * amplitude
             };
             let left = display.min.x + 3.0;
             let right = display.max.x - 3.0;
@@ -5061,7 +5068,8 @@ fn draw_module_slider(
 }
 
 /// Renders the redesigned LFO panel: waveform dropdown first, then the four timing-mode buttons,
-/// division/frequency, Amount, Phase, Bipolar and Note Retrigger — without Per-Voice.
+/// division/frequency, Amount, Phase, Polarity (Negative/Centered/Positive) and Note Retrigger —
+/// without Per-Voice.
 #[allow(clippy::too_many_arguments)]
 fn draw_lfo_controls(
     ui: &mut Ui,
@@ -5468,84 +5476,46 @@ fn draw_lfo_controls(
         }
     }
 
-    if let Some(canvas_rect) = toggle_rect(7) {
+    // Polarity dropdown: Negative / Centered / Positive direction of the modulation.
+    if let (Some(canvas_rect), Some(descriptor)) = (
+        choice_rect(7),
+        module_parameter_descriptor(ModuleKind::Lfo, 7),
+    ) {
         let screen = rect_to_screen(origin, view, canvas_rect);
         if screen.width() >= 4.0 && screen.height() >= 4.0 {
-            let descriptor = module_parameter_descriptor(ModuleKind::Lfo, 7);
-            let modulation = module_parameter_modulation(graph, node.id, 7);
-            let active = control.parameter(7) >= 0.5;
-            let font_size = (11.5 * zoom).max(1.0);
-            ui.painter().text(
-                pos2(screen.min.x, screen.center().y),
-                Align2::LEFT_CENTER,
-                tr("Bipolar", "Bipolaire"),
-                FontId::proportional(font_size),
-                TEXT_COLOR,
-            );
-            let toggle_width = (48.0 * zoom).max(2.0);
-            let toggle_screen = Rect::from_min_max(
-                pos2(screen.max.x - toggle_width, screen.min.y),
-                screen.max,
-            );
-            let response = ui.interact(
-                toggle_screen,
-                Id::new((MODULE_VALUE_SLIDER_ID, node.id, 7u32)),
-                if pointer_over_overlay {
-                    Sense::hover()
-                } else {
-                    Sense::click()
-                },
-            );
-            let painter = ui.painter();
-            let fill = if active {
-                HIGHLIGHT
-            } else if response.hovered() {
-                CARD_HOVER
-            } else {
-                CARD_BG
+            let labels = match descriptor.format {
+                ModuleParamFormat::Enum(labels) => labels.labels(language()),
+                _ => &[],
             };
-            let radius = corner_radius(zoom, 2.5);
-            painter.rect_filled(toggle_screen, radius, fill);
-            if !active {
-                painter.rect_stroke(
-                    toggle_screen,
-                    radius,
-                    Stroke::new(1.0_f32, BORDER_DIM),
-                    StrokeKind::Inside,
+            if labels.len() > 1 {
+                let modulation = module_parameter_modulation(graph, node.id, 7);
+                let current = control.parameter(7);
+                let current_index = descriptor
+                    .normalized_to_plain(current)
+                    .round()
+                    .clamp(0.0, (labels.len() - 1) as f64) as usize;
+                let (response, chosen_index) = module_enum_dropdown(
+                    ui,
+                    screen,
+                    node.id,
+                    7,
+                    labels,
+                    current_index,
+                    pointer_over_overlay,
+                    120.0,
+                    140.0,
+                    zoom,
                 );
-            }
-            let icon_color = if active { VOID_BG } else { TEXT_COLOR };
-            let stroke = Stroke::new((1.6 * zoom).max(0.5), icon_color);
-            let arm = (3.6 * zoom).max(0.5);
-            let cx = toggle_screen.center().x;
-            let plus_y = toggle_screen.center().y - arm * 0.9;
-            let minus_y = toggle_screen.center().y + arm * 0.9;
-            painter.line_segment(
-                [pos2(cx - arm, plus_y), pos2(cx + arm, plus_y)],
-                stroke,
-            );
-            painter.line_segment(
-                [pos2(cx, plus_y - arm), pos2(cx, plus_y + arm)],
-                stroke,
-            );
-            painter.line_segment(
-                [pos2(cx - arm, minus_y), pos2(cx + arm, minus_y)],
-                stroke,
-            );
-            paint_module_modulation_overlay(painter, toggle_screen, &modulation, false);
-            let clicked = response.clicked();
-            let _ = response.on_hover_text(format!(
-                "{} : {}{}",
-                descriptor.map(|descriptor| descriptor.title()).unwrap_or("Bipolar"),
-                if active {
-                    tr("Bipolar", "Bipolaire")
-                } else {
-                    tr("Unipolar", "Unipolaire")
-                },
-                module_assignment_tooltip_suffix(&modulation)
-            ));
-            if !pointer_over_overlay && clicked {
-                commit(state, 7, if active { 0.0 } else { 1.0 });
+                let _ = response.on_hover_text(format!(
+                    "{}{}",
+                    descriptor.title(),
+                    module_assignment_tooltip_suffix(&modulation)
+                ));
+                paint_module_modulation_overlay(ui.painter(), screen, &modulation, false);
+                if !pointer_over_overlay && chosen_index != current_index {
+                    let value = chosen_index as f32 / (labels.len() - 1) as f32;
+                    commit(state, 7, value);
+                }
             }
         }
     }
@@ -21176,8 +21146,37 @@ mod tests {
                 && rendered_text_center(&initial_output, "Per Voice").is_none(),
             "the LFO panel must not show a Per-Voice control"
         );
-        assert!(rendered_text_center(&initial_output, "Bipolar").is_some());
+        assert!(rendered_text_center(&initial_output, "Centered").is_some());
         assert!(rendered_text_center(&initial_output, "Note Retrigger").is_some());
+        let polarity_choice = lfo_layout
+            .choices
+            .iter()
+            .find(|(id, _)| *id == 7)
+            .expect("polarity dropdown rect")
+            .1;
+        assert!(
+            lfo_layout.toggles.iter().all(|(id, _)| *id != 7),
+            "polarity must be a dropdown, not a toggle"
+        );
+        let polarity_screen = rect_to_screen(Pos2::ZERO, view, polarity_choice);
+        open_dropdown_and_pick(&ctx, &mut state, polarity_screen.center(), "Negative");
+        assert!(
+            lfo_control.parameter(7).abs() < 1e-4,
+            "Negative polarity should be index 0 (0.0), got {}",
+            lfo_control.parameter(7)
+        );
+        open_dropdown_and_pick(&ctx, &mut state, polarity_screen.center(), "Positive");
+        assert!(
+            (lfo_control.parameter(7) - 1.0).abs() < 1e-4,
+            "Positive polarity should be index 2 (1.0), got {}",
+            lfo_control.parameter(7)
+        );
+        open_dropdown_and_pick(&ctx, &mut state, polarity_screen.center(), "Centered");
+        assert!(
+            (lfo_control.parameter(7) - 0.5).abs() < 1e-4,
+            "Centered polarity should be index 1 (0.5), got {}",
+            lfo_control.parameter(7)
+        );
         let waveform_screen = rect_to_screen(Pos2::ZERO, view, waveform);
         open_dropdown_and_pick(&ctx, &mut state, waveform_screen.center(), "Triangle");
         assert!(

@@ -10039,7 +10039,7 @@ mod tests {
                     .any(|connection| connection.to.node == gain_id)
         });
 
-        // Configure the LFO: sine, free-running at 4 Hz, full depth, bipolar.
+        // Configure the LFO: sine, free-running at 4 Hz, full depth, centered polarity.
         let frequency = module_parameter_descriptor(ModuleKind::Lfo, 3)
             .expect("frequency descriptor")
             .plain_to_normalized(4.0);
@@ -10049,7 +10049,7 @@ mod tests {
             (3, frequency),
             (5, 0.0),
             (6, 1.0),
-            (7, 1.0),
+            (7, 0.5),
             (8, 0.0),
         ] {
             slot.shared()
@@ -10145,14 +10145,14 @@ mod tests {
             .find(|node| node.id == lfo_id)
             .and_then(|node| node.module.clone())
             .expect("LFO control");
-        // Sine, sync on, division 1/4, phase 0, depth 1, bipolar.
+        // Sine, sync on, division 1/4, phase 0, depth 1, centered polarity.
         for (parameter, value) in [
             (1u32, 0.0f32),
             (2, 1.0),
             (4, 0.0),
             (5, 0.0),
             (6, 1.0),
-            (7, 1.0),
+            (7, 0.5),
             (8, 0.0),
         ] {
             slot.shared()
