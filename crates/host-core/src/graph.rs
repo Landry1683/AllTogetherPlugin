@@ -1232,6 +1232,30 @@ impl Graph {
                 }
             }
         }
+        // Built-in modules exposing a MIDI input fall back to the DAW MIDI stream from the Input
+        // node when they have no explicit incoming MIDI cable. This lets modulators (for example
+        // an ADSR assigned to a Wavetable Level) and generators work immediately, while explicit
+        // connections keep full control of the routing.
+        if let Some(input_id) = self
+            .nodes
+            .iter()
+            .find(|node| node.kind == NodeKind::Input)
+            .map(|node| node.id)
+        {
+            for node in &self.nodes {
+                if node.kind != NodeKind::Module || node.midi_inputs == 0 || node.id == input_id {
+                    continue;
+                }
+                let has_explicit = self.connections.iter().any(|connection| {
+                    connection.kind == PortType::Midi
+                        && connection.to.node == node.id
+                        && connection.to.port == 0
+                });
+                if !has_explicit && !modulation_edges.contains(&(input_id, node.id)) {
+                    modulation_edges.push((input_id, node.id));
+                }
+            }
+        }
         let topo = self.topological_order_with_edges(&modulation_edges)?;
         let compiled_index_of: HashMap<NodeId, usize> = topo
             .iter()
@@ -1441,6 +1465,32 @@ impl Graph {
                     delay: DelayLine::new(delay),
                     gain: gain.clone(),
                     current_gain,
+                });
+            }
+        }
+
+        // Implicit DAW MIDI fallback for built-in modules whose MIDI input port 0 has no explicit
+        // incoming MIDI connection (see the ordering edges above).
+        let input_has_midi_output = nodes
+            .get(input_node_index)
+            .is_some_and(|node| !node.midi_output_buffers.is_empty());
+        if input_has_midi_output {
+            for (index, node) in nodes.iter_mut().enumerate() {
+                if index == input_node_index
+                    || !matches!(node.kind, CompiledKind::Module { .. })
+                    || node.midi_input_buffers.is_empty()
+                    || node
+                        .incoming_midi
+                        .iter()
+                        .any(|connection| connection.destination_port == 0)
+                {
+                    continue;
+                }
+                node.incoming_midi.push(IncomingMidi {
+                    source_node: input_node_index,
+                    source_port: 0,
+                    destination_port: 0,
+                    filter: Arc::new(ConnectionMidiFilter::new(None)),
                 });
             }
         }

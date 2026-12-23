@@ -81,7 +81,7 @@ pub const SAMPLE_RATES: &[u32] = &[44_100, 48_000, 88_200, 96_000, 176_400, 192_
 pub const BUFFER_SIZES: &[u32] = &[64, 128, 256, 512, 1024, 2048];
 
 /// Complete standalone audio/MIDI configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct StandaloneAudioSettings {
     pub engine: AudioEngine,
     /// `None` selects the system default output device.
@@ -93,6 +93,21 @@ pub struct StandaloneAudioSettings {
     pub midi_inputs: Vec<String>,
     /// Selected MIDI output ports. MIDI output is sent to every listed device.
     pub midi_outputs: Vec<String>,
+    /// Standalone transport tempo in BPM (`20..=300`, default `120`).
+    pub bpm: f32,
+}
+
+/// Clamps a BPM value to the supported standalone transport range.
+pub fn sanitize_bpm(bpm: f32) -> f32 {
+    if bpm.is_finite() {
+        bpm.clamp(20.0, 300.0)
+    } else {
+        120.0
+    }
+}
+
+fn default_bpm() -> f32 {
+    120.0
 }
 
 /// Older settings files stored a single `midi_input` / `midi_output` string. The custom
@@ -109,6 +124,8 @@ struct StandaloneAudioSettingsWire {
     midi_inputs: Option<Vec<String>>,
     midi_output: Option<String>,
     midi_outputs: Option<Vec<String>>,
+    #[serde(default = "default_bpm")]
+    bpm: f32,
 }
 
 impl Default for StandaloneAudioSettingsWire {
@@ -124,6 +141,7 @@ impl Default for StandaloneAudioSettingsWire {
             midi_inputs: None,
             midi_output: None,
             midi_outputs: None,
+            bpm: defaults.bpm,
         }
     }
 }
@@ -150,6 +168,7 @@ impl<'de> Deserialize<'de> for StandaloneAudioSettings {
             buffer_size: wire.buffer_size,
             midi_inputs: normalize_port_list(midi_inputs),
             midi_outputs: normalize_port_list(midi_outputs),
+            bpm: sanitize_bpm(wire.bpm),
         })
     }
 }
@@ -209,6 +228,7 @@ impl Default for StandaloneAudioSettings {
             buffer_size: 512,
             midi_inputs: Vec::new(),
             midi_outputs: Vec::new(),
+            bpm: 120.0,
         }
     }
 }
@@ -267,7 +287,7 @@ impl StandaloneSnapshot {
     /// Human readable summary of the running output configuration.
     pub fn active_summary(&self) -> String {
         let mut summary = format!(
-            "{} - {} - {} Hz - {} - {} samples",
+            "{} - {} - {} Hz - {} - {} samples - {:.1} BPM",
             self.active.engine.label(),
             self.active
                 .output_device
@@ -276,6 +296,7 @@ impl StandaloneSnapshot {
             self.active.sample_rate,
             self.active.bit_depth.label(),
             self.active.buffer_size,
+            self.active.bpm,
         );
         if !self.running {
             summary.push_str(" (stopped)");
@@ -366,6 +387,7 @@ mod tests {
             buffer_size: 256,
             midi_inputs: vec!["Keyboard".to_string(), "MPD218".to_string()],
             midi_outputs: vec!["IAC Bus".to_string()],
+            bpm: 128.0,
         };
         let json = serde_json::to_string(&settings).unwrap();
         let restored: StandaloneAudioSettings = serde_json::from_str(&json).unwrap();
@@ -379,6 +401,13 @@ mod tests {
         assert_eq!(partial.buffer_size, StandaloneAudioSettings::default().buffer_size);
         assert!(partial.midi_inputs.is_empty());
         assert!(partial.midi_outputs.is_empty());
+        assert_eq!(partial.bpm, 120.0);
+        assert_eq!(sanitize_bpm(f32::NAN), 120.0);
+        assert_eq!(sanitize_bpm(5.0), 20.0);
+        assert_eq!(sanitize_bpm(400.0), 300.0);
+        let custom_bpm: StandaloneAudioSettings =
+            serde_json::from_str(r#"{"bpm": 137.5}"#).unwrap();
+        assert_eq!(custom_bpm.bpm, 137.5);
 
         // Legacy single-device fields migrate to the multi-device lists.
         let legacy: StandaloneAudioSettings = serde_json::from_str(
@@ -435,5 +464,6 @@ mod tests {
         assert!(summary.contains("48000 Hz"));
         assert!(summary.contains("24-bit"));
         assert!(summary.contains("256 samples"));
+        assert!(summary.contains("120.0 BPM"));
     }
 }

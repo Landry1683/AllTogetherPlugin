@@ -8901,4 +8901,76 @@ mod tests {
         assert_eq!(sanitized.params[0], gain_default);
         assert_eq!(sanitized.params[1], 0.5);
     }
+
+    #[test]
+    fn wavetable_generator_is_polyphonic_and_releases_all_voices() {
+        let state = ModuleState::default_for(ModuleKind::Wavetable);
+        let control = Arc::new(ModuleControl::new(&state));
+        let mut module = WavetableModule::new(control);
+        module.configure(48_000.0, 128).expect("configure");
+        let params = state.params.clone();
+        let note_on = |key: u8| MidiEvent::NoteOn {
+            offset: 0,
+            channel: 0,
+            key,
+            velocity: 0.8,
+            note_id: None,
+        };
+        let midi_in = vec![vec![note_on(60), note_on(64), note_on(67)]];
+        let mut midi_out: [Vec<MidiEvent>; 0] = [];
+        let mut left = vec![0.0f32; 128];
+        let mut right = vec![0.0f32; 128];
+        {
+            let mut channels = [left.as_mut_slice(), right.as_mut_slice()];
+            let mut outputs = [AudioOutputBus {
+                channels: &mut channels,
+            }];
+            let mut context = ModuleProcessContext {
+                transport: TransportState::default(),
+                sample_rate: 48_000.0,
+                num_samples: 128,
+                parameters: &params,
+                inputs: &[],
+                outputs: &mut outputs,
+                midi_in: &midi_in,
+                midi_out: &mut midi_out,
+            };
+            assert!(module.process(&mut context));
+        }
+        assert_eq!(
+            module.voices.iter().filter(|voice| voice.active).count(),
+            3,
+            "three simultaneous notes must allocate three voices"
+        );
+        assert!(left.iter().any(|sample| sample.abs() > 0.001));
+
+        let midi_off = vec![vec![
+            MidiEvent::NoteOff { offset: 0, channel: 0, key: 60, velocity: 0.0, note_id: None },
+            MidiEvent::NoteOff { offset: 0, channel: 0, key: 64, velocity: 0.0, note_id: None },
+            MidiEvent::NoteOff { offset: 0, channel: 0, key: 67, velocity: 0.0, note_id: None },
+        ]];
+        for _ in 0..40 {
+            let mut channels = [left.as_mut_slice(), right.as_mut_slice()];
+            let mut outputs = [AudioOutputBus {
+                channels: &mut channels,
+            }];
+            let mut context = ModuleProcessContext {
+                transport: TransportState::default(),
+                sample_rate: 48_000.0,
+                num_samples: 128,
+                parameters: &params,
+                inputs: &[],
+                outputs: &mut outputs,
+                midi_in: &midi_off,
+                midi_out: &mut midi_out,
+            };
+            assert!(module.process(&mut context));
+        }
+        assert_eq!(
+            module.voices.iter().filter(|voice| voice.active).count(),
+            0,
+            "every released voice must become inactive"
+        );
+        assert!(left.iter().all(|sample| sample.abs() < 1e-5));
+    }
 }

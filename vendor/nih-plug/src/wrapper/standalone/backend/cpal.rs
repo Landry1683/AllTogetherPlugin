@@ -15,7 +15,7 @@ use std::borrow::Borrow;
 use std::cell::UnsafeCell;
 use std::num::NonZeroU32;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -76,6 +76,8 @@ struct ControllerState {
 struct Controller {
     state: Mutex<ControllerState>,
     events: Sender<BackendEvent>,
+    /// Live transport tempo shared with the audio callbacks (f32 bits, atomic, lock-free).
+    tempo: Arc<AtomicU32>,
 }
 
 impl StandaloneController for Controller {
@@ -96,6 +98,9 @@ impl StandaloneController for Controller {
     }
 
     fn apply(&self, settings: StandaloneAudioSettings) {
+        let mut settings = settings;
+        settings.bpm = standalone_control::sanitize_bpm(settings.bpm);
+        self.tempo.store(settings.bpm.to_bits(), Ordering::Release);
         {
             let mut state = self.state.lock();
             state.requested = settings.clone();
@@ -120,6 +125,7 @@ impl Controller {
     }
 
     fn set_pending_finished(&self, active: StandaloneAudioSettings, running: bool, error: Option<String>) {
+        self.tempo.store(active.bpm.to_bits(), Ordering::Release);
         let mut state = self.state.lock();
         state.active = active.clone();
         state.requested = active;
@@ -137,6 +143,7 @@ impl Controller {
         error: String,
         notice: Option<String>,
     ) {
+        self.tempo.store(active.bpm.to_bits(), Ordering::Release);
         let mut state = self.state.lock();
         state.active = active;
         state.running = running;
@@ -155,6 +162,7 @@ impl Controller {
     }
 
     fn set_running(&self, active: StandaloneAudioSettings, running: bool) {
+        self.tempo.store(active.bpm.to_bits(), Ordering::Release);
         let mut state = self.state.lock();
         state.active = active;
         state.running = running;
@@ -433,6 +441,7 @@ impl<P: Plugin> Backend<P> for CpalMidir {
                 midi_in_rx.clone(),
                 midi_out_tx.clone(),
                 self.controller.events.clone(),
+                Arc::clone(&self.controller.tempo),
             ) {
                 Ok((stream, effective_settings)) => {
                     if let Err(error) = stream.play() {
@@ -494,6 +503,7 @@ impl<P: Plugin> Backend<P> for CpalMidir {
                             midi_in_rx.clone(),
                             midi_out_tx.clone(),
                             self.controller.events.clone(),
+                            Arc::clone(&self.controller.tempo),
                         ) {
                             if stream.play().is_ok() {
                                 restored = true;
@@ -573,6 +583,7 @@ impl CpalMidir {
                 buffer_size: sanitize_buffer_size(config.period_size),
                 midi_inputs: config.midi_input.clone().into_iter().collect(),
                 midi_outputs: config.midi_output.clone().into_iter().collect(),
+                bpm: standalone_control::sanitize_bpm(config.tempo),
             }
         });
         initial.midi_inputs = standalone_control::normalize_port_list(initial.midi_inputs);
@@ -587,13 +598,14 @@ impl CpalMidir {
         }
         initial.sample_rate = sanitize_sample_rate(initial.sample_rate as f32);
         initial.buffer_size = sanitize_buffer_size(initial.buffer_size);
+        initial.bpm = standalone_control::sanitize_bpm(initial.bpm);
 
         let (events_tx, events_rx) = channel::unbounded::<BackendEvent>();
         let (device_lists, midi_inputs, midi_outputs) = enumerate_devices();
         let controller = Arc::new(Controller {
             state: Mutex::new(ControllerState {
                 active: initial.clone(),
-                requested: initial,
+                requested: initial.clone(),
                 pending: true,
                 running: false,
                 error: None,
@@ -604,6 +616,7 @@ impl CpalMidir {
                 revision: 1,
             }),
             events: events_tx,
+            tempo: Arc::new(AtomicU32::new(initial.bpm.to_bits())),
         });
         standalone_control::register_controller(controller.clone() as Arc<dyn StandaloneController>);
 
@@ -922,6 +935,7 @@ fn build_output_stream<P: Plugin>(
     midi_in_rx: Receiver<PluginNoteEvent<P>>,
     midi_out_tx: Sender<MidiOutputMessage<P>>,
     events: Sender<BackendEvent>,
+    tempo: Arc<AtomicU32>,
 ) -> Result<(OutputStream, StandaloneAudioSettings)> {
     #[cfg(target_os = "windows")]
     if settings.engine == AudioEngine::Asio {
@@ -933,6 +947,7 @@ fn build_output_stream<P: Plugin>(
             midi_in_rx,
             midi_out_tx,
             events,
+            tempo,
         )?;
         return Ok((OutputStream::Asio(output), effective));
     }
@@ -977,6 +992,7 @@ fn build_output_stream<P: Plugin>(
             midi_in_rx,
             midi_out_tx,
             events,
+            Arc::clone(&tempo),
             chosen.quantize_bits,
             error_callback,
         )?,
@@ -991,6 +1007,7 @@ fn build_output_stream<P: Plugin>(
             midi_in_rx,
             midi_out_tx,
             events,
+            Arc::clone(&tempo),
             chosen.quantize_bits,
             error_callback,
         )?,
@@ -1005,6 +1022,7 @@ fn build_output_stream<P: Plugin>(
             midi_in_rx,
             midi_out_tx,
             events,
+            Arc::clone(&tempo),
             chosen.quantize_bits,
             error_callback,
         )?,
@@ -1019,6 +1037,7 @@ fn build_output_stream<P: Plugin>(
             midi_in_rx,
             midi_out_tx,
             events,
+            Arc::clone(&tempo),
             chosen.quantize_bits,
             error_callback,
         )?,
@@ -1033,6 +1052,7 @@ fn build_output_stream<P: Plugin>(
             midi_in_rx,
             midi_out_tx,
             events,
+            Arc::clone(&tempo),
             chosen.quantize_bits,
             error_callback,
         )?,
@@ -1047,6 +1067,7 @@ fn build_output_stream<P: Plugin>(
             midi_in_rx,
             midi_out_tx,
             events,
+            Arc::clone(&tempo),
             chosen.quantize_bits,
             error_callback,
         )?,
@@ -1061,6 +1082,7 @@ fn build_output_stream<P: Plugin>(
             midi_in_rx,
             midi_out_tx,
             events,
+            Arc::clone(&tempo),
             chosen.quantize_bits,
             error_callback,
         )?,
@@ -1075,6 +1097,7 @@ fn build_output_stream<P: Plugin>(
             midi_in_rx,
             midi_out_tx,
             events,
+            Arc::clone(&tempo),
             chosen.quantize_bits,
             error_callback,
         )?,
@@ -1089,6 +1112,7 @@ fn build_output_stream<P: Plugin>(
             midi_in_rx,
             midi_out_tx,
             events,
+            Arc::clone(&tempo),
             chosen.quantize_bits,
             error_callback,
         )?,
@@ -1103,6 +1127,7 @@ fn build_output_stream<P: Plugin>(
             midi_in_rx,
             midi_out_tx,
             events,
+            Arc::clone(&tempo),
             chosen.quantize_bits,
             error_callback,
         )?,
@@ -1117,6 +1142,7 @@ fn build_output_stream<P: Plugin>(
             midi_in_rx,
             midi_out_tx,
             events,
+            Arc::clone(&tempo),
             chosen.quantize_bits,
             error_callback,
         )?,
@@ -1143,7 +1169,7 @@ struct BlockProcessor<P: Plugin> {
     aux_output_channel_pointers: Vec<ChannelPointerVec>,
     midi_input_events: Vec<PluginNoteEvent<P>>,
     midi_output_events: Vec<PluginNoteEvent<P>>,
-    tempo: f64,
+    tempo_bits: Arc<AtomicU32>,
     time_sig_numerator: i32,
     time_sig_denominator: i32,
     num_processed_samples: u64,
@@ -1158,6 +1184,7 @@ impl<P: Plugin> BlockProcessor<P> {
         events: Sender<BackendEvent>,
         config: &WrapperConfig,
         layout: AudioIOLayout,
+        tempo_bits: Arc<AtomicU32>,
         quantize_bits: Option<BitDepth>,
     ) -> Self {
         let plugin_channels = layout
@@ -1205,7 +1232,7 @@ impl<P: Plugin> BlockProcessor<P> {
                 .collect(),
             midi_input_events: Vec::with_capacity(MIDI_EVENT_QUEUE_CAPACITY),
             midi_output_events: Vec::with_capacity(MIDI_EVENT_QUEUE_CAPACITY),
-            tempo: config.tempo as f64,
+            tempo_bits,
             time_sig_numerator: config.timesig_num as i32,
             time_sig_denominator: config.timesig_denom as i32,
             num_processed_samples: 0,
@@ -1253,7 +1280,12 @@ impl<P: Plugin> BlockProcessor<P> {
 
             let mut transport = Transport::new(sample_rate);
             transport.pos_samples = Some(self.num_processed_samples as i64);
-            transport.tempo = Some(self.tempo);
+            let live_tempo = f32::from_bits(self.tempo_bits.load(Ordering::Relaxed));
+            transport.tempo = Some(if live_tempo.is_finite() && live_tempo > 0.0 {
+                live_tempo as f64
+            } else {
+                120.0
+            });
             transport.time_sig_numerator = Some(self.time_sig_numerator);
             transport.time_sig_denominator = Some(self.time_sig_denominator);
             transport.playing = true;
@@ -1343,6 +1375,7 @@ fn build_typed_stream<P, T>(
     midi_in_rx: Receiver<PluginNoteEvent<P>>,
     midi_out_tx: Sender<MidiOutputMessage<P>>,
     events: Sender<BackendEvent>,
+    tempo: Arc<AtomicU32>,
     quantize_bits: Option<BitDepth>,
     error_callback: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<Stream>
@@ -1357,6 +1390,7 @@ where
         events,
         config,
         *layout,
+        tempo,
         quantize_bits,
     );
     let quantize_bits = processor.quantize_bits;
@@ -1584,6 +1618,7 @@ fn build_asio_stream<P: Plugin>(
     midi_in_rx: Receiver<PluginNoteEvent<P>>,
     midi_out_tx: Sender<MidiOutputMessage<P>>,
     events: Sender<BackendEvent>,
+    tempo: Arc<AtomicU32>,
 ) -> Result<(AsioOutput, StandaloneAudioSettings)> {
     // Initialise COM on this thread (cpal's ASIO host does this without loading a driver).
     let _ = cpal::host_from_id(cpal::HostId::Asio);
@@ -1681,6 +1716,7 @@ fn build_asio_stream<P: Plugin>(
         events,
         config,
         *layout,
+        tempo,
         Some(settings.bit_depth),
     );
     let sample_rate = requested_rate as f32;

@@ -16420,8 +16420,8 @@ fn draw_standalone_audio_settings(ui: &mut Ui, state: &mut UiState) {
     ui.strong(tr("Audio & MIDI (standalone)", "Audio et MIDI (standalone)"));
     ui.label(
         egui::RichText::new(tr(
-            "Output engine, device, sample rate, bit depth and MIDI ports of the standalone app. Several MIDI devices can be enabled at once.",
-            "Moteur de sortie, périphérique, fréquence d'échantillonnage, résolution et ports MIDI de l'application standalone. Plusieurs périphériques MIDI peuvent être activés en même temps.",
+            "Output engine, device, sample rate, bit depth, tempo (BPM) and MIDI ports of the standalone app. Several MIDI devices can be enabled at once.",
+            "Moteur de sortie, périphérique, fréquence d'échantillonnage, résolution, tempo (BPM) et ports MIDI de l'application standalone. Plusieurs périphériques MIDI peuvent être activés en même temps.",
         ))
         .small()
         .color(TEXT_DIM),
@@ -16567,6 +16567,31 @@ fn draw_standalone_audio_settings(ui: &mut Ui, state: &mut UiState) {
             egui::RichText::new(format!("({latency_ms:.1} ms)"))
                 .small()
                 .color(TEXT_DIM),
+        );
+    });
+
+    // Standalone transport tempo (used by tempo-synced LFOs, step sequencers, arpeggiators and
+    // hosted plugins through the transport state).
+    ui.horizontal(|ui| {
+        ui.label(tr("Tempo", "Tempo"));
+        let mut bpm = draft.bpm;
+        let response = ui.add(
+            egui::DragValue::new(&mut bpm)
+                .range(20.0..=300.0)
+                .speed(0.2)
+                .fixed_decimals(1)
+                .suffix(" BPM"),
+        );
+        if response.changed() {
+            draft.bpm = standalone_control::sanitize_bpm(bpm);
+        }
+        ui.label(
+            egui::RichText::new(tr(
+                "Used by synced LFO, Step Sequencer, Arpeggiator and hosted plugins",
+                "Utilisé par les LFO, séquenceur, arpégiateur synchronisés et les plugins hébergés",
+            ))
+            .small()
+            .color(TEXT_DIM),
         );
     });
 

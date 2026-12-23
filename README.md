@@ -115,6 +115,9 @@ in a CLAP DAW (REAPER, Bitwig, etc.).
       power-of-two granularity `-1` instead of always reverting to their preferred 512 samples; it is
       clamped to the driver's supported range, for example 480 for the Steinberg built-in ASIO
       driver or 960 for the Generic Low Latency ASIO driver);
+    - the **tempo (BPM)** from 20 to 300 (120 by default, saved with the other settings and applied
+      live to the transport without rebuilding the audio stream, so synced LFOs, step sequencers,
+      arpeggiators and hosted plugins follow it immediately);
     - the **MIDI inputs** and **MIDI outputs** ports (Windows winmm and Linux ALSA ports through
       midir), chosen from compact dropdown lists like the output device; each list contains
       checkboxes so **several devices can be enabled at once** (the popup stays open while toggling
@@ -180,7 +183,9 @@ in a CLAP DAW (REAPER, Bitwig, etc.).
   the panel while keeping the side rail with its `«` chevron to reopen it.
 - **Settings**: the browser's gear tab (previously "Browser Settings") centralizes all plugin
   settings: **Audio & MIDI (standalone)** output engine/device/sample rate/bit depth/buffer size and
-  MIDI ports in the standalone application (see above), **Wavetable folders** (additional user
+  MIDI ports and in the standalone application (see above), including the transport **Tempo (BPM,
+  20 to 300)** used by synced LFOs, Step Sequencers, Arpeggiators and hosted plugins (live,
+  without rebuilding the audio stream), **Wavetable folders** (additional user
   folders scanned recursively for `.wt` and `.wav` generator presets; the bundled
   `assets/wavetables` library is always available), **Language** (`English` by default,
   `Français`), VST3/CLAP duplicates, classification folders and list sorting. Changing the language applies immediately to the entire interface
@@ -458,7 +463,11 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
   - every parameter (pitch, octave, level, pan, wavetable position, unison voices/detune, phase and
     phase spread) is exposed to macros, LFO/envelope/step-sequencer/Audio Sidechain modulators,
     MIDI CC, Learn / Learn MIDI CC, the matrix and the DAW generic parameters; the selected
-    wavetable key is saved with the patch.
+    wavetable key is saved with the patch;
+  - **automatic DAW MIDI fallback**: built-in modules with a MIDI input (Wavetable, ADSR Envelope,
+    LFO retrigger, Arpeggiator, MIDI processors…) receive the DAW MIDI stream from the Input node
+    when they have no explicit incoming MIDI cable, so a Wavetable or an ADSR assigned to its
+    Level triggers immediately; explicit MIDI connections still override the fallback fully.
 - **Matrix**: the "Source" column lists macros, modulators (LFO, envelopes, step sequencer, Audio
   Sidechain) and the 128 sources `MIDI CC 0` to `MIDI CC 127`; learn mode lets you arm a macro or
   modulator (selector in the parameter browser or click on a macro) then touch a target parameter,

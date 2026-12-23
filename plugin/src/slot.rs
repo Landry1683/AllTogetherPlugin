@@ -11992,4 +11992,148 @@ mod tests {
         slot.deactivate();
         drop(slot);
     }
+
+    #[test]
+    fn unconnected_modulators_and_wavetable_receive_daw_midi_and_sound() {
+        // Reproduces a patch with Wavetable Level driven by an ADSR whose MIDI input is not wired:
+        // built-in modules with MIDI inputs fall back to the DAW MIDI stream from Input.
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), noop_edit());
+        slot.activate(48_000.0, 64);
+        let _ = wait_graph(&slot, "default graph", |graph| graph.nodes.len() == 2);
+        slot.shared().request_add_module_at(ModuleKind::Wavetable, Some((320.0, 120.0)));
+        slot.shared().request_add_module_at(ModuleKind::Envelope, Some((620.0, 120.0)));
+        let graph = wait_graph(&slot, "wavetable + envelope added", |graph| {
+            graph.nodes.iter().filter(|node| node.kind == NodeKind::Module).count() == 2
+        });
+        let wavetable = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Wavetable))
+            .expect("wavetable node")
+            .clone();
+        let envelope = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Envelope))
+            .expect("envelope node")
+            .clone();
+        slot.shared().request_disconnect(
+            PortRef { node: INPUT_NODE_ID, port: 0 },
+            PortRef { node: OUTPUT_NODE_ID, port: 0 },
+            PortType::Audio,
+        );
+        slot.shared().request_connect(
+            PortRef { node: wavetable.id, port: 0 },
+            PortRef { node: OUTPUT_NODE_ID, port: 0 },
+            PortType::Audio,
+        );
+        slot.shared().request_connect(
+            PortRef { node: INPUT_NODE_ID, port: 0 },
+            PortRef { node: wavetable.id, port: 0 },
+            PortType::Midi,
+        );
+        let _ = wait_graph(&slot, "wavetable wired", |graph| graph.connections.len() == 2);
+        slot.shared().request_add_macro_assignment(
+            modulator_source_id(envelope.id),
+            wavetable.id,
+            3, // Level
+        );
+        let _ = wait_graph(&slot, "envelope drives level", |graph| {
+            graph.macro_assignments.iter().any(|assignment| {
+                assignment.macro_id == modulator_source_id(envelope.id)
+                    && assignment.node == wavetable.id
+                    && assignment.parameter == 3
+            })
+        });
+
+        let host_values = host_values_from(&host);
+        let send_note = |slot: &mut PluginSlot, key: u8| {
+            slot.clear_midi_input();
+            slot.push_midi_input(MidiEvent::NoteOn {
+                offset: 0,
+                channel: 0,
+                key,
+                velocity: 0.9,
+                note_id: None,
+            });
+        };
+        send_note(&mut slot, 60);
+        let mut peak = 0.0f32;
+        for block in 0..320 {
+            if block > 0 {
+                slot.clear_midi_input();
+            }
+            peak = peak.max(process_peak(&mut slot, 64, 0.0, &host_values));
+        }
+        assert!(
+            peak > 0.005,
+            "unconnected ADSR must still trigger from DAW MIDI and unlock Wavetable Level: peak {peak}"
+        );
+
+        // Polyphony: add two more notes while the first is held and still get sound.
+        send_note(&mut slot, 64);
+        send_note(&mut slot, 67);
+        let mut chord_peak = 0.0f32;
+        for block in 0..80 {
+            if block > 0 {
+                slot.clear_midi_input();
+            }
+            chord_peak = chord_peak.max(process_peak(&mut slot, 64, 0.0, &host_values));
+        }
+        assert!(chord_peak > 0.005, "polyphonic chord should keep sounding: {chord_peak}");
+
+        // Even without any explicit MIDI cable, a Wavetable receives the DAW MIDI stream.
+        let host2 = Arc::new(HostParamState::new());
+        let mut slot2 = PluginSlot::new(Arc::clone(&host2), noop_edit());
+        slot2.activate(48_000.0, 64);
+        let _ = wait_graph(&slot2, "default graph", |graph| graph.nodes.len() == 2);
+        slot2.shared().request_add_module_at(ModuleKind::Wavetable, Some((320.0, 120.0)));
+        let graph = wait_graph(&slot2, "wavetable added", |graph| {
+            graph.nodes.iter().any(|node| node.module_kind == Some(ModuleKind::Wavetable))
+        });
+        let wavetable2 = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Wavetable))
+            .expect("wavetable node")
+            .clone();
+        slot2.shared().request_disconnect(
+            PortRef { node: INPUT_NODE_ID, port: 0 },
+            PortRef { node: OUTPUT_NODE_ID, port: 0 },
+            PortType::Audio,
+        );
+        slot2.shared().request_connect(
+            PortRef { node: wavetable2.id, port: 0 },
+            PortRef { node: OUTPUT_NODE_ID, port: 0 },
+            PortType::Audio,
+        );
+        let _ = wait_graph(&slot2, "wavetable audio wired", |graph| {
+            graph.connections.len() == 1
+                && graph.connections.iter().any(|connection| {
+                    connection.kind == PortType::Audio && connection.from.node == wavetable2.id
+                })
+        });
+        let host_values2 = host_values_from(&host2);
+        slot2.clear_midi_input();
+        slot2.push_midi_input(MidiEvent::NoteOn {
+            offset: 0,
+            channel: 0,
+            key: 69,
+            velocity: 0.9,
+            note_id: None,
+        });
+        let mut implicit_peak = 0.0f32;
+        for _ in 0..4 {
+            implicit_peak = implicit_peak.max(process_peak(&mut slot2, 64, 0.0, &host_values2));
+        }
+        assert!(
+            implicit_peak > 0.005,
+            "Wavetable without a MIDI cable should still play from DAW MIDI: {implicit_peak}"
+        );
+        slot.deactivate();
+        slot2.deactivate();
+        drop(slot);
+        drop(slot2);
+    }
 }
