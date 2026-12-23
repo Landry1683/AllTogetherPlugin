@@ -26,7 +26,7 @@ use host_core::graph::{
 use host_core::i18n::{language, set_language, tr, Language};
 use host_core::tr_fmt;
 use host_core::macros::{
-    MacroAssignment, MacroAssignmentId, MacroCurve, MacroId, MACRO_POOL_COUNT,
+    LastMidiCc, MacroAssignment, MacroAssignmentId, MacroCurve, MacroId, MACRO_POOL_COUNT,
     MAX_ASSIGNMENTS_PER_MACRO, UNSET_TARGET_PARAMETER,
 };
 #[cfg(test)]
@@ -13632,6 +13632,26 @@ fn process_usage_hover(usage: ProcessUsage) -> String {
     )
 }
 
+/// Formats the last touched MIDI CC shown in the footer next to the Parameters button.
+fn format_last_midi_cc(cc: LastMidiCc) -> String {
+    tr_fmt!(
+        "MIDI CC {} = {}",
+        "MIDI CC {} = {}",
+        u32::from(cc.controller),
+        u32::from(cc.value)
+    )
+}
+
+fn last_midi_cc_hover(cc: LastMidiCc) -> String {
+    tr_fmt!(
+        "Last MIDI CC touched: controller {}, value {}, channel {}",
+        "Dernier MIDI CC touché : contrôleur {}, valeur {}, canal {}",
+        u32::from(cc.controller),
+        u32::from(cc.value),
+        u32::from(cc.channel) + 1
+    )
+}
+
 /// Toggles the parameter browser from the footer: collapsing always keeps the chevron rail
 /// visible so the panel can be reopened without hiding it completely.
 fn toggle_param_browser_from_footer(state: &mut UiState) {
@@ -13649,6 +13669,7 @@ fn draw_footer(
     dialog_open: bool,
     latency_samples: u32,
     sample_rate: f64,
+    last_midi_cc: Option<LastMidiCc>,
     usage: ProcessUsage,
 ) {
     let outer_width = ui.available_width();
@@ -13702,7 +13723,17 @@ fn draw_footer(
     let param_label = tr("Parameters", "Paramètres");
     let param_width =
         measure_text_width(ui, param_label, button_font) + 2.0 * ui.spacing().button_padding.x + 12.0;
-    let right_width = param_width;
+    let last_midi_cc_text = last_midi_cc.map(format_last_midi_cc);
+    let last_midi_cc_width = last_midi_cc_text
+        .as_ref()
+        .map(|text| measure_text_width(ui, text, small_font.clone()))
+        .unwrap_or(0.0);
+    let last_midi_cc_block = if last_midi_cc_text.is_some() {
+        last_midi_cc_width + gap
+    } else {
+        0.0
+    };
+    let right_width = param_width + last_midi_cc_block;
 
     let left_end = (row_rect.min.x + left_width).min(row_rect.max.x);
     let right_start = (row_rect.max.x - right_width).max(row_rect.min.x);
@@ -13859,6 +13890,7 @@ fn draw_footer(
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
     right_ui.set_clip_rect(right_rect);
+    right_ui.spacing_mut().item_spacing.x = gap;
     let param_browser_expanded = state.show_param_browser && !state.param_browser_collapsed;
     if right_ui
         .selectable_label(param_browser_expanded, tr("Parameters", "Paramètres"))
@@ -13869,6 +13901,18 @@ fn draw_footer(
         .clicked()
     {
         toggle_param_browser_from_footer(state);
+    }
+    if let (Some(text), Some(cc)) = (last_midi_cc_text, last_midi_cc) {
+        right_ui
+            .add(
+                egui::Label::new(
+                    egui::RichText::new(text)
+                        .small()
+                        .color(HIGHLIGHT),
+                )
+                .truncate(),
+            )
+            .on_hover_text(last_midi_cc_hover(cc));
     }
 }
 
@@ -17322,11 +17366,18 @@ pub fn ui_update(
                                 setter,
                             );
                         }
-                        let (footer_latency_samples, footer_sample_rate) = status_for_ui
-                            .graph
-                            .as_ref()
-                            .map(|graph| (graph.latency_samples, graph.sample_rate))
-                            .unwrap_or((0, 0.0));
+                        let (footer_latency_samples, footer_sample_rate, footer_last_midi_cc) =
+                            status_for_ui
+                                .graph
+                                .as_ref()
+                                .map(|graph| {
+                                    (
+                                        graph.latency_samples,
+                                        graph.sample_rate,
+                                        graph.midi_cc.last_touched(),
+                                    )
+                                })
+                                .unwrap_or((0, 0.0, None));
                         draw_footer(
                             ui,
                             state,
@@ -17336,6 +17387,7 @@ pub fn ui_update(
                                 || state.folder_dialog_was_open,
                             footer_latency_samples,
                             footer_sample_rate,
+                            footer_last_midi_cc,
                             process_usage,
                         );
                     },
@@ -22596,7 +22648,7 @@ mod tests {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
                     .show(ctx, |ui| {
-                        draw_footer(ui, &mut state, false, 480, 48_000.0, usage);
+                        draw_footer(ui, &mut state, false, 480, 48_000.0, None, usage);
                     });
             });
             latest = Some(output);
@@ -22613,6 +22665,68 @@ mod tests {
         assert!(
             (usage_pos.y - latency_pos.y).abs() < 2.0,
             "CPU/RAM and latency should share the footer row"
+        );
+    }
+
+    #[test]
+    fn footer_renders_the_last_touched_midi_cc_next_to_the_parameters_button() {
+        let mut state = UiState::default();
+        let usage = ProcessUsage {
+            cpu_percent: 1.0,
+            ram_bytes: 64 * 1024 * 1024,
+        };
+        let cc = LastMidiCc {
+            channel: 2,
+            controller: 74,
+            value: 127,
+        };
+        let cc_text = format_last_midi_cc(cc);
+        assert_eq!(cc_text, "MIDI CC 74 = 127");
+        assert!(last_midi_cc_hover(cc).contains("channel 3"));
+
+        let render = |state: &mut UiState, last_midi_cc: Option<LastMidiCc>| -> egui::FullOutput {
+            let ctx = egui::Context::default();
+            let mut latest = None;
+            for time in [0.0f64, 0.05] {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 80.0))),
+                    time: Some(time),
+                    ..Default::default()
+                };
+                latest = Some(ctx.run(input, |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            draw_footer(
+                                ui,
+                                state,
+                                false,
+                                480,
+                                48_000.0,
+                                last_midi_cc,
+                                usage,
+                            );
+                        });
+                }));
+            }
+            latest.expect("footer frame")
+        };
+
+        // No CC touched yet: nothing is shown next to the Parameters button.
+        let empty_output = render(&mut state, None);
+        assert!(rendered_text_center(&empty_output, &cc_text).is_none());
+
+        let output = render(&mut state, Some(cc));
+        let cc_pos = rendered_text_center(&output, &cc_text).expect("MIDI CC label rendered");
+        let params_pos = rendered_text_center(&output, "Parameters")
+            .expect("Parameters button label rendered");
+        assert!(
+            cc_pos.x < params_pos.x,
+            "last MIDI CC should sit to the left of the Parameters button: {cc_pos:?} vs {params_pos:?}"
+        );
+        assert!(
+            (cc_pos.y - params_pos.y).abs() < 2.0,
+            "last MIDI CC and Parameters should share the footer row: {cc_pos:?} vs {params_pos:?}"
         );
     }
 

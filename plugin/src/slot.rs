@@ -6483,14 +6483,18 @@ impl PluginSlot {
             return;
         }
 
-        // Track incoming DAW MIDI control changes lock-free for the matrix MIDI-CC sources.
+        // Track incoming DAW MIDI control changes lock-free for the matrix MIDI-CC sources and
+        // the footer "last touched CC" readout (CC events only, never other MIDI messages).
         // No allocation, lock or log on the audio thread.
         for &event in midi_in_buf.iter() {
             if let MidiEvent::ControlChange {
-                controller, value, ..
+                channel,
+                controller,
+                value,
+                ..
             } = event
             {
-                shared.midi_cc.store(controller, value as f32 / 127.0);
+                shared.midi_cc.store_event(channel, controller, value);
             }
         }
 
@@ -10696,6 +10700,105 @@ mod tests {
         }));
         slot2.deactivate();
         drop(slot2);
+    }
+
+    #[test]
+    fn last_touched_midi_cc_tracks_only_control_changes_in_order() {
+        use host_core::macros::LastMidiCc;
+
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), noop_edit());
+        slot.activate(48_000.0, 64);
+        let _ = wait_graph(&slot, "default graph", |graph| graph.nodes.len() == 2);
+        let host_values = host_values_from(&host);
+
+        // Non-CC messages never populate the footer CC readout.
+        slot.clear_midi_input();
+        slot.push_midi_input(MidiEvent::NoteOn {
+            offset: 0,
+            channel: 0,
+            key: 60,
+            velocity: 0.8,
+            note_id: None,
+        });
+        slot.push_midi_input(MidiEvent::PitchBend {
+            offset: 1,
+            channel: 0,
+            value: 12_000,
+        });
+        slot.push_midi_input(MidiEvent::ProgramChange {
+            offset: 2,
+            channel: 0,
+            program: 3,
+        });
+        let _ = process_peak(&mut slot, 64, 0.1, &host_values);
+        let graph = slot.shared().status().graph.expect("graph");
+        assert_eq!(graph.midi_cc.last_touched(), None);
+
+        // Several CCs in one block: the last one in temporal order wins.
+        slot.clear_midi_input();
+        slot.push_midi_input(MidiEvent::ControlChange {
+            offset: 0,
+            channel: 2,
+            controller: 74,
+            value: 64,
+        });
+        slot.push_midi_input(MidiEvent::ControlChange {
+            offset: 10,
+            channel: 2,
+            controller: 1,
+            value: 127,
+        });
+        let _ = process_peak(&mut slot, 64, 0.1, &host_values);
+        let graph = slot.shared().status().graph.expect("graph");
+        assert_eq!(
+            graph.midi_cc.last_touched(),
+            Some(LastMidiCc {
+                channel: 2,
+                controller: 1,
+                value: 127,
+            })
+        );
+
+        // A later note or pitch bend leaves the last touched CC unchanged; a later CC replaces it.
+        slot.clear_midi_input();
+        slot.push_midi_input(MidiEvent::NoteOn {
+            offset: 0,
+            channel: 1,
+            key: 48,
+            velocity: 0.5,
+            note_id: None,
+        });
+        let _ = process_peak(&mut slot, 64, 0.1, &host_values);
+        let graph = slot.shared().status().graph.expect("graph");
+        assert_eq!(
+            graph.midi_cc.last_touched(),
+            Some(LastMidiCc {
+                channel: 2,
+                controller: 1,
+                value: 127,
+            })
+        );
+        slot.clear_midi_input();
+        slot.push_midi_input(MidiEvent::ControlChange {
+            offset: 0,
+            channel: 4,
+            controller: 7,
+            value: 99,
+        });
+        let _ = process_peak(&mut slot, 64, 0.1, &host_values);
+        let graph = slot.shared().status().graph.expect("graph");
+        assert_eq!(
+            graph.midi_cc.last_touched(),
+            Some(LastMidiCc {
+                channel: 4,
+                controller: 7,
+                value: 99,
+            })
+        );
+
+        slot.deactivate();
+        drop(slot);
     }
 
     #[test]

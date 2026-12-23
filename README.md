@@ -278,7 +278,10 @@ in a CLAP DAW (REAPER, Bitwig, etc.).
   value of the CC received from the DAW (all channels, last received message) is normalized to
   `0..1`, displayed in the "Current value" row, and driven live by the audio engine (without locks
   or allocation) with the same minimum, maximum, curve and summing as macros and modulators. MIDI
-  CC rows are saved with the patch and can be edited in the matrix like the others.
+  CC rows are saved with the patch and can be edited in the matrix like the others. The very last
+  MIDI CC touched is also displayed in the footer next to the `Parameters` button (`MIDI CC
+  <number> = <value>`); other MIDI messages (notes, pitch bend, pressure, program change) never
+  replace it.
 - **Keyboard editing**: clickable numeric values (matrix Minimum/Maximum, MIDI Splitter rule
   bounds and velocities, audio cable volume) can also be edited from the keyboard: click the value,
   type the number then press `Enter` (or click elsewhere to confirm). Up/Down arrows adjust the

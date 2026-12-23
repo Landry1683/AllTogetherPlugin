@@ -9,7 +9,7 @@
 //! time the audio thread only reads macro values from atomics and walks the preallocated
 //! assignment slices: no allocation, no lock and no logging.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::graph::NodeId;
@@ -221,6 +221,17 @@ impl<'a> NodeMacroContext<'a> {
     }
 }
 
+/// Last incoming MIDI control change received from the DAW, shown in the editor footer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LastMidiCc {
+    /// MIDI channel (`0..=15`; user interfaces display channel + 1).
+    pub channel: u8,
+    /// Controller number (`0..=127`).
+    pub controller: u8,
+    /// Raw MIDI value (`0..=127`).
+    pub value: u8,
+}
+
 /// Lock-free normalized values (`0..=1`) of incoming MIDI control changes, one atomic per
 /// controller number (`0..=127`). The audio thread updates it from the DAW MIDI stream and the
 /// matrix reads it as a MIDI-CC modulation source; the UI reads the same atomics to display the
@@ -228,6 +239,9 @@ impl<'a> NodeMacroContext<'a> {
 #[derive(Debug, Clone)]
 pub struct MidiCcState {
     values: [Arc<AtomicU32>; crate::modules::MIDI_CC_COUNT],
+    /// Packed [`LastMidiCc`] (`channel << 16 | controller << 8 | value`), or
+    /// [`Self::NO_LAST_TOUCHED`] before any CC has been received.
+    last_touched: Arc<AtomicU64>,
 }
 
 impl Default for MidiCcState {
@@ -237,9 +251,12 @@ impl Default for MidiCcState {
 }
 
 impl MidiCcState {
+    const NO_LAST_TOUCHED: u64 = u64::MAX;
+
     pub fn new() -> Self {
         Self {
             values: std::array::from_fn(|_| Arc::new(AtomicU32::new(0.0f32.to_bits()))),
+            last_touched: Arc::new(AtomicU64::new(Self::NO_LAST_TOUCHED)),
         }
     }
 
@@ -260,6 +277,31 @@ impl MidiCcState {
     /// Stores a sanitized normalized value for controller `controller`.
     pub fn store(&self, controller: u8, normalized: f32) {
         store_macro_value(&self.values[Self::index(controller)], normalized);
+    }
+
+    /// Records one incoming raw MIDI control change: updates the controller's normalized value
+    /// and the "last touched MIDI CC" footer readout lock-free (audio-thread safe).
+    pub fn store_event(&self, channel: u8, controller: u8, value: u8) {
+        let value = value.min(127);
+        self.store(controller, value as f32 / 127.0);
+        let packed = (u64::from(channel.min(15)) << 16)
+            | (u64::from(controller.min(127)) << 8)
+            | u64::from(value);
+        self.last_touched.store(packed, Ordering::Release);
+    }
+
+    /// Last MIDI control change received from the DAW (never set by notes, pitch bend, pressure
+    /// or program changes).
+    pub fn last_touched(&self) -> Option<LastMidiCc> {
+        let raw = self.last_touched.load(Ordering::Acquire);
+        if raw == Self::NO_LAST_TOUCHED {
+            return None;
+        }
+        Some(LastMidiCc {
+            channel: ((raw >> 16) & 0xFF) as u8,
+            controller: ((raw >> 8) & 0xFF) as u8,
+            value: (raw & 0xFF) as u8,
+        })
     }
 }
 
@@ -576,6 +618,28 @@ mod tests {
         assert_eq!(state.value(74), 0.0);
         // Out-of-range controller numbers saturate at the last controller slot.
         assert!(Arc::ptr_eq(&state.handle(255), &state.handle(127)));
+
+        // Incoming raw CC events update both the value atomic and the last-touched readout.
+        assert_eq!(state.last_touched(), None);
+        state.store_event(3, 74, 127);
+        assert_eq!(
+            state.last_touched(),
+            Some(LastMidiCc {
+                channel: 3,
+                controller: 74,
+                value: 127,
+            })
+        );
+        assert!((state.value(74) - 1.0).abs() < 1e-6);
+        state.store_event(0, 1, 64);
+        assert_eq!(
+            state.last_touched(),
+            Some(LastMidiCc {
+                channel: 0,
+                controller: 1,
+                value: 64,
+            })
+        );
     }
 
     #[test]
