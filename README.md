@@ -465,24 +465,34 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
     `Pan` (L/C/R);
   - **middle storey**: wavetable selector with chevron previous/next buttons and a searchable
     dropdown with collapsible folder headers (`Basic`, `Generated`, `Oneshot`, `Rhythmic`,
-    `Sampled`, `Scripted`, `Waldorf` plus user folders), a **3D waterfall wavetable view** on a
-    dark backdrop: 40 thin crimson/rose wireframe curves stacked back-to-front (frame 1 at the
-    bottom, largest and most opaque, later frames receding upwards, shrinking, shifting right and
-    fading) with the current frame highlighted on top in bright pink, a full-width `WT Pos` slider
-    (0 to 100%, morphs between frames) and a `Folders...` button that adds user wavetable folders
-    to the Settings list; supports `.wt` (`vawt` int16/float32) and `.wav` (RIFF PCM 16/24/32-bit
-    and float 32/64-bit, mono, with frame size from `smpl` / `srge` / `clm ` or inferred);
-  - **bottom storey** (moved down to use the full card height): `Unison` (`Voices` 1 to 16,
-    `Detune` 0 to 100%), `Phase` (0 to 360°) and `Phase spread` (0 to 100%);
+    `Sampled`, `Scripted`, `Waldorf` plus user folders; all folders start collapsed, toggling a
+    folder keeps the dropdown open, and its solid scrollbar is flush with the right edge), a **3D
+    waterfall wavetable view** on a dark backdrop: 40 thin crimson/rose wireframe curves stacked
+    back-to-front (frame 1 at the bottom, largest and most opaque, later frames receding upwards,
+    shrinking, shifting right and fading) with the current frame highlighted on top in bright
+    pink, a full-width `WT Pos` slider (0 to 100%, morphs between frames) and a `Folders...`
+    button that adds user wavetable folders to the Settings list; supports `.wt` (`vawt`
+    int16/float32) and `.wav` (RIFF PCM 16/24/32-bit and float 32/64-bit, mono, with frame size
+    from `smpl` / `srge` / `clm ` or inferred);
+  - **bottom storey**: `Unison` (`Voices` 1 to 16, `Detune` 0 to 100%), `Phase` (0 to 360°) and
+    `Phase spread` (0 to 100%);
+  - **fourth storey — amplitude/VCA**: `AMP EG` graph (filled envelope curve in the Wavetable
+    color) with `D`/`A` envelope mode buttons (Digital = linear segments, Analog = exponential
+    segments) and vertical sliders `A`, `D`, `S`, `R` (Attack, Decay, Release 1 ms to 10 s
+    logarithmic, Sustain 0 to 100%), plus the `AMP` group with `Vel` (velocity sensitivity 0 to
+    100%) and `Gain` (-60 to +12 dB). The whole Wavetable card now uses the same crimson/rose
+    accent as its wireframe;
   - **audio engine**: polyphonic voices (up to 24 notes, each with up to 16 detuned unison
-    oscillators spread in stereo), linear interpolation in phase and between wavetable frames,
-    pitch bend, velocity, smooth attack/release to avoid clicks, note-off / CC 123 / all-notes-off
-    handling, no allocation, lock or log on the audio thread; selecting another wavetable rebuilds
-    the processor off the audio thread and swaps it atomically;
-  - every parameter (pitch, octave, level, pan, wavetable position, unison voices/detune, phase and
-    phase spread) is exposed to macros, LFO/envelope/step-sequencer/Audio Sidechain modulators,
-    MIDI CC, aftertouch, Learn / Learn MIDI CC / Learn Aftertouch, the matrix and the DAW generic
-    parameters; the selected wavetable key is saved with the patch;
+    oscillators spread in stereo), per-voice VCA ADSR envelope (Attack -> Decay -> Sustain ->
+    Release from the current level when the key is released, with Digital/Analog modes), velocity
+    sensitivity, amp gain, linear interpolation in phase and between wavetable frames, pitch bend,
+    note-off / CC 123 / all-notes-off handling, no allocation, lock or log on the audio thread;
+    selecting another wavetable rebuilds the processor off the audio thread and swaps it atomically;
+  - every parameter (pitch, octave, level, pan, wavetable position, unison voices/detune, phase,
+    phase spread, amp attack/decay/sustain/release, velocity sensitivity, amp gain and EG mode) is
+    exposed to macros, LFO/envelope/step-sequencer/Audio Sidechain modulators, MIDI CC, aftertouch,
+    Learn / Learn MIDI CC / Learn Aftertouch, the matrix and the DAW generic parameters; the
+    selected wavetable key is saved with the patch;
   - **automatic DAW MIDI fallback**: built-in modules with a MIDI input (Wavetable, ADSR Envelope,
     LFO retrigger, Arpeggiator, MIDI processors…) receive the DAW MIDI stream from the Input node
     when they have no explicit incoming MIDI cable, so a Wavetable or an ADSR assigned to its

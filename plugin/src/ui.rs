@@ -73,6 +73,12 @@ const MID_SIDE_COLOR: Color32 = Color32::from_rgb(124, 204, 240);
 const MIDI_CC_COLOR: Color32 = Color32::from_rgb(112, 224, 164);
 /// Source color of incoming aftertouch rows in the matrix and assignment overlays.
 const AFTERTOUCH_COLOR: Color32 = Color32::from_rgb(255, 159, 67);
+/// Accent color of the Wavetable module and its wireframe/amplitude controls (crimson/rose).
+const WAVETABLE_COLOR: Color32 = Color32::from_rgb(226, 52, 98);
+/// Highlight color of the currently selected Wavetable frame.
+const WAVETABLE_CURRENT_COLOR: Color32 = Color32::from_rgb(255, 78, 124);
+/// Dark backdrop of the Wavetable 3D wireframe view.
+const WAVETABLE_DISPLAY_BG: Color32 = Color32::from_rgb(27, 27, 30);
 /// Matrix assignments are drawn in the graph as Color 5 (electric purple) cables at 40% opacity.
 const MODULATION_CABLE_RGB: [u8; 3] = MACRO_COLOR_PALETTE[4];
 const MODULATION_CABLE_ALPHA: u8 = 102;
@@ -707,8 +713,11 @@ pub struct UiState {
     wavetable_catalog_folders: Vec<String>,
     /// Search query inside the wavetable preset dropdown.
     wavetable_search: String,
-    /// Wavetable folder names currently collapsed in the preset dropdown.
-    wavetable_collapsed_folders: HashSet<String>,
+    /// Wavetable folder names explicitly expanded in the preset dropdown (all folders start
+    /// collapsed so the list opens compact).
+    wavetable_expanded_folders: HashSet<String>,
+    /// Node whose wavetable preset dropdown is currently open (clears expanded folders on close).
+    wavetable_dropdown_node: Option<NodeId>,
     // Plugin browser (left panel) state. The filtered/grouped model is rebuilt only when the
     // query, filters, favorites, collapsed vendors or scan cache change, and the list is
     // virtualized to render only visible rows.
@@ -910,7 +919,8 @@ impl Default for UiState {
             wavetable_catalog: None,
             wavetable_catalog_folders: Vec::new(),
             wavetable_search: String::new(),
-            wavetable_collapsed_folders: HashSet::new(),
+            wavetable_expanded_folders: HashSet::new(),
+            wavetable_dropdown_node: None,
             browser_tab: BrowserTab::Plugins,
             browser_search: String::new(),
             browser_show_instruments: true,
@@ -1494,7 +1504,7 @@ fn module_color(kind: ModuleKind) -> Color32 {
         | ModuleKind::MidiSplitter
         | ModuleKind::MidiTransposeVelocity
         | ModuleKind::Arp => HIGHLIGHT,
-        ModuleKind::Wavetable => Color32::from_rgb(255, 176, 64),
+        ModuleKind::Wavetable => WAVETABLE_COLOR,
     }
 }
 
@@ -1625,6 +1635,11 @@ struct ModuleControlLayout {
     wavetable_next: Option<Rect>,
     wavetable_select: Option<Rect>,
     wavetable_folders: Option<Rect>,
+    wavetable_amp_graph: Option<Rect>,
+    wavetable_amp_digital: Option<Rect>,
+    wavetable_amp_analog: Option<Rect>,
+    /// Vertical amplitude/VCA sliders (A, D, S, R, Vel, Gain) in the Wavetable 4th storey.
+    wavetable_amp_sliders: Vec<(ParamId, Rect)>,
 }
 
 /// Number of 8-step pages needed for `step_count` (1..=64 steps -> 1..=8 pages).
@@ -1705,6 +1720,10 @@ fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout
         wavetable_next: None,
         wavetable_select: None,
         wavetable_folders: None,
+        wavetable_amp_graph: None,
+        wavetable_amp_digital: None,
+        wavetable_amp_analog: None,
+        wavetable_amp_sliders: Vec::new(),
     };
     match kind {
         ModuleKind::Lfo => {
@@ -2078,8 +2097,8 @@ fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout
             ));
         }
         ModuleKind::Wavetable => {
-            // Vertical three-storey layout (top: Pitch/Level/Pan, middle: wavetable selector +
-            // 3D display + position, bottom: Unison/Phase).
+            // Vertical four-storey layout (top: Pitch/Level/Pan, middle: wavetable selector +
+            // 3D display + position, bottom: Unison/Phase, fourth: amplitude/VCA Amp EG).
             let top_y = y0 + 40.0;
             for (index, id) in [1u32, 2, 3, 4].into_iter().enumerate() {
                 let cx = x0 + w * [0.15, 0.36, 0.64, 0.85][index];
@@ -2117,6 +2136,32 @@ fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout
             for (index, id) in [6u32, 7, 8, 9].into_iter().enumerate() {
                 let cx = x0 + w * [0.15, 0.36, 0.64, 0.85][index];
                 layout.knobs.push((id, knob(cx, bottom_y)));
+            }
+            // Fourth storey: amplitude/VCA (Amp EG graph + D/A mode, A D S R sliders, Amp
+            // Vel/Gain sliders) matching the reference panel.
+            let amp_top = y0 + 506.0;
+            layout.wavetable_amp_digital = Some(Rect::from_min_max(
+                pos2(x0 + w - 52.0, amp_top),
+                pos2(x0 + w - 28.0, amp_top + 20.0),
+            ));
+            layout.wavetable_amp_analog = Some(Rect::from_min_max(
+                pos2(x0 + w - 24.0, amp_top),
+                pos2(x0 + w, amp_top + 20.0),
+            ));
+            layout.wavetable_amp_graph = Some(Rect::from_min_max(
+                pos2(x0 + 2.0, amp_top + 26.0),
+                pos2(x0 + w * 0.64, amp_top + 86.0),
+            ));
+            let slider_top = amp_top + 98.0;
+            for (index, id) in [10u32, 11, 12, 13, 14, 15].into_iter().enumerate() {
+                let cx = x0 + w * [0.07, 0.23, 0.39, 0.55, 0.74, 0.90][index];
+                layout.wavetable_amp_sliders.push((
+                    id,
+                    Rect::from_min_max(
+                        pos2(cx - 14.0, slider_top),
+                        pos2(cx + 14.0, slider_top + 98.0),
+                    ),
+                ));
             }
         }
     }
@@ -4095,7 +4140,7 @@ fn paint_wavetable_module_labels(
             accent,
         );
     }
-    for offset in [84.0, 388.0] {
+    for offset in [84.0, 388.0, 498.0] {
         let y = y0 + offset;
         painter.line_segment(
             [
@@ -4126,14 +4171,168 @@ fn paint_wavetable_module_labels(
             TEXT_COLOR,
         );
     }
-}
 
-/// Dark backdrop of the Wavetable 3D wireframe view.
-const WAVETABLE_DISPLAY_BG: Color32 = Color32::from_rgb(27, 27, 30);
-/// Base color of the Wavetable waterfall mesh lines (crimson/rose like a Vital-style wave view).
-const WAVETABLE_MESH_COLOR: Color32 = Color32::from_rgb(226, 52, 98);
-/// Highlight color of the currently selected Wavetable frame.
-const WAVETABLE_CURRENT_COLOR: Color32 = Color32::from_rgb(255, 78, 124);
+    // Fourth storey: Amp EG graph, headers and slider labels, all in the Wavetable color.
+    let amp_header_font = FontId::proportional((10.5 * zoom).max(1.0));
+    painter.text(
+        to_screen(origin, view, pos2(x0 + 4.0, y0 + 516.0)),
+        Align2::LEFT_CENTER,
+        "AMP EG",
+        amp_header_font.clone(),
+        accent,
+    );
+    let amp_slider_center = |id: ParamId| -> Option<f32> {
+        layout
+            .wavetable_amp_sliders
+            .iter()
+            .find(|(slider_id, _)| *slider_id == id)
+            .map(|(_, rect)| rect.center().x)
+    };
+    if let (Some(vel_x), Some(gain_x)) =
+        (amp_slider_center(14), amp_slider_center(15))
+    {
+        painter.text(
+            to_screen(
+                origin,
+                view,
+                pos2((vel_x + gain_x) * 0.5, y0 + 592.0),
+            ),
+            Align2::CENTER_CENTER,
+            "AMP",
+            amp_header_font,
+            accent,
+        );
+    }
+    if let Some(graph_canvas) = layout.wavetable_amp_graph {
+        let graph = rect_to_screen(origin, view, graph_canvas);
+        let graph_bg = Color32::from_rgb(34, 34, 37);
+        let radius = corner_radius(zoom, 2.0);
+        painter.rect_filled(graph, radius, graph_bg);
+        painter.rect_stroke(
+            graph,
+            radius,
+            Stroke::new(1.0f32, BORDER_DIM),
+            StrokeKind::Inside,
+        );
+        let clipped = painter.with_clip_rect(graph);
+        for fraction in [0.25f32, 0.5, 0.75] {
+            let x = graph.min.x + graph.width() * fraction;
+            clipped.line_segment(
+                [pos2(x, graph.min.y + 1.0), pos2(x, graph.max.y - 1.0)],
+                Stroke::new(1.0f32, Color32::from_rgba_unmultiplied(255, 255, 255, 16)),
+            );
+        }
+        // Normalized A/D/R values give log-compressed time widths; sustain has a fixed hold
+        // segment so all stages remain readable.
+        let a = (control.parameter(10).clamp(0.0, 1.0) * 0.75 + 0.08).max(0.04);
+        let d = (control.parameter(11).clamp(0.0, 1.0) * 0.75 + 0.08).max(0.04);
+        let s = control.parameter(12).clamp(0.0, 1.0);
+        let r = (control.parameter(13).clamp(0.0, 1.0) * 0.75 + 0.08).max(0.04);
+        let hold = 0.75f32;
+        let total = a + d + hold + r;
+        let usable_w = (graph.width() - 4.0).max(1.0);
+        let usable_h = (graph.height() - 6.0).max(1.0);
+        let left = graph.min.x + 2.0;
+        let bottom = graph.max.y - 3.0;
+        let digital = control.parameter(16) >= 0.5;
+        let x_of = |stage_x: f32| left + usable_w * (stage_x / total);
+        let y_of = |level: f32| bottom - level.clamp(0.0, 1.0) * usable_h;
+        let mut points = Vec::with_capacity(4 * 13 + 2);
+        let steps = 12usize;
+        // Attack: 0 -> 1.
+        for index in 0..=steps {
+            let t = index as f32 / steps as f32;
+            let level = if digital {
+                t
+            } else {
+                1.0 - (1.0 - t).powf(2.6)
+            };
+            points.push(pos2(x_of(a * t), y_of(level)));
+        }
+        let attack_end = a;
+        // Decay: 1 -> sustain.
+        for index in 1..=steps {
+            let t = index as f32 / steps as f32;
+            let level = if digital {
+                s + (1.0 - s) * (1.0 - t).powf(1.6)
+            } else {
+                s + (1.0 - s) * (1.0 - t).powf(0.7)
+            };
+            points.push(pos2(x_of(attack_end + d * t), y_of(level)));
+        }
+        let decay_end = attack_end + d;
+        let sustain_end = decay_end + hold;
+        // Sustain hold.
+        points.push(pos2(x_of(sustain_end), y_of(s)));
+        // Release: sustain -> 0.
+        for index in 1..=steps {
+            let t = index as f32 / steps as f32;
+            let level = if digital {
+                s * (1.0 - t).powf(1.6)
+            } else {
+                s * (1.0 - t).powf(0.75)
+            };
+            points.push(pos2(x_of(sustain_end + r * t), y_of(level)));
+        }
+        let fill = Color32::from_rgba_unmultiplied(
+            accent.r(),
+            accent.g(),
+            accent.b(),
+            150,
+        );
+        for pair in points.windows(2) {
+            clipped.add(Shape::convex_polygon(
+                vec![
+                    pair[0],
+                    pair[1],
+                    pos2(pair[1].x, bottom),
+                    pos2(pair[0].x, bottom),
+                ],
+                fill,
+                Stroke::NONE,
+            ));
+        }
+        for boundary in [attack_end, decay_end, sustain_end] {
+            let x = x_of(boundary);
+            clipped.line_segment(
+                [
+                    pos2(x, graph.min.y + 1.0),
+                    pos2(x, graph.max.y - 1.0),
+                ],
+                Stroke::new(
+                    1.0f32,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 38),
+                ),
+            );
+        }
+        clipped.add(Shape::line(
+            points,
+            Stroke::new(
+                (1.3 * zoom).clamp(1.0, 1.8),
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 240),
+            ),
+        ));
+    }
+    for (id, rect_canvas) in &layout.wavetable_amp_sliders {
+        let label = match *id {
+            10 => "A",
+            11 => "D",
+            12 => "S",
+            13 => "R",
+            14 => "Vel",
+            15 => "Gain",
+            _ => continue,
+        };
+        let rect = rect_to_screen(origin, view, *rect_canvas);
+        painter.text(
+            pos2(rect.center().x, rect.max.y + 11.0 * zoom),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional((9.5 * zoom).max(1.0)),
+            accent,
+        );
+    }
+}
 
 /// Perspective style of one wavetable frame at `depth` (`0` = first frame, `1` = last frame).
 /// Frame 1 is at the bottom, full-size and most opaque; later frames recede upwards, shrink,
@@ -4889,9 +5088,9 @@ fn paint_module_display(
                         Stroke::new(
                             (0.9 * zoom).clamp(0.65, 1.2),
                             Color32::from_rgba_unmultiplied(
-                                WAVETABLE_MESH_COLOR.r(),
-                                WAVETABLE_MESH_COLOR.g(),
-                                WAVETABLE_MESH_COLOR.b(),
+                                WAVETABLE_COLOR.r(),
+                                WAVETABLE_COLOR.g(),
+                                WAVETABLE_COLOR.b(),
                                 style.stroke_alpha,
                             ),
                         ),
@@ -8634,7 +8833,7 @@ fn draw_wavetable_chevron(
     let hovered = enabled && response.hovered();
     let pressed = enabled && response.is_pointer_button_down_on();
     let fill = if pressed {
-        HIGHLIGHT
+        WAVETABLE_COLOR
     } else if hovered {
         CARD_HOVER
     } else if enabled {
@@ -8643,12 +8842,14 @@ fn draw_wavetable_chevron(
         PANEL_BG
     };
     let border = if hovered || pressed {
-        HIGHLIGHT
+        WAVETABLE_COLOR
     } else {
         BORDER_DIM
     };
     let chevron_color = if pressed {
         VOID_BG
+    } else if hovered {
+        WAVETABLE_COLOR
     } else if enabled {
         TEXT_COLOR
     } else {
@@ -8779,13 +8980,31 @@ fn draw_wavetable_selector_controls(
             choice_ui.spacing_mut().interact_size.y = screen.height().max(1.0);
             choice_ui.spacing_mut().button_padding =
                 vec2((4.0 * view.zoom).max(0.5), (0.5 * view.zoom).max(0.0));
+            // The popup's right inner margin would keep the solid scrollbar away from the
+            // dropdown wall; remove it so the scrollbar sits flush against the right edge.
+            let mut menu_margin = choice_ui.spacing().menu_margin;
+            menu_margin.right = 0;
+            choice_ui.style_mut().spacing.menu_margin = menu_margin;
+            choice_ui.style_mut().visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(
+                WAVETABLE_COLOR.r(),
+                WAVETABLE_COLOR.g(),
+                WAVETABLE_COLOR.b(),
+                90,
+            );
+            choice_ui.style_mut().visuals.selection.stroke.color = WAVETABLE_COLOR;
+            let mut dropdown_open = false;
             let response = choice_ui
                 .add_enabled_ui(!pointer_over_overlay, |ui| {
                     egui::ComboBox::from_id_salt(("together_wavetable_combo", node.id))
                         .selected_text(egui::RichText::new(selected_text).size(label_size))
                         .width(screen.width().max(1.0))
+                        .height(300.0)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .show_ui(ui, |ui| {
+                            dropdown_open = true;
+                            ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
                             ui.set_min_width(screen.width().max(240.0));
+                            let search_width = (ui.available_width() - 6.0).max(80.0);
                             let _ = ui.add(
                                 egui::TextEdit::singleline(&mut state.wavetable_search)
                                     .id(Id::new(("together_wavetable_search", node.id)))
@@ -8793,7 +9012,7 @@ fn draw_wavetable_selector_controls(
                                         "Search wavetables...",
                                         "Rechercher des wavetables...",
                                     ))
-                                    .desired_width(f32::INFINITY),
+                                    .desired_width(search_width),
                             );
                             ui.add_space(4.0);
                             let groups =
@@ -8811,11 +9030,12 @@ fn draw_wavetable_selector_controls(
                                 let mut toggled_folder: Option<String> = None;
                                 egui::ScrollArea::vertical()
                                     .id_salt(("together_wavetable_list", node.id))
+                                    .auto_shrink([false, false])
                                     .max_height(260.0)
                                     .show(ui, |ui| {
                                         for group in &groups {
-                                            let open = !state
-                                                .wavetable_collapsed_folders
+                                            let open = state
+                                                .wavetable_expanded_folders
                                                 .contains(&group.folder);
                                             let folder_label = if group.folder.is_empty() {
                                                 tr("Wavetables", "Wavetables")
@@ -8858,8 +9078,8 @@ fn draw_wavetable_selector_controls(
                                         }
                                     });
                                 if let Some(folder) = toggled_folder {
-                                    if !state.wavetable_collapsed_folders.remove(&folder) {
-                                        state.wavetable_collapsed_folders.insert(folder);
+                                    if !state.wavetable_expanded_folders.remove(&folder) {
+                                        state.wavetable_expanded_folders.insert(folder);
                                     }
                                 }
                             }
@@ -8867,6 +9087,12 @@ fn draw_wavetable_selector_controls(
                         .response
                 })
                 .inner;
+            if dropdown_open {
+                state.wavetable_dropdown_node = Some(node.id);
+            } else if state.wavetable_dropdown_node == Some(node.id) {
+                state.wavetable_dropdown_node = None;
+                state.wavetable_expanded_folders.clear();
+            }
             let _ = response.on_hover_text(tr(
                 "Wavetable preset: click to choose, chevrons to step through the list",
                 "Preset wavetable : cliquez pour choisir, chevrons pour parcourir la liste",
@@ -8878,6 +9104,7 @@ fn draw_wavetable_selector_controls(
                     }
                 }
                 state.wavetable_search.clear();
+                ui.memory_mut(|memory| memory.close_popup());
             }
         }
     }
@@ -8900,6 +9127,268 @@ fn draw_wavetable_selector_controls(
                 "Add user wavetable folders (.wt / .wav); the list refreshes automatically",
                 "Ajouter des dossiers de wavetables utilisateur (.wt / .wav) ; la liste se met ? jour automatiquement",
             ));
+        }
+    }
+}
+
+/// Track and knob geometry of one vertical amplitude slider (A/D/S/R/Vel/Gain).
+fn wavetable_amp_slider_track(rect: Rect) -> (Rect, f32) {
+    let knob_height = (rect.height() * 0.115).clamp(6.0, 12.0);
+    let track_width = (rect.width() * 0.18).clamp(2.5, 6.0);
+    let center_x = rect.center().x;
+    let track = Rect::from_min_max(
+        pos2(center_x - track_width * 0.5, rect.min.y + knob_height * 0.5),
+        pos2(center_x + track_width * 0.5, rect.max.y - knob_height * 0.5),
+    );
+    (track, knob_height)
+}
+
+/// Draws the Wavetable fourth storey (amplitude/VCA): the D/A envelope mode buttons and the
+/// vertical A, D, S, R, Vel and Gain sliders, all in the Wavetable color.
+#[allow(clippy::too_many_arguments)]
+fn draw_wavetable_amplitude_controls(
+    ui: &mut Ui,
+    graph: &GraphInfo,
+    shared: &Arc<SlotShared>,
+    node: &NodeStatus,
+    control: &ModuleControl,
+    layout: &ModuleControlLayout,
+    origin: Pos2,
+    view: CanvasView,
+    pointer_over_overlay: bool,
+    state: &mut UiState,
+    host_sync: Option<(&Arc<TogetherParams>, &ParamSetter)>,
+) {
+    let accent = module_color(ModuleKind::Wavetable);
+    let digitizer = control.parameter(16) >= 0.5;
+    for (digital, rect_canvas, label, tooltip) in [
+        (
+            true,
+            layout.wavetable_amp_digital,
+            "D",
+            tr(
+                "Digital envelope (linear attack/decay/release)",
+                "Enveloppe numérique (attaque/déclin/relâchement linéaires)",
+            ),
+        ),
+        (
+            false,
+            layout.wavetable_amp_analog,
+            "A",
+            tr(
+                "Analog envelope (exponential attack/decay/release)",
+                "Enveloppe analogique (attaque/déclin/relâchement exponentiels)",
+            ),
+        ),
+    ] {
+        let Some(rect_canvas) = rect_canvas else {
+            continue;
+        };
+        let screen = rect_to_screen(origin, view, rect_canvas);
+        if screen.width() < 3.0 || screen.height() < 3.0 {
+            continue;
+        }
+        let response = ui.interact(
+            screen,
+            Id::new(("together_wavetable_amp_mode", node.id, label)),
+            if pointer_over_overlay {
+                Sense::hover()
+            } else {
+                Sense::click()
+            },
+        );
+        let active = digitizer == digital;
+        let hovered = response.hovered();
+        let fill = if active {
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 40)
+        } else if hovered {
+            CARD_HOVER
+        } else {
+            Color32::from_rgb(32, 32, 35)
+        };
+        let border = if active {
+            accent
+        } else if hovered {
+            TEXT_DIM
+        } else {
+            BORDER_DIM
+        };
+        let text_color = if active { accent } else { TEXT_DIM };
+        let painter = ui.painter();
+        let radius = corner_radius(view.zoom, 2.0);
+        painter.rect_filled(screen, radius, fill);
+        painter.rect_stroke(
+            screen,
+            radius,
+            Stroke::new(1.0f32, border),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            screen.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional((11.0 * view.zoom).max(1.0)),
+            text_color,
+        );
+        let modulation = module_parameter_modulation(graph, node.id, 16);
+        paint_module_modulation_overlay(painter, screen, &modulation, false);
+        let clicked = !pointer_over_overlay && response.clicked();
+        let _ = response.on_hover_text(tooltip);
+        if clicked {
+            let value = if digital { 1.0 } else { 0.0 };
+            if (control.parameter(16) - value).abs() > f32::EPSILON {
+                commit_module_parameter_edit(
+                    graph,
+                    shared,
+                    node.id,
+                    control,
+                    state,
+                    host_sync,
+                    16,
+                    value,
+                );
+            }
+        }
+    }
+
+    for (id, rect_canvas) in &layout.wavetable_amp_sliders {
+        let id = *id;
+        let Some(descriptor) = module_parameter_descriptor(ModuleKind::Wavetable, id) else {
+            continue;
+        };
+        let screen = rect_to_screen(origin, view, *rect_canvas);
+        if screen.width() < 4.0 || screen.height() < 8.0 {
+            continue;
+        }
+        let current = control.parameter(id).clamp(0.0, 1.0);
+        let modulation = module_parameter_modulation(graph, node.id, id);
+        let interaction_id = Id::new(("together_wavetable_amp_slider", node.id, id));
+        let (track, knob_height) = wavetable_amp_slider_track(screen);
+        let response = ui.interact(
+            screen,
+            interaction_id,
+            if pointer_over_overlay {
+                Sense::hover()
+            } else {
+                Sense::click_and_drag()
+            },
+        );
+        let mut changed: Option<f32> = None;
+        if !pointer_over_overlay {
+            if response.double_clicked() {
+                changed = Some(descriptor.default_normalized);
+            } else if response.dragged() {
+                let drag_y = -response.drag_delta().y;
+                let next = if ui.input(|input| input.modifiers.shift) {
+                    let delta = fine_drag_normalized_delta(
+                        ui,
+                        interaction_id,
+                        drag_y,
+                        response.drag_started(),
+                        response.drag_stopped(),
+                    );
+                    (current + delta).clamp(0.0, 1.0)
+                } else {
+                    if response.drag_stopped() {
+                        ui.data_mut(|data| data.remove_temp::<f32>(interaction_id));
+                    }
+                    (current + drag_y / track.height().max(1.0)).clamp(0.0, 1.0)
+                };
+                if (next - current).abs() > f32::EPSILON {
+                    changed = Some(next);
+                }
+            } else if response.clicked() {
+                if let Some(pointer) = response.interact_pointer_pos() {
+                    let next =
+                        ((track.max.y - pointer.y) / track.height().max(1.0)).clamp(0.0, 1.0);
+                    changed = Some(next);
+                }
+            }
+        }
+        let hovered = response.hovered() || response.dragged();
+        let painter = ui.painter();
+        let track_radius = corner_radius(view.zoom, 2.5);
+        painter.rect_filled(track, track_radius, VOID_BG);
+        painter.rect_stroke(
+            track,
+            track_radius,
+            Stroke::new(1.0f32, BORDER_DIM),
+            StrokeKind::Inside,
+        );
+        let knob_center_y = track.max.y - current * track.height();
+        let value_fill = Rect::from_min_max(
+            pos2(track.min.x, knob_center_y),
+            pos2(track.max.x, track.max.y),
+        );
+        painter.rect_filled(
+            value_fill,
+            track_radius,
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 115),
+        );
+        // Effective modulated value marker on the stem.
+        if let (Some(effective), Some((color, true))) =
+            (modulation.effective, modulation.primary_color())
+        {
+            let effective_y =
+                track.max.y - effective.clamp(0.0, 1.0) * track.height();
+            painter.line_segment(
+                [
+                    pos2(track.min.x - 2.0, effective_y),
+                    pos2(track.max.x + 2.0, effective_y),
+                ],
+                Stroke::new((1.5 * view.zoom).max(1.0), color),
+            );
+        }
+        let knob_width = (screen.width() * 0.86).clamp(12.0, 26.0);
+        let knob_rect = Rect::from_center_size(
+            pos2(screen.center().x, knob_center_y),
+            vec2(knob_width, knob_height),
+        );
+        let knob_fill = if hovered {
+            brighten_color(accent, 32)
+        } else {
+            accent
+        };
+        let knob_radius = corner_radius(view.zoom, knob_height * 0.5);
+        painter.rect_filled(knob_rect, knob_radius, knob_fill);
+        painter.rect_stroke(
+            knob_rect,
+            knob_radius,
+            Stroke::new(1.0f32, Color32::from_rgb(24, 24, 24)),
+            StrokeKind::Inside,
+        );
+        let line_y = knob_rect.center().y;
+        painter.line_segment(
+            [
+                pos2(knob_rect.min.x + 3.0, line_y),
+                pos2(knob_rect.max.x - 3.0, line_y),
+            ],
+            Stroke::new(1.0f32, Color32::from_rgba_unmultiplied(255, 255, 255, 220)),
+        );
+        paint_module_modulation_overlay(painter, screen, &modulation, false);
+        if hovered {
+            state.hover_value = Some(current);
+        }
+        let tooltip = format!(
+            "{} : {}{}",
+            descriptor.title(),
+            descriptor.display(current),
+            module_assignment_tooltip_suffix(&modulation)
+        );
+        let _ = response
+            .on_hover_cursor(egui::CursorIcon::ResizeVertical)
+            .on_hover_text(tooltip);
+        if let Some(value) = changed {
+            commit_module_parameter_edit(
+                graph,
+                shared,
+                node.id,
+                control,
+                state,
+                host_sync,
+                id,
+                value,
+            );
         }
     }
 }
@@ -8997,6 +9486,19 @@ fn draw_module_controls(
             view,
             pointer_over_overlay,
             state,
+        );
+        draw_wavetable_amplitude_controls(
+            ui,
+            graph,
+            shared,
+            node,
+            control,
+            &layout,
+            origin,
+            view,
+            pointer_over_overlay,
+            state,
+            host_sync,
         );
         for (id, canvas_rect) in &layout.sliders {
             if *id != 5 {
@@ -25698,6 +26200,21 @@ mod tests {
                     "module extra row {rect:?} outside content {content:?}"
                 );
             }
+            for rect in layout
+                .wavetable_amp_graph
+                .iter()
+                .chain(layout.wavetable_amp_digital.iter())
+                .chain(layout.wavetable_amp_analog.iter())
+                .chain(layout.wavetable_amp_sliders.iter().map(|(_, rect)| rect))
+            {
+                assert!(
+                    rect.min.x >= content.min.x - 0.01
+                        && rect.max.x <= content.max.x + 0.01
+                        && rect.min.y >= content.min.y - 0.01
+                        && rect.max.y <= content.max.y + 0.01,
+                    "wavetable amplitude control {rect:?} outside content {content:?}"
+                );
+            }
             if let Some(display) = layout.display {
                 assert!(content.contains_rect(display));
             }
@@ -28482,7 +28999,7 @@ mod tests {
         slot.activate(48_000.0, 64);
         let shared = Arc::clone(slot.shared());
         let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
-        shared.request_add_module_at(ModuleKind::Wavetable, Some((40.0, 20.0)));
+        shared.request_add_module_at(ModuleKind::Wavetable, Some((260.0, 20.0)));
         let graph = wait_for_graph(&shared, |graph| {
             graph
                 .nodes
@@ -28505,6 +29022,7 @@ mod tests {
         };
         let ctx = egui::Context::default();
         let mut state = UiState::default();
+        state.canvas.zoom = 0.75;
         let frame = |state: &mut UiState, events: Vec<egui::Event>, time: f64| {
             headless_canvas_frame_with_input(
                 &ctx,
@@ -28518,12 +29036,100 @@ mod tests {
         };
         let _ = frame(&mut state, Vec::new(), 0.0);
         let output = frame(&mut state, Vec::new(), 0.1);
-        for label in ["PITCH", "LEVEL", "PAN", "UNISON", "PHASE", "WT Pos"] {
+        for label in [
+            "PITCH",
+            "LEVEL",
+            "PAN",
+            "UNISON",
+            "PHASE",
+            "WT Pos",
+            "AMP EG",
+            "AMP",
+            "A",
+            "D",
+            "S",
+            "R",
+            "Vel",
+            "Gain",
+        ] {
             assert!(
                 rendered_text_center(&output, label).is_some(),
                 "wavetable generator label '{label}' was not rendered"
             );
         }
+        let geometry = state.canvas_geometry.expect("canvas geometry");
+        let node_layout = build_layouts(&state.canvas, status.graph.as_ref().expect("graph"))
+            .into_iter()
+            .find(|layout| layout.id == node.id)
+            .expect("wavetable layout");
+        let content = module_content_rect(&node, node_layout.rect);
+        let layout = module_control_layout(ModuleKind::Wavetable, content);
+        assert_eq!(
+            layout
+                .wavetable_amp_sliders
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![10, 11, 12, 13, 14, 15]
+        );
+        assert!(layout.wavetable_amp_graph.is_some());
+        assert!(layout.wavetable_amp_digital.is_some());
+        assert!(layout.wavetable_amp_analog.is_some());
+        // Clicking A switches the Amp EG mode to Analog.
+        let analog = rect_to_screen(
+            geometry.origin,
+            geometry.view,
+            layout.wavetable_amp_analog.expect("analog button"),
+        );
+        let click_at_pos = |state: &mut UiState, position: Pos2, time: f64| {
+            let _ = frame(
+                state,
+                vec![
+                    egui::Event::PointerMoved(position),
+                    pointer_button_event(position, PointerButton::Primary, true),
+                ],
+                time,
+            );
+            let _ = frame(
+                state,
+                vec![
+                    egui::Event::PointerMoved(position),
+                    pointer_button_event(position, PointerButton::Primary, false),
+                ],
+                time + 0.05,
+            );
+        };
+        click_at_pos(&mut state, analog.center(), 0.15);
+        assert!(
+            control.parameter(16) < 0.5,
+            "clicking A must select the analog Amp EG mode"
+        );
+        // Clicking near the top of the Attack slider raises the attack time.
+        let attack_slider = rect_to_screen(
+            geometry.origin,
+            geometry.view,
+            layout
+                .wavetable_amp_sliders
+                .iter()
+                .find(|(id, _)| *id == 10)
+                .expect("attack slider")
+                .1,
+        );
+        let before_attack = control.parameter(10);
+        click_at_pos(
+            &mut state,
+            pos2(
+                attack_slider.center().x,
+                attack_slider.min.y + attack_slider.height() * 0.15,
+            ),
+            1.0,
+        );
+        assert!(
+            control.parameter(10) > before_attack + 0.3,
+            "clicking the top of the Attack slider must raise its value: {} -> {}",
+            before_attack,
+            control.parameter(10)
+        );
         let next = ctx
             .read_response(Id::new(("together_wavetable_next", node.id)))
             .expect("next wavetable chevron response")
@@ -28532,17 +29138,17 @@ mod tests {
         let _ = frame(
             &mut state,
             vec![egui::Event::PointerMoved(next)],
-            0.15,
+            1.2,
         );
         let _ = frame(
             &mut state,
             vec![pointer_button_event(next, PointerButton::Primary, true)],
-            0.2,
+            1.25,
         );
         let _ = frame(
             &mut state,
             vec![pointer_button_event(next, PointerButton::Primary, false)],
-            0.25,
+            1.3,
         );
         assert!(
             wait_until(
@@ -28552,6 +29158,131 @@ mod tests {
             "clicking the next button did not change the wavetable: {}",
             control.wavetable_path()
         );
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn wavetable_dropdown_folders_start_collapsed_and_stay_open_while_toggling() {
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        shared.request_add_module_at(ModuleKind::Wavetable, Some((260.0, 20.0)));
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.module_kind == Some(ModuleKind::Wavetable))
+        });
+        let node = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Wavetable))
+            .expect("wavetable node")
+            .clone();
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let frame = |state: &mut UiState, events: Vec<egui::Event>, time: f64| {
+            headless_canvas_frame_with_input(
+                &ctx,
+                state,
+                &shared,
+                &status,
+                events,
+                Some(time),
+                Modifiers::NONE,
+            )
+        };
+        let _ = frame(&mut state, Vec::new(), 0.0);
+        let geometry = state.canvas_geometry.expect("canvas geometry");
+        let node_layout = build_layouts(&state.canvas, status.graph.as_ref().expect("graph"))
+            .into_iter()
+            .find(|layout| layout.id == node.id)
+            .expect("wavetable layout");
+        let content = module_content_rect(&node, node_layout.rect);
+        let layout = module_control_layout(ModuleKind::Wavetable, content);
+        let select = rect_to_screen(
+            geometry.origin,
+            geometry.view,
+            layout.wavetable_select.expect("wavetable selector"),
+        );
+        let click = |state: &mut UiState, position: Pos2, time: f64| {
+            let _ = frame(
+                state,
+                vec![
+                    egui::Event::PointerMoved(position),
+                    pointer_button_event(position, PointerButton::Primary, true),
+                ],
+                time,
+            );
+            let _ = frame(
+                state,
+                vec![
+                    egui::Event::PointerMoved(position),
+                    pointer_button_event(position, PointerButton::Primary, false),
+                ],
+                time + 0.05,
+            );
+        };
+        click(&mut state, select.center(), 0.10);
+        let opened = frame(&mut state, Vec::new(), 0.25);
+        assert!(
+            ctx.memory(|memory| memory.any_popup_open()),
+            "wavetable dropdown must open"
+        );
+        let basic = rendered_text_center(&opened, "Basic")
+            .expect("Basic folder header in the wavetable dropdown");
+        assert!(
+            rendered_text_center(&opened, "Sine HQ").is_none(),
+            "all folders must start collapsed when the dropdown opens"
+        );
+
+        // Toggling a folder must keep the dropdown open and show/hide its entries.
+        click(&mut state, basic, 0.30);
+        assert!(
+            ctx.memory(|memory| memory.any_popup_open()),
+            "expanding a folder must not close the wavetable dropdown"
+        );
+        assert!(state.wavetable_expanded_folders.contains("Basic"));
+        let mut expanded = None;
+        for step in 0..12 {
+            let output = frame(&mut state, Vec::new(), 0.40 + step as f64 * 0.05);
+            if rendered_text_center(&output, "Sine HQ").is_some() {
+                expanded = Some(output);
+                break;
+            }
+        }
+        let expanded = expanded.expect("expanded Basic folder should list its entries");
+        let basic_again = rendered_text_center(&expanded, "Basic")
+            .expect("Basic folder header after expanding");
+        click(&mut state, basic_again, 0.90);
+        assert!(
+            ctx.memory(|memory| memory.any_popup_open()),
+            "collapsing a folder must not close the wavetable dropdown"
+        );
+        assert!(!state.wavetable_expanded_folders.contains("Basic"));
+        let mut collapsed = false;
+        for step in 0..12 {
+            let output = frame(&mut state, Vec::new(), 1.0 + step as f64 * 0.05);
+            if rendered_text_center(&output, "Sine HQ").is_none() {
+                collapsed = true;
+                assert!(
+                    ctx.memory(|memory| memory.any_popup_open()),
+                    "the dropdown must stay open after collapsing the folder"
+                );
+                break;
+            }
+        }
+        assert!(collapsed, "collapsed Basic folder must hide its entries");
         slot.deactivate();
         drop(slot);
     }

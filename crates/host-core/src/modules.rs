@@ -257,8 +257,8 @@ impl ModuleKind {
                 "Arpégiateur MIDI synchronisé au tempo, ordres de notes/octaves, gate et randomisation",
             ),
             ModuleKind::Wavetable => tr(
-                "Polyphonic wavetable sound generator (MIDI in, stereo audio out) with 3D wavetable view",
-                "Générateur de son wavetable polyphonique (MIDI en entrée, audio stéréo en sortie) avec vue 3D de la wavetable",
+                "Polyphonic wavetable sound generator (MIDI in, stereo audio out) with 3D wavetable view and amplitude VCA envelope",
+                "Générateur de son wavetable polyphonique (MIDI en entrée, audio stéréo en sortie) avec vue 3D de la wavetable et enveloppe d'amplitude VCA",
             ),
         }
     }
@@ -2137,7 +2137,12 @@ const ARP_PARAMS: [ModuleParamDescriptor; 22] = [
     },
 ];
 
-const WAVETABLE_PARAMS: [ModuleParamDescriptor; 9] = [
+const WAVETABLE_AMP_MODE_LABELS: EnumLabels = EnumLabels {
+    en: &["Analog", "Digital"],
+    fr: &["Analogique", "Numérique"],
+};
+
+const WAVETABLE_PARAMS: [ModuleParamDescriptor; 16] = [
     ModuleParamDescriptor {
         id: 1,
         key: "pitch",
@@ -2272,6 +2277,111 @@ const WAVETABLE_PARAMS: [ModuleParamDescriptor; 9] = [
         max_plain: 1.0,
         scale: ModuleParamScale::Linear,
         format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 10,
+        key: "amp_attack",
+        title_en: "Amp attack",
+        title_fr: "Attaque ampli",
+        short_title_en: "A",
+        short_title_fr: "A",
+        units: "s",
+        default_normalized: 0.175,
+        step_count: 0,
+        min_plain: 0.001,
+        max_plain: 10.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Seconds,
+    },
+    ModuleParamDescriptor {
+        id: 11,
+        key: "amp_decay",
+        title_en: "Amp decay",
+        title_fr: "Déclin ampli",
+        short_title_en: "D",
+        short_title_fr: "D",
+        units: "s",
+        default_normalized: 0.545,
+        step_count: 0,
+        min_plain: 0.001,
+        max_plain: 10.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Seconds,
+    },
+    ModuleParamDescriptor {
+        id: 12,
+        key: "amp_sustain",
+        title_en: "Amp sustain",
+        title_fr: "Maintien ampli",
+        short_title_en: "S",
+        short_title_fr: "S",
+        units: "%",
+        default_normalized: 0.75,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 13,
+        key: "amp_release",
+        title_en: "Amp release",
+        title_fr: "Relâchement ampli",
+        short_title_en: "R",
+        short_title_fr: "R",
+        units: "s",
+        default_normalized: 0.425,
+        step_count: 0,
+        min_plain: 0.001,
+        max_plain: 10.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Seconds,
+    },
+    ModuleParamDescriptor {
+        id: 14,
+        key: "amp_velocity",
+        title_en: "Velocity sensitivity",
+        title_fr: "Sensibilité à la vélocité",
+        short_title_en: "Vel",
+        short_title_fr: "Vel",
+        units: "%",
+        default_normalized: 1.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 15,
+        key: "amp_gain",
+        title_en: "Amp gain",
+        title_fr: "Gain ampli",
+        short_title_en: "Gain",
+        short_title_fr: "Gain",
+        units: "dB",
+        default_normalized: 0.833_333_3,
+        step_count: 0,
+        min_plain: -60.0,
+        max_plain: 12.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Decibels,
+    },
+    ModuleParamDescriptor {
+        id: 16,
+        key: "amp_eg_mode",
+        title_en: "Amp EG mode",
+        title_fr: "Mode enveloppe ampli",
+        short_title_en: "EG mode",
+        short_title_fr: "Mode EG",
+        units: "",
+        default_normalized: 1.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&WAVETABLE_AMP_MODE_LABELS),
     },
 ];
 
@@ -6571,13 +6681,36 @@ impl BuiltinModule for MidSideSplitterModule {
 
 const WAVETABLE_MAX_VOICES: usize = 24;
 const WAVETABLE_UNISON_MAX: usize = 16;
-const WAVETABLE_ATTACK_SECONDS: f32 = 0.004;
-const WAVETABLE_RELEASE_SECONDS: f32 = 0.02;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WavetableAmpStage {
+    Attack,
+    Decay,
+    Sustain,
+    Release,
+}
+
+/// Per-block VCA envelope configuration computed from the amplitude parameters (no per-sample
+/// allocation or locks; analog mode uses precomputed exponential coefficients).
+#[derive(Clone, Copy)]
+struct WavetableAmpRuntime {
+    attack_inc: f32,
+    decay_inc: f32,
+    sustain: f32,
+    release_samples: f32,
+    attack_coeff: f32,
+    decay_coeff: f32,
+    release_coeff: f32,
+    velocity_amount: f32,
+    gain: f32,
+    digital: bool,
+}
 
 #[derive(Clone, Copy)]
 struct WavetableVoice {
     active: bool,
-    releasing: bool,
+    stage: WavetableAmpStage,
+    release_step: f32,
     key: u8,
     channel: u8,
     velocity: f32,
@@ -6590,7 +6723,8 @@ struct WavetableVoice {
 impl WavetableVoice {
     const SILENT: Self = Self {
         active: false,
-        releasing: false,
+        stage: WavetableAmpStage::Release,
+        release_step: 0.0,
         key: 0,
         channel: 0,
         velocity: 0.0,
@@ -6638,14 +6772,20 @@ impl WavetableModule {
         ((self.rng >> 40) as u32) as f32 / (1u32 << 24) as f32
     }
 
-    fn start_note(&mut self, channel: u8, key: u8, velocity: f32) {
+    fn start_note(
+        &mut self,
+        channel: u8,
+        key: u8,
+        velocity: f32,
+        amp: &WavetableAmpRuntime,
+    ) {
         let velocity = if velocity.is_finite() {
             velocity.clamp(0.0, 1.0)
         } else {
             0.0
         };
         if velocity <= 0.0 {
-            self.release_note(channel, key);
+            self.release_note(channel, key, amp);
             return;
         }
         let slot = self.voices.iter().position(|voice| !voice.active).unwrap_or_else(|| {
@@ -6662,7 +6802,8 @@ impl WavetableModule {
         });
         let mut voice = WavetableVoice {
             active: true,
-            releasing: false,
+            stage: WavetableAmpStage::Attack,
+            release_step: 0.0,
             key,
             channel: channel & 0x0F,
             velocity,
@@ -6678,24 +6819,31 @@ impl WavetableModule {
         self.voices[slot] = voice;
     }
 
-    fn release_note(&mut self, channel: u8, key: u8) {
+    fn release_note(&mut self, channel: u8, key: u8, amp: &WavetableAmpRuntime) {
         let channel = channel & 0x0F;
         for voice in &mut self.voices {
-            if voice.active && !voice.releasing && voice.key == key && voice.channel == channel {
-                voice.releasing = true;
+            if voice.active
+                && voice.stage != WavetableAmpStage::Release
+                && voice.key == key
+                && voice.channel == channel
+            {
+                voice.stage = WavetableAmpStage::Release;
+                voice.release_step = voice.envelope / amp.release_samples.max(1.0);
             }
         }
     }
 
-    fn apply_midi_event(&mut self, event: MidiEvent) {
+    fn apply_midi_event(&mut self, event: MidiEvent, amp: &WavetableAmpRuntime) {
         match event {
             MidiEvent::NoteOn {
                 channel,
                 key,
                 velocity,
                 ..
-            } => self.start_note(channel, key, velocity),
-            MidiEvent::NoteOff { channel, key, .. } => self.release_note(channel, key),
+            } => self.start_note(channel, key, velocity, amp),
+            MidiEvent::NoteOff { channel, key, .. } => {
+                self.release_note(channel, key, amp);
+            }
             MidiEvent::PitchBend { channel, value, .. } => {
                 let slot = usize::from(channel & 0x0F);
                 let normalized = (f32::from(value.min(16_383)) - 8192.0) / 8192.0;
@@ -6759,8 +6907,46 @@ impl BuiltinModule for WavetableModule {
         let detune = param(context.parameters, 7);
         let phase_offset = param(context.parameters, 8);
         let phase_spread = param(context.parameters, 9);
-        let attack_inc = 1.0 / (WAVETABLE_ATTACK_SECONDS * sample_rate).max(1.0);
-        let release_inc = 1.0 / (WAVETABLE_RELEASE_SECONDS * sample_rate).max(1.0);
+        let attack_seconds =
+            WAVETABLE_PARAMS[9].normalized_to_plain(param(context.parameters, 10)) as f32;
+        let decay_seconds =
+            WAVETABLE_PARAMS[10].normalized_to_plain(param(context.parameters, 11)) as f32;
+        let sustain = param(context.parameters, 12);
+        let release_seconds =
+            WAVETABLE_PARAMS[12].normalized_to_plain(param(context.parameters, 13)) as f32;
+        let velocity_amount = param(context.parameters, 14);
+        let gain_db = WAVETABLE_PARAMS[14].normalized_to_plain(param(context.parameters, 15)) as f32;
+        let digital = param(context.parameters, 16) >= 0.5;
+        let attack_samples = (attack_seconds.max(0.001) * sample_rate).max(1.0);
+        let decay_samples = (decay_seconds.max(0.001) * sample_rate).max(1.0);
+        let release_samples = (release_seconds.max(0.001) * sample_rate).max(1.0);
+        let attack_coeff = if digital {
+            0.0
+        } else {
+            1.0 - (-4.6 / attack_samples).exp()
+        };
+        let decay_coeff = if digital {
+            0.0
+        } else {
+            1.0 - (-4.6 / decay_samples).exp()
+        };
+        let release_coeff = if digital {
+            0.0
+        } else {
+            (-6.9 / release_samples).exp()
+        };
+        let amp_runtime = WavetableAmpRuntime {
+            attack_inc: 1.0 / attack_samples,
+            decay_inc: (1.0 - sustain).max(0.0) / decay_samples,
+            sustain,
+            release_samples,
+            attack_coeff,
+            decay_coeff,
+            release_coeff,
+            velocity_amount,
+            gain: 10.0f32.powf(gain_db / 20.0),
+            digital,
+        };
         let unison_gain = 0.25 / (unison as f32).sqrt();
         let spread_x = if unison > 1 { 0.5 } else { 0.0 };
 
@@ -6788,7 +6974,7 @@ impl BuiltinModule for WavetableModule {
         for sample in 0..n {
             while event_index < events.len() && events[event_index].offset() as usize <= sample {
                 let event = events[event_index];
-                self.apply_midi_event(event);
+                self.apply_midi_event(event, &amp_runtime);
                 event_index += 1;
             }
             let mut out_left = 0.0f32;
@@ -6797,15 +6983,54 @@ impl BuiltinModule for WavetableModule {
                 if !voice.active {
                     continue;
                 }
-                if voice.releasing {
-                    voice.envelope -= release_inc;
-                    if voice.envelope <= 0.0 {
-                        voice.envelope = 0.0;
-                        voice.active = false;
-                        continue;
+                match voice.stage {
+                    WavetableAmpStage::Attack => {
+                        if amp_runtime.digital {
+                            voice.envelope += amp_runtime.attack_inc;
+                            if voice.envelope >= 1.0 {
+                                voice.envelope = 1.0;
+                                voice.stage = WavetableAmpStage::Decay;
+                            }
+                        } else {
+                            voice.envelope +=
+                                (1.0 - voice.envelope) * amp_runtime.attack_coeff;
+                            if voice.envelope >= 0.998 {
+                                voice.envelope = 1.0;
+                                voice.stage = WavetableAmpStage::Decay;
+                            }
+                        }
                     }
-                } else if voice.envelope < 1.0 {
-                    voice.envelope = (voice.envelope + attack_inc).min(1.0);
+                    WavetableAmpStage::Decay => {
+                        if amp_runtime.digital {
+                            voice.envelope -= amp_runtime.decay_inc;
+                            if voice.envelope <= amp_runtime.sustain {
+                                voice.envelope = amp_runtime.sustain;
+                                voice.stage = WavetableAmpStage::Sustain;
+                            }
+                        } else {
+                            voice.envelope +=
+                                (amp_runtime.sustain - voice.envelope) * amp_runtime.decay_coeff;
+                            if (voice.envelope - amp_runtime.sustain).abs() <= 0.002 {
+                                voice.envelope = amp_runtime.sustain;
+                                voice.stage = WavetableAmpStage::Sustain;
+                            }
+                        }
+                    }
+                    WavetableAmpStage::Sustain => {
+                        voice.envelope = amp_runtime.sustain;
+                    }
+                    WavetableAmpStage::Release => {
+                        if amp_runtime.digital {
+                            voice.envelope -= voice.release_step;
+                        } else {
+                            voice.envelope *= amp_runtime.release_coeff;
+                        }
+                        if voice.envelope <= 0.0005 {
+                            voice.envelope = 0.0;
+                            voice.active = false;
+                            continue;
+                        }
+                    }
                 }
                 let base_semis = i32::from(voice.key) as f32 - 69.0
                     + pitch
@@ -6826,7 +7051,13 @@ impl BuiltinModule for WavetableModule {
                     voice.phases[index] = (voice.phases[index] + phase_inc).fract();
                     let oscillator_pan = (pan + x * spread_x).clamp(-1.0, 1.0);
                     let angle = (oscillator_pan + 1.0) * std::f32::consts::FRAC_PI_4;
-                    let gain = voice.envelope * voice.velocity * level * unison_gain;
+                    let velocity_factor = 1.0 - amp_runtime.velocity_amount
+                        + amp_runtime.velocity_amount * voice.velocity;
+                    let gain = voice.envelope
+                        * velocity_factor
+                        * level
+                        * unison_gain
+                        * amp_runtime.gain;
                     let amplitude = table_sample * gain;
                     out_left += amplitude * angle.cos();
                     out_right += amplitude * angle.sin();
@@ -9015,5 +9246,168 @@ mod tests {
             "every released voice must become inactive"
         );
         assert!(left.iter().all(|sample| sample.abs() < 1e-5));
+    }
+
+    #[test]
+    fn wavetable_amplitude_vca_envelope_velocity_gain_and_mode() {
+        fn process_block(
+            module: &mut WavetableModule,
+            params: &[f32],
+            midi_in: &[Vec<MidiEvent>],
+            block: usize,
+        ) -> f32 {
+            let mut left = vec![0.0f32; block];
+            let mut right = vec![0.0f32; block];
+            let mut midi_out: [Vec<MidiEvent>; 0] = [];
+            let mut channels = [left.as_mut_slice(), right.as_mut_slice()];
+            let mut outputs = [AudioOutputBus {
+                channels: &mut channels,
+            }];
+            let mut context = ModuleProcessContext {
+                transport: TransportState::default(),
+                sample_rate: 48_000.0,
+                num_samples: block,
+                parameters: params,
+                inputs: &[],
+                outputs: &mut outputs,
+                midi_in,
+                midi_out: &mut midi_out,
+            };
+            assert!(module.process(&mut context));
+            left.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()))
+        }
+
+        let silence: Vec<Vec<MidiEvent>> = Vec::new();
+        let note_on = |velocity: f32| {
+            vec![vec![MidiEvent::NoteOn {
+                offset: 0,
+                channel: 0,
+                key: 69,
+                velocity,
+                note_id: None,
+            }]]
+        };
+        let note_off = vec![vec![MidiEvent::NoteOff {
+            offset: 0,
+            channel: 0,
+            key: 69,
+            velocity: 0.0,
+            note_id: None,
+        }]];
+
+        // Descriptor range and defaults for the fourth (amplitude/VCA) storey.
+        assert_eq!(WAVETABLE_PARAMS.len(), 16);
+        assert!(module_parameter_descriptor(ModuleKind::Wavetable, 10).is_some());
+        assert!(module_parameter_descriptor(ModuleKind::Wavetable, 16).is_some());
+
+        // Envelope stages: attack rises, decay falls to sustain, release fades to silence.
+        let mut state = ModuleState::default_for(ModuleKind::Wavetable);
+        state.params[9] = WAVETABLE_PARAMS[9].plain_to_normalized(0.01); // Attack 10 ms
+        state.params[10] = WAVETABLE_PARAMS[10].plain_to_normalized(0.02); // Decay 20 ms
+        state.params[11] = 0.5; // Sustain 50 %
+        state.params[12] = WAVETABLE_PARAMS[12].plain_to_normalized(0.02); // Release 20 ms
+        state.params[13] = 1.0; // Velocity sensitivity 100 %
+        state.params[14] = WAVETABLE_PARAMS[14].plain_to_normalized(0.0); // Gain 0 dB
+        state.params[15] = 1.0; // Digital EG
+        let params = state.params.clone();
+        let control = Arc::new(ModuleControl::new(&state));
+        let mut module = WavetableModule::new(control);
+        module.configure(48_000.0, 128).expect("configure");
+        let _ = process_block(&mut module, &params, &note_on(1.0), 64);
+        assert!(module.voices[0].active);
+        assert!(module.voices[0].envelope > 0.05 && module.voices[0].envelope < 0.5);
+        assert_eq!(module.voices[0].stage, WavetableAmpStage::Attack);
+        for _ in 0..7 {
+            let _ = process_block(&mut module, &params, &silence, 64);
+        }
+        assert!(module.voices[0].envelope > 0.9);
+        assert_eq!(module.voices[0].stage, WavetableAmpStage::Decay);
+        for _ in 0..16 {
+            let _ = process_block(&mut module, &params, &silence, 64);
+        }
+        assert_eq!(module.voices[0].stage, WavetableAmpStage::Sustain);
+        assert!((module.voices[0].envelope - 0.5).abs() < 1e-3);
+        let _ = process_block(&mut module, &params, &note_off, 64);
+        assert_eq!(module.voices[0].stage, WavetableAmpStage::Release);
+        assert!(module.voices[0].active && module.voices[0].envelope < 0.5);
+        for _ in 0..20 {
+            let _ = process_block(&mut module, &params, &silence, 64);
+        }
+        assert!(
+            !module.voices[0].active,
+            "release must fade the voice to silence"
+        );
+
+        // Analog vs Digital EG: the analog exponential attack rises faster at half time.
+        let mut analog = ModuleState::default_for(ModuleKind::Wavetable);
+        analog.params[9] = WAVETABLE_PARAMS[9].plain_to_normalized(0.1);
+        analog.params[11] = 1.0;
+        analog.params[15] = 0.0; // Analog EG
+        let analog_params = analog.params.clone();
+        let mut analog_module = WavetableModule::new(Arc::new(ModuleControl::new(&analog)));
+        analog_module.configure(48_000.0, 128).expect("configure");
+        let _ = process_block(&mut analog_module, &analog_params, &note_on(1.0), 64);
+        for _ in 0..39 {
+            let _ = process_block(&mut analog_module, &analog_params, &silence, 64);
+        }
+        let mut digital = ModuleState::default_for(ModuleKind::Wavetable);
+        digital.params[9] = WAVETABLE_PARAMS[9].plain_to_normalized(0.1);
+        digital.params[11] = 1.0;
+        digital.params[15] = 1.0; // Digital EG
+        let digital_params = digital.params.clone();
+        let mut digital_module = WavetableModule::new(Arc::new(ModuleControl::new(&digital)));
+        digital_module.configure(48_000.0, 128).expect("configure");
+        let _ = process_block(&mut digital_module, &digital_params, &note_on(1.0), 64);
+        for _ in 0..39 {
+            let _ = process_block(&mut digital_module, &digital_params, &silence, 64);
+        }
+        assert!(
+            analog_module.voices[0].envelope > digital_module.voices[0].envelope + 0.2,
+            "analog attack should rise faster than linear: analog={} digital={}",
+            analog_module.voices[0].envelope,
+            digital_module.voices[0].envelope
+        );
+
+        // Velocity sensitivity and amp gain scale the VCA output.
+        let render_peak = |velocity: f32, velocity_sensitivity: f32, gain: f32| -> f32 {
+            let mut state = ModuleState::default_for(ModuleKind::Wavetable);
+            state.params[9] = 0.0; // fastest attack (1 ms)
+            state.params[10] = 0.0;
+            state.params[11] = 1.0; // no decay
+            state.params[12] = 0.0;
+            state.params[13] = velocity_sensitivity;
+            state.params[14] = gain;
+            state.params[15] = 1.0;
+            let params = state.params.clone();
+            let mut module =
+                WavetableModule::new(Arc::new(ModuleControl::new(&state)));
+            module.configure(48_000.0, 128).expect("configure");
+            let mut peak = process_block(&mut module, &params, &note_on(velocity), 64);
+            for _ in 0..63 {
+                peak = peak.max(process_block(&mut module, &params, &silence, 64));
+            }
+            peak
+        };
+        let full_velocity = render_peak(1.0, 1.0, 0.833_333_3);
+        let soft_velocity = render_peak(0.25, 1.0, 0.833_333_3);
+        assert!(full_velocity > 0.005);
+        assert!(
+            (soft_velocity / full_velocity - 0.25).abs() < 0.02,
+            "velocity 0.25 at 100 % sensitivity should scale amplitude by 0.25: {} / {}",
+            soft_velocity,
+            full_velocity
+        );
+        let flat_velocity = render_peak(0.25, 0.0, 0.833_333_3);
+        assert!(
+            (flat_velocity / full_velocity - 1.0).abs() < 0.02,
+            "0 % velocity sensitivity must ignore velocity"
+        );
+        let half_gain = render_peak(1.0, 1.0, 0.75); // -6 dB
+        assert!(
+            (half_gain / full_velocity - 0.5).abs() < 0.03,
+            "-6 dB amp gain should halve amplitude: {} / {}",
+            half_gain,
+            full_velocity
+        );
     }
 }

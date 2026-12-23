@@ -2164,7 +2164,7 @@ pub(crate) fn module_node_size(kind: ModuleKind) -> (f32, f32) {
         ModuleKind::MidiSplitter => (400.0, 360.0),
         ModuleKind::MidiTransposeVelocity => (300.0, 238.0),
         ModuleKind::Arp => (584.0, 236.0),
-        ModuleKind::Wavetable => (360.0, 550.0),
+        ModuleKind::Wavetable => (360.0, 800.0),
     }
 }
 
