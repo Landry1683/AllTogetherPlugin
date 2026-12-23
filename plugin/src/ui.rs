@@ -11180,18 +11180,13 @@ fn build_macro_matrix_rows(
 ) -> Vec<MacroMatrixRow> {
     struct Candidate {
         assignment_index: usize,
-        assignment_id: MacroAssignmentId,
         macro_id: MacroId,
         macro_order: usize,
         macro_name: String,
-        macro_name_lower: String,
         node_id: NodeId,
         node_order: usize,
         node_name: String,
-        node_name_lower: String,
         node_exists: bool,
-        parameter: ParamId,
-        param_title_lower: String,
     }
 
     let needle = search.trim().to_lowercase();
@@ -11266,49 +11261,36 @@ fn build_macro_matrix_rows(
         }
         candidates.push(Candidate {
             assignment_index,
-            assignment_id: assignment.id,
             macro_id: assignment.macro_id,
             macro_order: macro_order
                 .get(&assignment.macro_id)
                 .copied()
                 .unwrap_or(usize::MAX),
-            macro_name_lower: macro_name.to_lowercase(),
             macro_name,
             node_id: assignment.node,
             node_order: node_order.get(&assignment.node).copied().unwrap_or(usize::MAX),
-            node_name_lower: node.map(|node| node.name.to_lowercase()).unwrap_or_default(),
             node_name,
             node_exists: node.is_some(),
-            parameter: assignment.parameter,
-            param_title_lower: param_title.to_lowercase(),
         });
     }
 
+    // Inside each group, keep the creation order of the assignments (their position in
+    // `graph.macro_assignments`). Sorting rows by target name/parameter made them jump around
+    // whenever a source or target was edited (for instance two rows on the same LFO swapped
+    // places), so the row the user was editing moved under the pointer.
     match group {
         MacroMatrixGroup::ByMacro => {
             candidates.sort_by(|left, right| {
                 left.macro_order
                     .cmp(&right.macro_order)
-                    .then_with(|| left.macro_name_lower.cmp(&right.macro_name_lower))
-                    .then_with(|| left.macro_id.cmp(&right.macro_id))
-                    .then_with(|| left.node_name_lower.cmp(&right.node_name_lower))
-                    .then_with(|| left.node_id.cmp(&right.node_id))
-                    .then_with(|| left.param_title_lower.cmp(&right.param_title_lower))
-                    .then_with(|| left.parameter.cmp(&right.parameter))
-                    .then_with(|| left.assignment_id.cmp(&right.assignment_id))
+                    .then_with(|| left.assignment_index.cmp(&right.assignment_index))
             });
         }
         MacroMatrixGroup::ByNode => {
             candidates.sort_by(|left, right| {
                 left.node_order
                     .cmp(&right.node_order)
-                    .then_with(|| left.node_name_lower.cmp(&right.node_name_lower))
-                    .then_with(|| left.node_id.cmp(&right.node_id))
-                    .then_with(|| left.param_title_lower.cmp(&right.param_title_lower))
-                    .then_with(|| left.parameter.cmp(&right.parameter))
-                    .then_with(|| left.macro_order.cmp(&right.macro_order))
-                    .then_with(|| left.macro_name_lower.cmp(&right.macro_name_lower))
-                    .then_with(|| left.assignment_id.cmp(&right.assignment_id))
+                    .then_with(|| left.assignment_index.cmp(&right.assignment_index))
             });
         }
     }
@@ -11389,8 +11371,31 @@ fn default_assignment_target(graph: &GraphInfo) -> Option<(MacroId, NodeId, Para
     if sources.is_empty() {
         return None;
     }
-    // Fast path: keep adding to the first source (macro or modulator) that still has room (up to
-    // `MAX_ASSIGNMENTS_PER_MACRO`) and an unassigned parameter.
+    // First pass: keep adding to the first source (macro or modulator) that still has room (up to
+    // `MAX_ASSIGNMENTS_PER_MACRO`) and pick a target parameter not yet used by ANY source. This
+    // avoids creating a second row on the same parameter that would reject a later source change
+    // ("already exists") when the user switches the new row to a source already driving it.
+    for source in &sources {
+        if macro_assignment_count(graph, source.id) >= MAX_ASSIGNMENTS_PER_MACRO {
+            continue;
+        }
+        for node in &graph.nodes {
+            if !matches!(node.kind, NodeKind::Plugin | NodeKind::Module) {
+                continue;
+            }
+            for param in node.parameters.iter() {
+                let already_targeted = graph
+                    .macro_assignments
+                    .iter()
+                    .any(|assignment| assignment.node == node.id && assignment.parameter == param.id);
+                if !already_targeted {
+                    return Some((source.id, node.id, param.id));
+                }
+            }
+        }
+    }
+    // Second pass: every target parameter is already driven by some source, so allow sharing a
+    // target (contributions sum, Σ) with the first source that does not already target it.
     for source in &sources {
         let assigned: Vec<(NodeId, ParamId)> = graph
             .macro_assignments
@@ -23125,6 +23130,125 @@ mod tests {
                 && clip.max.x <= canvas.max.x + 0.01
                 && clip.max.y <= canvas.max.y + 0.01,
             "module widget clip rect {clip:?} escapes the canvas {canvas:?}"
+        );
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn adding_second_lfo_row_keeps_first_assignment_and_row_order() {
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        shared.request_add_module_at(ModuleKind::Filter, Some((320.0, 40.0)));
+        let _ = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.module_kind == Some(ModuleKind::Filter))
+        });
+        shared.request_add_module_at(ModuleKind::Lfo, Some((40.0, 40.0)));
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.module_kind == Some(ModuleKind::Lfo))
+        });
+        let lfo_id = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Lfo))
+            .expect("LFO node")
+            .id;
+        let lfo_source = modulator_source_id(lfo_id);
+
+        // Row 1: Add Row creates a Macro 1 assignment, then the user picks the LFO source.
+        let (macro_id, node, parameter) = default_assignment_target(&graph).expect("first target");
+        shared.request_add_macro_assignment(macro_id, node, parameter);
+        let graph = wait_for_graph(&shared, |graph| graph.macro_assignments.len() == 1);
+        let first_id = graph.macro_assignments[0].id;
+        let mut first = graph.macro_assignments[0].clone();
+        first.macro_id = lfo_source;
+        shared.request_update_macro_assignment(first);
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .macro_assignments
+                .first()
+                .is_some_and(|assignment| assignment.macro_id == lfo_source)
+        });
+        let first_target = (graph.macro_assignments[0].node, graph.macro_assignments[0].parameter);
+        let _ = shared.status().error;
+
+        // Row 2: Add Row must not reuse a parameter already driven by the LFO, otherwise picking
+        // LFO on the new row would be rejected as a duplicate.
+        let (macro_id, node, parameter) =
+            default_assignment_target(&graph).expect("second free target");
+        assert_ne!(
+            (node, parameter),
+            first_target,
+            "Add Row should prefer a parameter not already targeted by any source"
+        );
+        shared.request_add_macro_assignment(macro_id, node, parameter);
+        let graph = wait_for_graph(&shared, |graph| graph.macro_assignments.len() == 2);
+        let second_id = graph
+            .macro_assignments
+            .iter()
+            .find(|assignment| assignment.id != first_id)
+            .expect("second assignment")
+            .id;
+        let mut second = graph
+            .macro_assignments
+            .iter()
+            .find(|assignment| assignment.id == second_id)
+            .cloned()
+            .expect("second assignment");
+        second.macro_id = lfo_source;
+        shared.request_update_macro_assignment(second);
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .macro_assignments
+                .iter()
+                .filter(|assignment| assignment.macro_id == lfo_source)
+                .count()
+                == 2
+        });
+        let first = graph
+            .macro_assignments
+            .iter()
+            .find(|assignment| assignment.id == first_id)
+            .expect("first LFO assignment kept");
+        let second = graph
+            .macro_assignments
+            .iter()
+            .find(|assignment| assignment.id == second_id)
+            .expect("second LFO assignment created");
+        assert_eq!(
+            (first.node, first.parameter),
+            first_target,
+            "the first LFO assignment must keep its target parameter"
+        );
+        assert_ne!(
+            (first.node, first.parameter),
+            (second.node, second.parameter),
+            "the two LFO rows must target different parameters"
+        );
+
+        // Rows stay in creation order within the LFO group even when the second target sorts
+        // alphabetically before the first one (previously the rows swapped places).
+        let rows = build_macro_matrix_rows(&graph, "", MacroMatrixGroup::ByMacro);
+        let order: Vec<usize> = rows
+            .iter()
+            .filter_map(|row| match row {
+                MacroMatrixRow::Assignment(index) => Some(*index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, vec![0, 1], "rows must keep their creation order");
+        assert_eq!(
+            rows[0],
+            MacroMatrixRow::Header("Source — LFO".to_string())
         );
         slot.deactivate();
         drop(slot);
