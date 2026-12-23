@@ -10063,6 +10063,9 @@ fn learn_assignment(
     node_id: NodeId,
     parameter: ParamId,
 ) {
+    if !state.learn_mode {
+        return;
+    }
     let Some(source) = find_source_view(graph, macro_id) else {
         return;
     };
@@ -10095,6 +10098,10 @@ fn learn_assignment(
     }
     state.learn_last_sent = Some(target);
     shared.request_add_macro_assignment(macro_id, node_id, parameter);
+    // Learn is one-shot: a successful assignment immediately disarms the mode. The armed source
+    // is kept so re-enabling Learn later reuses the same macro/modulator.
+    state.learn_mode = false;
+    state.learn_last_sent = None;
     state.learn_status = Some((tr("Learned: ", "Appris : ").to_string() + &label, Instant::now()));
 }
 
@@ -10917,9 +10924,12 @@ fn draw_macro_strip(
         state.learn_mode = !state.learn_mode;
         state.learn_last_sent = None;
         if state.learn_mode {
-            let still_exists = state
-                .learn_macro
-                .is_some_and(|id| macros.iter().any(|definition| definition.id == id));
+            let still_exists = state.learn_macro.is_some_and(|id| {
+                status
+                    .graph
+                    .as_ref()
+                    .is_some_and(|graph| find_source_view(graph, id).is_some())
+            });
             if !still_exists {
                 state.learn_macro = status
                     .graph
@@ -19314,9 +19324,15 @@ mod tests {
         assert_eq!(graph.macro_assignments[0].macro_id, 1);
         assert_eq!(graph.macro_assignments[0].node, gain_node.id);
         assert_eq!(graph.macro_assignments[0].parameter, gain_param.id);
+        assert!(
+            !state.learn_mode,
+            "Learn must switch off after assigning a parameter"
+        );
+        assert_eq!(state.learn_macro, Some(1));
 
         // Clicking a parameter row in the browser while learn mode is armed on another macro also
         // creates the assignment.
+        state.learn_mode = true;
         state.learn_macro = Some(2);
         state.learn_last_sent = None;
         headless_ui_frame(&ctx, &mut state, &shared, &params, &host_params, &pending, Vec::new(), 0.20);
@@ -19341,6 +19357,10 @@ mod tests {
             .any(|assignment| assignment.macro_id == 2
                 && assignment.node == gain_node.id
                 && assignment.parameter == gain_param.id));
+        assert!(
+            !state.learn_mode,
+            "Learn must switch off again after the second assignment"
+        );
 
         // Collapse button reduces the browser to a rail; the expand button brings it back.
         headless_ui_frame(&ctx, &mut state, &shared, &params, &host_params, &pending, Vec::new(), 0.30);
@@ -20183,8 +20203,14 @@ mod tests {
             .learn_status
             .as_ref()
             .is_some_and(|(message, _)| message.contains("Learned")));
+        assert!(
+            !state.learn_mode,
+            "Learn must switch off after a hosted parameter assignment"
+        );
 
         // Touching the same parameter again with the same armed macro does not duplicate the row.
+        state.learn_mode = true;
+        state.learn_last_sent = None;
         state.hosted_edit_log.record(gain_node.id, gain_param.id);
         headless_ui_frame(&ctx, &mut state, &shared, &params, &host_params, &pending, Vec::new(), 0.10);
         assert_eq!(shared.status().graph.unwrap().macro_assignments.len(), 1);
@@ -20192,6 +20218,10 @@ mod tests {
             .learn_status
             .as_ref()
             .is_some_and(|(message, _)| message.contains("Already assigned")));
+        assert!(
+            state.learn_mode,
+            "a rejected assignment must keep Learn armed"
+        );
 
         // Arming another macro and touching the parameter again adds a second assignment.
         state.learn_macro = Some(2);
@@ -20205,6 +20235,7 @@ mod tests {
                 && assignment.node == gain_node.id
                 && assignment.parameter == gain_param.id));
         assert_eq!(graph.macros[1].assignment_count, 1);
+        assert!(!state.learn_mode);
         slot.deactivate();
         drop(slot);
     }
@@ -21756,6 +21787,11 @@ mod tests {
             .learn_status
             .as_ref()
             .is_some_and(|(message, _)| message.contains("Learned")));
+        assert!(
+            !state.learn_mode,
+            "Learn must switch off after assigning a modulator"
+        );
+        assert_eq!(state.learn_macro, Some(source_id));
         slot.deactivate();
         drop(slot);
     }

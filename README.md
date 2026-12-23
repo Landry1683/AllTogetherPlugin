@@ -245,7 +245,8 @@ in a CLAP DAW (REAPER, Bitwig, etc.).
 - Learn mode (`L`) creates an assignment by clicking a macro then touching a plugin parameter (the
   hosted plugin's interface, the parameter browser on the right, or a parameter in its own
   interface): all automatable parameters exposed by the plugin are recognized, not just the first
-  32.
+  32. Learn mode is one-shot: after a successful assignment it switches itself off automatically,
+  while keeping the last armed source for the next Learn activation.
 - A **parameter browser** on the right (collapsible to a narrow bar, adjustable width) lists the
   automatable parameters exposed by the **node selected in the graph** (click a node in the canvas
   to change the list; MIDI CC, hidden, read-only, bypass or non-automatable parameters are
@@ -373,7 +374,8 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
     fixed-size arrays).
 - **Matrix**: the "Source" column lists macros, modulators (LFO, envelopes, step sequencer, Audio
   Sidechain) and the 128 sources `MIDI CC 0` to `MIDI CC 127`; learn mode lets you arm a macro or
-  modulator (selector in the parameter browser or click on a macro) then touch a target parameter.
+  modulator (selector in the parameter browser or click on a macro) then touch a target parameter,
+  and switches itself off once the assignment succeeds.
 - **Uniform gray background**: all built-in modules use the global theme gray (`PANEL_BG`) instead
   of the black well, with light gray display areas (`CONTROL_BG`).
 - **Assignment visualization in the graph**: a module parameter assigned to a macro or modulator
