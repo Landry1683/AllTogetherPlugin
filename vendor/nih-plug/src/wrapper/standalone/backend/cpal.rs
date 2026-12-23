@@ -54,7 +54,8 @@ enum BackendEvent {
 
 /// Commands/messages handled by the dedicated MIDI output worker thread.
 enum MidiOutputMessage<P: Plugin> {
-    SetConnection(Option<MidiOutputConnection>),
+    /// Replaces the set of open MIDI output connections (one per selected hardware port).
+    SetConnections(Vec<MidiOutputConnection>),
     Event(PluginNoteEvent<P>),
 }
 
@@ -274,9 +275,11 @@ impl<P: Plugin> Backend<P> for CpalMidir {
             .spawn(move || midi_output_worker::<P>(midi_out_rx))
             .ok();
 
-        let mut midi_input_connection: Option<MidiInputConnection<()>> = None;
-        let mut midi_input_active: Option<String> = None;
-        let mut midi_output_active: Option<String> = None;
+        // Several MIDI input ports can be opened simultaneously; their events are merged into
+        // the same lock-free queue consumed by the audio callback.
+        let mut midi_input_connections: Vec<MidiInputConnection<()>> = Vec::new();
+        let mut midi_input_requested: Vec<String> = Vec::new();
+        let mut midi_output_requested: Vec<String> = Vec::new();
 
         let mut active_audio: Option<ActiveStream> = None;
         let mut last_good = self.controller.current_active();
@@ -355,37 +358,36 @@ impl<P: Plugin> Backend<P> for CpalMidir {
 
             // MIDI changes do not require rebuilding the audio stream: update them independently.
             let mut midi_notice: Option<String> = None;
-            if settings.midi_input != midi_input_active {
-                midi_input_connection = None;
-                midi_input_active = None;
-                if let Some(name) = &settings.midi_input {
+            let wanted_inputs = standalone_control::normalize_port_list(settings.midi_inputs.clone());
+            if wanted_inputs != midi_input_requested {
+                midi_input_requested = wanted_inputs.clone();
+                midi_input_connections.clear();
+                let mut notices = Vec::new();
+                for name in &wanted_inputs {
                     match open_midi_input::<P>(name, midi_in_tx.clone()) {
-                        Ok(connection) => {
-                            midi_input_connection = Some(connection);
-                            midi_input_active = Some(name.clone());
-                        }
-                        Err(error) => midi_notice = Some(error),
+                        Ok(connection) => midi_input_connections.push(connection),
+                        Err(error) => notices.push(error),
                     }
+                }
+                if !notices.is_empty() {
+                    midi_notice = Some(notices.join("; "));
                 }
             }
-            if settings.midi_output != midi_output_active {
-                let mut connection = None;
-                let mut active = None;
-                if let Some(name) = &settings.midi_output {
+            let wanted_outputs = standalone_control::normalize_port_list(settings.midi_outputs.clone());
+            if wanted_outputs != midi_output_requested {
+                midi_output_requested = wanted_outputs.clone();
+                let mut connections = Vec::new();
+                let mut notices = Vec::new();
+                for name in &wanted_outputs {
                     match open_midi_output(name) {
-                        Ok(new_connection) => {
-                            connection = Some(new_connection);
-                            active = Some(name.clone());
-                        }
-                        Err(error) => {
-                            if midi_notice.is_none() {
-                                midi_notice = Some(error);
-                            }
-                        }
+                        Ok(connection) => connections.push(connection),
+                        Err(error) => notices.push(error),
                     }
                 }
-                midi_output_active = active;
-                let _ = midi_out_tx.send(MidiOutputMessage::SetConnection(connection));
+                if !notices.is_empty() && midi_notice.is_none() {
+                    midi_notice = Some(notices.join("; "));
+                }
+                let _ = midi_out_tx.send(MidiOutputMessage::SetConnections(connections));
             }
 
             let audio_changed = active_audio
@@ -514,7 +516,7 @@ impl<P: Plugin> Backend<P> for CpalMidir {
         }
 
         drop(active_audio);
-        drop(midi_input_connection);
+        drop(midi_input_connections);
         drop(midi_out_tx);
         if let Some(thread) = midi_out_thread {
             let _ = thread.join();
@@ -569,10 +571,12 @@ impl CpalMidir {
                 sample_rate: sanitize_sample_rate(config.sample_rate),
                 bit_depth: BitDepth::default(),
                 buffer_size: sanitize_buffer_size(config.period_size),
-                midi_input: config.midi_input.clone(),
-                midi_output: config.midi_output.clone(),
+                midi_inputs: config.midi_input.clone().into_iter().collect(),
+                midi_outputs: config.midi_output.clone().into_iter().collect(),
             }
         });
+        initial.midi_inputs = standalone_control::normalize_port_list(initial.midi_inputs);
+        initial.midi_outputs = standalone_control::normalize_port_list(initial.midi_outputs);
         // Explicit `--backend wasapi|asio|alsa` on the command line overrides the persisted
         // engine for this launch so the CLI remains predictable.
         if let Some(engine) = explicit_cli_engine(&config.backend) {
@@ -730,10 +734,11 @@ fn open_midi_input<P: Plugin>(
         .find(|port| backend.port_name(port).ok().as_deref() == Some(name))
         .cloned()
         .ok_or_else(|| format!("MIDI input device '{name}' not found"))?;
+    let client_name = format!("AllTogetherPlugin input ({name})");
     backend
         .connect(
             &port,
-            "AllTogetherPlugin input",
+            &client_name,
             move |_timing, midi_data, _| {
                 if let Ok(event) = NoteEvent::from_midi(0, midi_data) {
                     let _ = sender.try_send(event);
@@ -759,30 +764,40 @@ fn open_midi_output(name: &str) -> Result<MidiOutputConnection, String> {
 }
 
 fn midi_output_worker<P: Plugin>(receiver: Receiver<MidiOutputMessage<P>>) {
-    let mut connection: Option<MidiOutputConnection> = None;
+    let mut connections: Vec<MidiOutputConnection> = Vec::new();
     while let Ok(message) = receiver.recv() {
         match message {
-            MidiOutputMessage::SetConnection(new_connection) => {
-                connection = new_connection;
+            MidiOutputMessage::SetConnections(new_connections) => {
+                connections = new_connections;
             }
             MidiOutputMessage::Event(event) => {
-                let Some(connection) = &mut connection else {
+                if connections.is_empty() {
+                    continue;
+                }
+                let Some(midi) = event.as_midi() else {
                     continue;
                 };
-                match event.as_midi() {
-                    Some(MidiResult::Basic(midi_data)) => {
-                        if let Err(error) = connection.send(&midi_data) {
-                            nih_error!("Could not send MIDI event: {error}");
+                let mut index = 0;
+                while index < connections.len() {
+                    let send_result = match &midi {
+                        MidiResult::Basic(midi_data) => connections[index]
+                            .send(midi_data)
+                            .map_err(|error| format!("Could not send MIDI event: {error}")),
+                        MidiResult::SysEx(padded_sysex_buffer, length) => {
+                            let padded_sysex_buffer = padded_sysex_buffer.borrow();
+                            let length = (*length).min(padded_sysex_buffer.len());
+                            connections[index]
+                                .send(&padded_sysex_buffer[..length])
+                                .map_err(|error| format!("Could not send MIDI event: {error}"))
+                        }
+                    };
+                    match send_result {
+                        Ok(()) => index += 1,
+                        Err(error) => {
+                            nih_error!("{error}");
+                            connections.swap_remove(index);
                         }
                     }
-                    Some(MidiResult::SysEx(padded_sysex_buffer, length)) => {
-                        let padded_sysex_buffer = padded_sysex_buffer.borrow();
-                        let length = length.min(padded_sysex_buffer.len());
-                        if let Err(error) = connection.send(&padded_sysex_buffer[..length]) {
-                            nih_error!("Could not send MIDI event: {error}");
-                        }
-                    }
-                    None => {}
                 }
             }
         }
@@ -1407,7 +1422,14 @@ fn choose_asio_buffer_size(requested: u32, range: &asio_sys::BufferSizeRange) ->
     let max = range.max.max(range.min).max(1) as u32;
     let within = |size: u32| size >= min && size <= max;
     match range.preferred {
-        BufferPreference::Only(preferred) => preferred.max(1),
+        BufferPreference::Only(preferred) => {
+            // asio-sys maps ASIO granularity -1 to `Only`, but the ASIO SDK defines -1 as
+            // "sizes starting from minSize, increased in powers of two up to maxSize". Honour
+            // the requested power-of-two size instead of always falling back to preferred 512.
+            standalone_control::choose_power_of_two_buffer_size(
+                requested, min, max, preferred,
+            )
+        }
         BufferPreference::Preferred(preferred) => {
             if within(requested) {
                 requested

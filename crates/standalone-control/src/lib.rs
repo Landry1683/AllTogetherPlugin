@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// Audio output API used by the standalone engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -81,8 +81,7 @@ pub const SAMPLE_RATES: &[u32] = &[44_100, 48_000, 88_200, 96_000, 176_400, 192_
 pub const BUFFER_SIZES: &[u32] = &[64, 128, 256, 512, 1024, 2048];
 
 /// Complete standalone audio/MIDI configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StandaloneAudioSettings {
     pub engine: AudioEngine,
     /// `None` selects the system default output device.
@@ -90,10 +89,114 @@ pub struct StandaloneAudioSettings {
     pub sample_rate: u32,
     pub bit_depth: BitDepth,
     pub buffer_size: u32,
-    /// `None` means no MIDI input is connected.
-    pub midi_input: Option<String>,
-    /// `None` means no MIDI output is opened.
-    pub midi_output: Option<String>,
+    /// Selected MIDI input ports. Every listed device is opened simultaneously.
+    pub midi_inputs: Vec<String>,
+    /// Selected MIDI output ports. MIDI output is sent to every listed device.
+    pub midi_outputs: Vec<String>,
+}
+
+/// Older settings files stored a single `midi_input` / `midi_output` string. The custom
+/// deserializer below migrates them to the multi-device vectors.
+#[derive(Deserialize)]
+#[serde(default)]
+struct StandaloneAudioSettingsWire {
+    engine: AudioEngine,
+    output_device: Option<String>,
+    sample_rate: u32,
+    bit_depth: BitDepth,
+    buffer_size: u32,
+    midi_input: Option<String>,
+    midi_inputs: Option<Vec<String>>,
+    midi_output: Option<String>,
+    midi_outputs: Option<Vec<String>>,
+}
+
+impl Default for StandaloneAudioSettingsWire {
+    fn default() -> Self {
+        let defaults = StandaloneAudioSettings::default();
+        Self {
+            engine: defaults.engine,
+            output_device: defaults.output_device,
+            sample_rate: defaults.sample_rate,
+            bit_depth: defaults.bit_depth,
+            buffer_size: defaults.buffer_size,
+            midi_input: None,
+            midi_inputs: None,
+            midi_output: None,
+            midi_outputs: None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for StandaloneAudioSettings {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = StandaloneAudioSettingsWire::deserialize(deserializer)?;
+        let midi_inputs = match wire.midi_inputs {
+            Some(inputs) if !inputs.is_empty() => inputs,
+            _ => wire.midi_input.into_iter().collect(),
+        };
+        let midi_outputs = match wire.midi_outputs {
+            Some(outputs) if !outputs.is_empty() => outputs,
+            _ => wire.midi_output.into_iter().collect(),
+        };
+        Ok(Self {
+            engine: wire.engine,
+            output_device: wire.output_device,
+            sample_rate: wire.sample_rate,
+            bit_depth: wire.bit_depth,
+            buffer_size: wire.buffer_size,
+            midi_inputs: normalize_port_list(midi_inputs),
+            midi_outputs: normalize_port_list(midi_outputs),
+        })
+    }
+}
+
+/// Removes duplicates while preserving the selection order.
+pub fn normalize_port_list(ports: Vec<String>) -> Vec<String> {
+    let mut normalized = Vec::with_capacity(ports.len());
+    for port in ports {
+        if !normalized.contains(&port) {
+            normalized.push(port);
+        }
+    }
+    normalized
+}
+
+/// ASIO SDK rule for `granularity == -1` (mapped to `BufferPreference::Only` by asio-sys):
+/// valid buffer sizes start at `min` and double up to `max`. Returns `requested` when it is one
+/// of those sizes, otherwise the closest valid size, falling back to `fallback` if the range is
+/// unusable. This keeps e.g. 128/256/1024 instead of resetting every driver to its preferred 512.
+pub fn choose_power_of_two_buffer_size(
+    requested: u32,
+    min: u32,
+    max: u32,
+    fallback: u32,
+) -> u32 {
+    let min = min.max(1);
+    let max = max.max(min);
+    let mut best: Option<u32> = None;
+    let mut best_distance = u32::MAX;
+    let mut size = min;
+    loop {
+        if size >= min && size <= max {
+            let distance = requested.abs_diff(size);
+            if distance == 0 {
+                return size;
+            }
+            if distance < best_distance {
+                best_distance = distance;
+                best = Some(size);
+            }
+        }
+        if size > max / 2 {
+            break;
+        }
+        size = size.saturating_mul(2);
+    }
+    best.unwrap_or_else(|| fallback.max(1))
 }
 
 impl Default for StandaloneAudioSettings {
@@ -104,8 +207,8 @@ impl Default for StandaloneAudioSettings {
             sample_rate: 48_000,
             bit_depth: BitDepth::default(),
             buffer_size: 512,
-            midi_input: None,
-            midi_output: None,
+            midi_inputs: Vec::new(),
+            midi_outputs: Vec::new(),
         }
     }
 }
@@ -261,8 +364,8 @@ mod tests {
             sample_rate: 96_000,
             bit_depth: BitDepth::TwentyFour,
             buffer_size: 256,
-            midi_input: Some("Keyboard".to_string()),
-            midi_output: None,
+            midi_inputs: vec!["Keyboard".to_string(), "MPD218".to_string()],
+            midi_outputs: vec!["IAC Bus".to_string()],
         };
         let json = serde_json::to_string(&settings).unwrap();
         let restored: StandaloneAudioSettings = serde_json::from_str(&json).unwrap();
@@ -274,6 +377,42 @@ mod tests {
         assert_eq!(partial.sample_rate, 44_100);
         assert_eq!(partial.bit_depth, BitDepth::default());
         assert_eq!(partial.buffer_size, StandaloneAudioSettings::default().buffer_size);
+        assert!(partial.midi_inputs.is_empty());
+        assert!(partial.midi_outputs.is_empty());
+
+        // Legacy single-device fields migrate to the multi-device lists.
+        let legacy: StandaloneAudioSettings = serde_json::from_str(
+            r#"{"midi_input":"MPD218","midi_output":"LoopBe1"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.midi_inputs, vec!["MPD218"]);
+        assert_eq!(legacy.midi_outputs, vec!["LoopBe1"]);
+
+        // Duplicate selections are collapsed on load.
+        let duplicates: StandaloneAudioSettings = serde_json::from_str(
+            r#"{"midi_inputs":["A","B","A"]}"#,
+        )
+        .unwrap();
+        assert_eq!(duplicates.midi_inputs, vec!["A", "B"]);
+    }
+
+    #[test]
+    fn asio_power_of_two_buffer_sizes_are_honoured() {
+        // Typical driver range: min=16, max=2048, preferred=512, granularity=-1.
+        for size in [64, 128, 256, 512, 1024, 2048] {
+            assert_eq!(choose_power_of_two_buffer_size(size, 16, 2048, 512), size);
+        }
+        // min=64 still accepts 64..2048.
+        for size in [64, 128, 256, 1024, 2048] {
+            assert_eq!(choose_power_of_two_buffer_size(size, 64, 2048, 512), size);
+        }
+        // Below the minimum falls back to the minimum power-of-two size.
+        assert_eq!(choose_power_of_two_buffer_size(32, 64, 2048, 512), 64);
+        // Non power-of-two requests round to the nearest valid size.
+        assert_eq!(choose_power_of_two_buffer_size(300, 64, 2048, 512), 256);
+        assert_eq!(choose_power_of_two_buffer_size(400, 64, 2048, 512), 512);
+        // Degenerate range still returns a safe value.
+        assert_eq!(choose_power_of_two_buffer_size(128, 0, 0, 512), 1);
     }
 
     #[test]

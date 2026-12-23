@@ -108,11 +108,15 @@ in a CLAP DAW (REAPER, Bitwig, etc.).
     - the **bit depth**: 16-bit, 24-bit or 32-bit float. WASAPI uses shared mode with Windows'
       format conversion; ASIO uses the driver's native sample type and applies the selected
       resolution to the output samples;
-    - the **buffer size** in samples (64 to 2048, with the latency in ms displayed; the value is
-      clamped to the ASIO driver's supported range, for example 480 for the Steinberg built-in ASIO
+    - the **buffer size** in samples (64 to 2048, with the latency in ms displayed; the chosen value
+      is kept on the next launch and passed to the ASIO driver, including drivers reporting
+      power-of-two granularity `-1` instead of always reverting to their preferred 512 samples; it is
+      clamped to the driver's supported range, for example 480 for the Steinberg built-in ASIO
       driver or 960 for the Generic Low Latency ASIO driver);
-    - the **MIDI input** and **MIDI output** ports (Windows winmm and Linux ALSA ports through
-      midir), chosen from the devices currently present.
+    - the **MIDI inputs** and **MIDI outputs** ports (Windows winmm and Linux ALSA ports through
+      midir), shown as checkboxes: **several devices can be enabled at once**. All enabled inputs
+      are merged live into the same MIDI stream/control-change state, and outgoing MIDI is sent to
+      every enabled output. Older single-device settings files are migrated automatically.
     Changes are applied with **Apply** without restarting the application (the audio stream is
     rebuilt after the plugin has been reinitialized for the new sample rate); **Refresh devices**
     re-enumerates output and MIDI devices and **Defaults** restores the default configuration. If
@@ -438,12 +442,16 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
   Filter response display also animates with the modulated cutoff/resonance/character settings; the
   tooltip shows the source(s) ("Assigned to: …"). Every Matrix assignment is also drawn in the
   graph as a **purple modulation cable** using macro palette **Color 5** (`#9b5cff`) at **40 %
-  opacity**. **Source and target connectors are always visible**, even without any assignment:
+  opacity** for macros and modulators; **MIDI CC assignments are drawn as green cables** starting
+  from a dedicated **green connector on the right side of the `Input` node** (`Audio + MIDI from
+  DAW`). **Source and target connectors are always visible**, even without any assignment:
   each macro knob has a purple source connector on its right side, each modulator module has a
-  source connector on its right side, and every targetable plugin/module node has a target
-  connector on its **left side** (MIDI CC sources hang off the canvas left edge). Modulation
-  cables can be **created directly in the graph by dragging from a source connector to a target
-  connector** (or the reverse direction, including from a canvas target back to a macro knob).
+  source connector on its right side, the `Input` node has its green MIDI CC source connector on
+  its right side, and every targetable plugin/module node has a target connector on its **left
+  side**. Modulation cables can be **created directly in the graph by dragging from a source
+  connector to a target connector** (or the reverse direction, including from a canvas target
+  back to a macro knob or the green `Input` MIDI CC connector, which starts a draft assignment on
+  CC 1 — modulation wheel — by default).
   Dropping on a new source/node pair creates a draft assignment and opens the same dialog as
   right-clicking a modulation cable, where the target parameter and settings are chosen; rows
   sharing a source and target node are merged on one cable. **Right-clicking a cable** opens the

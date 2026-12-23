@@ -73,6 +73,10 @@ const MIDI_CC_COLOR: Color32 = Color32::from_rgb(112, 224, 164);
 /// Matrix assignments are drawn in the graph as Color 5 (electric purple) cables at 40% opacity.
 const MODULATION_CABLE_RGB: [u8; 3] = MACRO_COLOR_PALETTE[4];
 const MODULATION_CABLE_ALPHA: u8 = 102;
+/// MIDI CC assignments are drawn as green cables from the Input node's green connector.
+const MIDI_CC_CABLE_ALPHA: u8 = 153;
+/// Controller used when a drag starts from the Input node's green MIDI CC connector (mod wheel).
+const MIDI_CC_CONNECTOR_CONTROLLER: u8 = 1;
 
 fn modulation_cable_color() -> Color32 {
     Color32::from_rgba_unmultiplied(
@@ -83,8 +87,29 @@ fn modulation_cable_color() -> Color32 {
     )
 }
 
+fn midi_cc_cable_color() -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        MIDI_CC_COLOR.r(),
+        MIDI_CC_COLOR.g(),
+        MIDI_CC_COLOR.b(),
+        MIDI_CC_CABLE_ALPHA,
+    )
+}
+
+fn modulation_cable_color_for_source(source: MacroId) -> Color32 {
+    if midi_cc_source_controller(source).is_some() {
+        midi_cc_cable_color()
+    } else {
+        modulation_cable_color()
+    }
+}
+
 fn modulation_connector_color() -> Color32 {
     macro_color(MODULATION_CABLE_RGB)
+}
+
+fn midi_cc_connector_color() -> Color32 {
+    MIDI_CC_COLOR
 }
 
 fn modulation_cable_preview_color() -> Color32 {
@@ -94,6 +119,23 @@ fn modulation_cable_preview_color() -> Color32 {
         MODULATION_CABLE_RGB[2],
         170,
     )
+}
+
+fn midi_cc_cable_preview_color() -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        MIDI_CC_COLOR.r(),
+        MIDI_CC_COLOR.g(),
+        MIDI_CC_COLOR.b(),
+        200,
+    )
+}
+
+fn modulation_preview_color(is_midi_cc: bool) -> Color32 {
+    if is_midi_cc {
+        midi_cc_cable_preview_color()
+    } else {
+        modulation_cable_preview_color()
+    }
 }
 
 const LANE_COLORS: [Color32; 8] = [
@@ -945,6 +987,8 @@ struct NodeLayout {
     modulation_target: bool,
     /// Matrix modulation source id when this node is a modulator module (right connector).
     modulation_source: Option<MacroId>,
+    /// True on the Input node: carries the green connector used as the source of MIDI CC cables.
+    midi_cc_source: bool,
 }
 
 /// Identifies one modulation cable: every matrix row sharing a source and target node is grouped
@@ -2594,6 +2638,7 @@ fn build_layouts(canvas: &CanvasState, graph: &GraphInfo) -> Vec<NodeLayout> {
                 } else {
                     None
                 },
+                midi_cc_source: node.kind == NodeKind::Input,
             }
         })
         .collect()
@@ -2622,8 +2667,19 @@ fn modulation_source_anchor(
             false,
         ));
     }
-    if let Some(controller) = midi_cc_source_controller(source_id) {
-        // Incoming MIDI CC sources have no graph node: anchor them along the left edge.
+    if midi_cc_source_controller(source_id).is_some() {
+        // Incoming MIDI CC cables all start at the green connector on the Input node.
+        if let Some(input_layout) = layouts.iter().find(|layout| layout.midi_cc_source) {
+            return Some((
+                to_screen(
+                    origin,
+                    view,
+                    modulation_source_connector_center(input_layout.rect),
+                ),
+                false,
+            ));
+        }
+        let controller = midi_cc_source_controller(source_id).unwrap_or(0);
         let y = (canvas_rect.min.y + 24.0 + (controller as f32 % 12.0) * 14.0)
             .min(canvas_rect.max.y - 12.0);
         return Some((pos2(canvas_rect.min.x + 6.0, y), false));
@@ -2745,6 +2801,16 @@ fn modulation_source_at_pointer(
 ) -> Option<MacroId> {
     let radius = (14.0 * view.zoom).clamp(12.0, 20.0);
     if let Some(source) = layouts.iter().rev().find_map(|layout| {
+        if layout.midi_cc_source {
+            let center = to_screen(
+                origin,
+                view,
+                modulation_source_connector_center(layout.rect),
+            );
+            if pointer.distance(center) <= radius {
+                return Some(midi_cc_source_id(MIDI_CC_CONNECTOR_CONTROLLER));
+            }
+        }
         let source = layout.modulation_source?;
         let center = to_screen(
             origin,
@@ -3420,6 +3486,18 @@ fn hit_test_with_modulation(
             );
             if pointer.distance(center) <= connector_radius {
                 return Hit::ModulationSource { source };
+            }
+        }
+        if layout.midi_cc_source {
+            let center = to_screen(
+                origin,
+                view,
+                modulation_source_connector_center(layout.rect),
+            );
+            if pointer.distance(center) <= connector_radius {
+                return Hit::ModulationSource {
+                    source: midi_cc_source_id(MIDI_CC_CONNECTOR_CONTROLLER),
+                };
             }
         }
     }
@@ -4989,10 +5067,11 @@ fn paint_modulation_connector(
     center: Pos2,
     zoom: f32,
     highlighted: bool,
+    color: Color32,
 ) {
     let size = (10.0 * zoom).clamp(7.0, 15.0) * if highlighted { 1.2 } else { 1.0 };
     let rect = Rect::from_center_size(center, Vec2::splat(size));
-    painter.rect_filled(rect, 2.0, modulation_connector_color());
+    painter.rect_filled(rect, 2.0, color);
     painter.rect_stroke(
         rect,
         2.0,
@@ -5005,9 +5084,10 @@ fn paint_modulation_connector(
 }
 
 /// Draws the purple modulation input connector on the left side of every targetable node
-/// (plugin or module exposing parameters) and source connector on the right side of every
-/// modulator module. Both source and target connectors are always visible, even without any
-/// assignment, and are used as drag handles to create modulation cables.
+/// (plugin or module exposing parameters), source connectors on the right side of every
+/// modulator module, and the green MIDI CC source connector on the right side of the Input
+/// node. All connectors are always visible, even without any assignment, and are used as drag
+/// handles to create modulation cables.
 #[allow(clippy::too_many_arguments)]
 fn paint_modulation_connectors(
     painter: &egui::Painter,
@@ -5033,7 +5113,13 @@ fn paint_modulation_connectors(
                         && (hovered == Some(cable.key)
                             || active == Some(cable.key))
                 });
-            paint_modulation_connector(painter, center, view.zoom, highlighted);
+            paint_modulation_connector(
+                painter,
+                center,
+                view.zoom,
+                highlighted,
+                modulation_connector_color(),
+            );
         }
         if let Some(source) = layout.modulation_source {
             let center = to_screen(
@@ -5047,7 +5133,33 @@ fn paint_modulation_connectors(
                         && (hovered == Some(cable.key)
                             || active == Some(cable.key))
                 });
-            paint_modulation_connector(painter, center, view.zoom, highlighted);
+            paint_modulation_connector(
+                painter,
+                center,
+                view.zoom,
+                highlighted,
+                modulation_connector_color(),
+            );
+        }
+        if layout.midi_cc_source {
+            let center = to_screen(
+                origin,
+                view,
+                modulation_source_connector_center(layout.rect),
+            );
+            let cc_hovered = hovered_source.is_some_and(is_midi_cc_source_id);
+            let highlighted = cc_hovered
+                || cables.iter().any(|cable| {
+                    is_midi_cc_source_id(cable.key.source)
+                        && (hovered == Some(cable.key) || active == Some(cable.key))
+                });
+            paint_modulation_connector(
+                painter,
+                center,
+                view.zoom,
+                highlighted,
+                midi_cc_connector_color(),
+            );
         }
     }
 }
@@ -10302,7 +10414,7 @@ fn draw_canvas_inner(
         Some(Hit::ModulationSource { source }) => Some(source),
         _ => None,
     };
-    let mut modulation_preview: Option<(Pos2, Pos2, Pos2, Pos2)> = None;
+    let mut modulation_preview: Option<(Pos2, Pos2, Pos2, Pos2, bool)> = None;
     if let Drag::ModulationConnect { origin: drag_origin } = &state.canvas.drag {
         let drag_origin = *drag_origin;
         if let Some(pointer) = ui.input(|input| input.pointer.latest_pos()) {
@@ -10339,7 +10451,13 @@ fn draw_canvas_inner(
                             view.zoom,
                             from_vertical,
                         );
-                        modulation_preview = Some((from, c1, c2, to));
+                        modulation_preview = Some((
+                            from,
+                            c1,
+                            c2,
+                            to,
+                            is_midi_cc_source_id(source),
+                        ));
                     }
                 }
                 ModulationDragOrigin::Target(node) => {
@@ -10379,7 +10497,13 @@ fn draw_canvas_inner(
                             view.zoom,
                             from_vertical,
                         );
-                        modulation_preview = Some((from, c1, c2, to));
+                        modulation_preview = Some((
+                            from,
+                            c1,
+                            c2,
+                            to,
+                            source.is_some_and(is_midi_cc_source_id),
+                        ));
                     }
                 }
             }
@@ -10444,7 +10568,8 @@ fn draw_canvas_inner(
         );
     }
 
-    // Matrix modulation cables: purple (Color 5) at 40% opacity, painted above the cards and
+    // Matrix modulation cables: purple (Color 5) at 40% opacity for macros/modulators and green
+    // for MIDI CCs (starting from the Input node's green connector), painted above the cards and
     // below the regular audio/MIDI cables. The painter clip is extended over the macro strip so
     // macro-sourced cables visibly start at their knob.
     let modulation_clip = state
@@ -10463,18 +10588,18 @@ fn draw_canvas_inner(
             cable.c1,
             cable.c2,
             cable.to,
-            modulation_cable_color(),
+            modulation_cable_color_for_source(cable.key.source),
             width,
         );
     }
-    if let Some((p0, c1, c2, p3)) = modulation_preview {
+    if let Some((p0, c1, c2, p3, is_midi_cc)) = modulation_preview {
         paint_cubic_cable(
             &modulation_painter,
             p0,
             c1,
             c2,
             p3,
-            modulation_cable_preview_color(),
+            modulation_preview_color(is_midi_cc),
             2.4,
         );
     }
@@ -12359,6 +12484,7 @@ fn draw_macro_strip(
                                 connector_center,
                                 0.9,
                                 connector_highlighted,
+                                modulation_connector_color(),
                             );
                             if !state.show_macro_matrix && connector_response.drag_started() {
                                 state.canvas.selected_node = None;
@@ -15575,8 +15701,8 @@ fn draw_standalone_audio_settings(ui: &mut Ui, state: &mut UiState) {
     ui.strong(tr("Audio & MIDI (standalone)", "Audio et MIDI (standalone)"));
     ui.label(
         egui::RichText::new(tr(
-            "Output engine, device, sample rate, bit depth and MIDI ports of the standalone app.",
-            "Moteur de sortie, périphérique, fréquence d'échantillonnage, résolution et ports MIDI de l'application standalone.",
+            "Output engine, device, sample rate, bit depth and MIDI ports of the standalone app. Several MIDI devices can be enabled at once.",
+            "Moteur de sortie, périphérique, fréquence d'échantillonnage, résolution et ports MIDI de l'application standalone. Plusieurs périphériques MIDI peuvent être activés en même temps.",
         ))
         .small()
         .color(TEXT_DIM),
@@ -15725,76 +15851,77 @@ fn draw_standalone_audio_settings(ui: &mut Ui, state: &mut UiState) {
         );
     });
 
-    // MIDI ports.
-    ui.horizontal(|ui| {
-        ui.label(tr("MIDI input", "Entrée MIDI"));
-        let none_label = tr("None", "Aucune");
-        let selected_text = draft
-            .midi_input
-            .clone()
-            .unwrap_or_else(|| none_label.to_string());
-        egui::ComboBox::from_id_salt("standalone_midi_input")
-            .width(240.0)
-            .selected_text(selected_text)
-            .show_ui(ui, |ui| {
-                if ui
-                    .selectable_label(draft.midi_input.is_none(), none_label)
-                    .clicked()
-                {
-                    draft.midi_input = None;
+    // MIDI ports: every checked input/output device is opened simultaneously.
+    ui.horizontal_wrapped(|ui| {
+        ui.label(tr("MIDI inputs", "Entrées MIDI"));
+        if snapshot.midi_inputs.is_empty() && draft.midi_inputs.is_empty() {
+            ui.label(
+                egui::RichText::new(tr("None detected", "Aucune détectée"))
+                    .small()
+                    .color(TEXT_DIM),
+            );
+        }
+        for name in &snapshot.midi_inputs {
+            let mut selected = draft.midi_inputs.contains(name);
+            if ui.checkbox(&mut selected, name).changed() {
+                if selected {
+                    draft.midi_inputs.push(name.clone());
+                } else {
+                    draft.midi_inputs.retain(|entry| entry != name);
                 }
-                for name in &snapshot.midi_inputs {
-                    let selected = draft.midi_input.as_deref() == Some(name.as_str());
-                    if ui.selectable_label(selected, name).clicked() {
-                        draft.midi_input = Some(name.clone());
-                    }
-                }
-                if let Some(current) = &draft.midi_input {
-                    if !snapshot.midi_inputs.contains(current) {
-                        let label = tr_fmt!(
-                            "{} (unavailable)",
-                            "{} (indisponible)",
-                            current
-                        );
-                        let _ = ui.selectable_label(true, label);
-                    }
-                }
-            });
+                draft.midi_inputs =
+                    standalone_control::normalize_port_list(std::mem::take(&mut draft.midi_inputs));
+            }
+        }
+        let unavailable: Vec<String> = draft
+            .midi_inputs
+            .iter()
+            .filter(|name| !snapshot.midi_inputs.contains(name))
+            .cloned()
+            .collect();
+        for name in unavailable {
+            let mut selected = true;
+            let label = tr_fmt!("{} (unavailable)", "{} (indisponible)", name);
+            if ui.checkbox(&mut selected, label).changed() {
+                draft.midi_inputs.retain(|entry| entry != &name);
+            }
+        }
     });
-    ui.horizontal(|ui| {
-        ui.label(tr("MIDI output", "Sortie MIDI"));
-        let none_label = tr("None", "Aucune");
-        let selected_text = draft
-            .midi_output
-            .clone()
-            .unwrap_or_else(|| none_label.to_string());
-        egui::ComboBox::from_id_salt("standalone_midi_output")
-            .width(240.0)
-            .selected_text(selected_text)
-            .show_ui(ui, |ui| {
-                if ui
-                    .selectable_label(draft.midi_output.is_none(), none_label)
-                    .clicked()
-                {
-                    draft.midi_output = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(tr("MIDI outputs", "Sorties MIDI"));
+        if snapshot.midi_outputs.is_empty() && draft.midi_outputs.is_empty() {
+            ui.label(
+                egui::RichText::new(tr("None detected", "Aucune détectée"))
+                    .small()
+                    .color(TEXT_DIM),
+            );
+        }
+        for name in &snapshot.midi_outputs {
+            let mut selected = draft.midi_outputs.contains(name);
+            if ui.checkbox(&mut selected, name).changed() {
+                if selected {
+                    draft.midi_outputs.push(name.clone());
+                } else {
+                    draft.midi_outputs.retain(|entry| entry != name);
                 }
-                for name in &snapshot.midi_outputs {
-                    let selected = draft.midi_output.as_deref() == Some(name.as_str());
-                    if ui.selectable_label(selected, name).clicked() {
-                        draft.midi_output = Some(name.clone());
-                    }
-                }
-                if let Some(current) = &draft.midi_output {
-                    if !snapshot.midi_outputs.contains(current) {
-                        let label = tr_fmt!(
-                            "{} (unavailable)",
-                            "{} (indisponible)",
-                            current
-                        );
-                        let _ = ui.selectable_label(true, label);
-                    }
-                }
-            });
+                draft.midi_outputs = standalone_control::normalize_port_list(std::mem::take(
+                    &mut draft.midi_outputs,
+                ));
+            }
+        }
+        let unavailable: Vec<String> = draft
+            .midi_outputs
+            .iter()
+            .filter(|name| !snapshot.midi_outputs.contains(name))
+            .cloned()
+            .collect();
+        for name in unavailable {
+            let mut selected = true;
+            let label = tr_fmt!("{} (unavailable)", "{} (indisponible)", name);
+            if ui.checkbox(&mut selected, label).changed() {
+                draft.midi_outputs.retain(|entry| entry != &name);
+            }
+        }
     });
 
     // Apply / refresh / defaults.
@@ -19896,6 +20023,124 @@ mod tests {
         assert!(rendered_text_center(&page_two, "Page 2 / 2").is_some());
         assert!(rendered_text_center(&page_two, "Resonance").is_some());
         assert!(rendered_text_center(&page_two, "Cutoff").is_none());
+        drop(slot);
+    }
+
+    #[test]
+    fn midi_cc_cables_are_green_and_start_from_the_input_node_connector() {
+        let host_params = Arc::new(HostParamState::new());
+        let slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        let shared = Arc::clone(slot.shared());
+        let cc_source = midi_cc_source_id(74);
+        let mut graph = graph_with_parameters(
+            |node| {
+                if node == 3 {
+                    vec![param_info(10, "Cutoff")]
+                } else {
+                    Vec::new()
+                }
+            },
+            &[("Synth", 3)],
+            Vec::new(),
+            vec![MacroAssignment {
+                id: 1,
+                macro_id: cc_source,
+                node: 3,
+                parameter: 10,
+                min: 0.0,
+                max: 1.0,
+                curve: MacroCurve::Linear,
+                enabled: true,
+            }],
+        );
+        let mut input_node = graph.nodes[0].clone();
+        input_node.id = 1;
+        input_node.name = "Input".to_string();
+        input_node.kind = NodeKind::Input;
+        input_node.audio_inputs = Vec::new();
+        input_node.audio_outputs = vec![2];
+        input_node.midi_inputs = 0;
+        input_node.midi_outputs = 1;
+        input_node.parameters = Arc::new(Vec::new());
+        input_node.position = (40.0, 100.0);
+        graph.nodes.insert(0, input_node);
+        if let Some(synth) = graph.nodes.iter_mut().find(|node| node.id == 3) {
+            synth.position = (460.0, 120.0);
+        }
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        let geometry = state.canvas_geometry.expect("canvas geometry");
+        let graph = status.graph.as_ref().expect("graph");
+        let layouts = build_layouts(&state.canvas, graph);
+        let input_layout = layouts
+            .iter()
+            .find(|layout| layout.id == 1)
+            .expect("Input layout");
+        assert!(input_layout.midi_cc_source, "Input node must expose the green CC connector");
+        assert!(!input_layout.modulation_target);
+        let input_connector = modulation_source_connector_center(input_layout.rect);
+        assert_eq!(input_connector.x, input_layout.rect.max.x);
+        let input_connector_screen = to_screen(geometry.origin, geometry.view, input_connector);
+        let (from, from_vertical) = modulation_source_anchor(
+            cc_source,
+            &state.canvas,
+            graph,
+            geometry.rect,
+            geometry.origin,
+            geometry.view,
+            &layouts,
+        )
+        .expect("MIDI CC source anchor");
+        assert_eq!(from, input_connector_screen);
+        assert!(!from_vertical);
+
+        let cables = build_modulation_cables(
+            &state.canvas,
+            graph,
+            geometry.rect,
+            geometry.origin,
+            geometry.view,
+            &layouts,
+        );
+        assert_eq!(cables.len(), 1);
+        assert_eq!(cables[0].key.source, cc_source);
+        assert_eq!(cables[0].from, input_connector_screen);
+        let [r, g, b, a] = modulation_cable_color_for_source(cc_source).to_srgba_unmultiplied();
+        assert_eq!((r, g, b), (MIDI_CC_COLOR.r(), MIDI_CC_COLOR.g(), MIDI_CC_COLOR.b()));
+        assert_eq!(a, MIDI_CC_CABLE_ALPHA);
+        assert!(
+            g > r && g > b,
+            "MIDI CC cables must be green (MIDI_CC_COLOR), got ({r}, {g}, {b})"
+        );
+
+        let ports: Vec<PortLayout> = layouts
+            .iter()
+            .flat_map(|layout| layout.ports.iter().cloned())
+            .collect();
+        assert!(
+            matches!(
+                hit_test_with_modulation(
+                    input_connector_screen,
+                    geometry.origin,
+                    geometry.view,
+                    &layouts,
+                    &ports,
+                    &graph.connections,
+                    &cables,
+                ),
+                Hit::ModulationSource { source }
+                    if source == midi_cc_source_id(MIDI_CC_CONNECTOR_CONTROLLER)
+            ),
+            "the green Input connector must be hit-testable as a MIDI CC source"
+        );
         drop(slot);
     }
 
