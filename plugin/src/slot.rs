@@ -2164,7 +2164,7 @@ pub(crate) fn module_node_size(kind: ModuleKind) -> (f32, f32) {
         ModuleKind::MidiSplitter => (400.0, 360.0),
         ModuleKind::MidiTransposeVelocity => (300.0, 238.0),
         ModuleKind::Arp => (584.0, 236.0),
-        ModuleKind::Wavetable => (360.0, 840.0),
+        ModuleKind::Wavetable => (360.0, 900.0),
     }
 }
 
@@ -2346,8 +2346,11 @@ impl ModulePlan {
             }
         }
         state.channel_mask = saved.channel_mask;
-        if kind == ModuleKind::Wavetable && !saved.wavetable.trim().is_empty() {
-            state.wavetable = saved.wavetable.clone();
+        if kind == ModuleKind::Wavetable {
+            if !saved.wavetable.trim().is_empty() {
+                state.wavetable = saved.wavetable.clone();
+            }
+            state.theme_color = saved.theme_color;
         }
         state.splitter_rest_enabled = if saved.splitter_rules.is_empty() && kind == ModuleKind::MidiSplitter {
             // Older/partial payloads without splitter fields keep the module parameter default.
@@ -2417,6 +2420,11 @@ impl ModulePlan {
                 state.wavetable
             } else {
                 String::new()
+            },
+            theme_color: if self.kind == ModuleKind::Wavetable {
+                state.theme_color
+            } else {
+                None
             },
         }
     }
@@ -7625,6 +7633,7 @@ mod tests {
                     splitter_rest_enabled: false,
                     sequencer_steps: Vec::new(),
                     wavetable: String::new(),
+                    theme_color: None,
                 }),
                 output: None,
             }];
@@ -7665,6 +7674,7 @@ mod tests {
                 splitter_rest_enabled: false,
                 sequencer_steps: Vec::new(),
                     wavetable: String::new(),
+                    theme_color: None,
             }),
             output: None,
         }];
@@ -7705,6 +7715,7 @@ mod tests {
                         splitter_rest_enabled: false,
                         sequencer_steps: Vec::new(),
                     wavetable: String::new(),
+                    theme_color: None,
                     }),
                     output: None,
                 }];
@@ -7753,6 +7764,7 @@ mod tests {
                     splitter_rest_enabled: false,
                     sequencer_steps: Vec::new(),
                     wavetable: String::new(),
+                    theme_color: None,
                 }),
                 output: None,
             }];
@@ -11296,6 +11308,7 @@ mod tests {
                 splitter_rest_enabled: false,
                 sequencer_steps: Vec::new(),
                     wavetable: String::new(),
+                    theme_color: None,
             }),
             output: None,
         });
@@ -11342,6 +11355,7 @@ mod tests {
                 splitter_rest_enabled: false,
                 sequencer_steps: steps.clone(),
                 wavetable: String::new(),
+                theme_color: None,
             }),
             output: None,
         });

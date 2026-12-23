@@ -205,6 +205,9 @@ pub struct SavedModule {
     /// Wavetable key of the wavetable generator (relative built-in path or absolute user path).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub wavetable: String,
+    /// Wavetable module theme color (RGB); absent = default crimson accent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_color: Option<[u8; 3]>,
 }
 
 fn default_channel_mask() -> u16 {
@@ -543,6 +546,7 @@ mod tests {
                         splitter_rest_enabled: false,
                         sequencer_steps: Vec::new(),
                     wavetable: String::new(),
+                    theme_color: None,
                     }),
                     output: None,
                 },

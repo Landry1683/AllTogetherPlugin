@@ -75,8 +75,6 @@ const MIDI_CC_COLOR: Color32 = Color32::from_rgb(112, 224, 164);
 const AFTERTOUCH_COLOR: Color32 = Color32::from_rgb(255, 159, 67);
 /// Accent color of the Wavetable module and its wireframe/amplitude controls (crimson/rose).
 const WAVETABLE_COLOR: Color32 = Color32::from_rgb(226, 52, 98);
-/// Highlight color of the currently selected Wavetable frame.
-const WAVETABLE_CURRENT_COLOR: Color32 = Color32::from_rgb(255, 78, 124);
 /// Dark backdrop of the Wavetable 3D wireframe view.
 const WAVETABLE_DISPLAY_BG: Color32 = Color32::from_rgb(27, 27, 30);
 /// Matrix assignments are drawn in the graph as Color 5 (electric purple) cables at 40% opacity.
@@ -462,6 +460,24 @@ fn add_wavetable_folder(state: &mut UiState, path: PathBuf) {
     }
 }
 
+/// Persists the current wavetable favorites through the browser settings store.
+fn persist_wavetable_favorites(state: &UiState) {
+    if let Some(store) = state.settings_store.clone() {
+        let mut favorites: Vec<String> = state.favorite_wavetables.iter().cloned().collect();
+        favorites.sort();
+        store.set_favorite_wavetables(favorites);
+    }
+}
+
+/// Persists the current patch-preset favorites through the browser settings store.
+fn persist_preset_favorites(state: &UiState) {
+    if let Some(store) = state.settings_store.clone() {
+        let mut favorites: Vec<String> = state.favorite_presets.iter().cloned().collect();
+        favorites.sort();
+        store.set_favorite_presets(favorites);
+    }
+}
+
 /// Removes a user wavetable folder, persists the change and rescans the catalog.
 fn remove_wavetable_folder(state: &mut UiState, path: &str) {
     let before = state.wavetable_folders.len();
@@ -696,6 +712,10 @@ pub struct UiState {
     preset_confirm_delete: Option<String>,
     preset_refresh: bool,
     preset_task: Arc<Mutex<PresetTask>>,
+    /// Favorite patch preset names (lowercase keys).
+    favorite_presets: HashSet<String>,
+    /// Show only favorite patch presets in the Presets window.
+    preset_favorites_only: bool,
     // Plugin scan window / folder picker state (the scan itself runs on the scanner thread).
     /// Background scanner controller (absent in headless tests that do not need scanning).
     scanner: Option<Arc<ScanController>>,
@@ -713,6 +733,10 @@ pub struct UiState {
     wavetable_catalog_folders: Vec<String>,
     /// Search query inside the wavetable preset dropdown.
     wavetable_search: String,
+    /// Favorite wavetable keys (lowercase keys).
+    favorite_wavetables: HashSet<String>,
+    /// Show only favorite wavetables in the wavetable preset dropdown.
+    wavetable_favorites_only: bool,
     /// Wavetable folder names explicitly expanded in the preset dropdown (all folders start
     /// collapsed so the list opens compact).
     wavetable_expanded_folders: HashSet<String>,
@@ -908,6 +932,8 @@ impl Default for UiState {
             preset_confirm_delete: None,
             preset_refresh: false,
             preset_task: Arc::new(Mutex::new(PresetTask::default())),
+            favorite_presets: HashSet::new(),
+            preset_favorites_only: false,
             scanner: None,
             show_scanner: false,
             scanner_rect: None,
@@ -919,6 +945,8 @@ impl Default for UiState {
             wavetable_catalog: None,
             wavetable_catalog_folders: Vec::new(),
             wavetable_search: String::new(),
+            favorite_wavetables: HashSet::new(),
+            wavetable_favorites_only: false,
             wavetable_expanded_folders: HashSet::new(),
             wavetable_dropdown_node: None,
             browser_tab: BrowserTab::Plugins,
@@ -1490,6 +1518,19 @@ fn module_collapse_toggle_rect(node: &NodeStatus, rect: Rect) -> Option<Rect> {
     ))
 }
 
+/// Accent color of a Wavetable module: its saved theme color, or the default crimson accent.
+fn wavetable_theme_accent(control: &ModuleControl) -> Color32 {
+    control
+        .theme_color()
+        .map(|[r, g, b]| Color32::from_rgb(r, g, b))
+        .unwrap_or(WAVETABLE_COLOR)
+}
+
+/// Brighter variant used for the selected Wavetable wireframe frame.
+fn wavetable_highlight_color(accent: Color32) -> Color32 {
+    brighten_color(accent, 46)
+}
+
 /// Accent color used for a built-in module card and its modulation source indicator.
 fn module_color(kind: ModuleKind) -> Color32 {
     match kind {
@@ -1513,6 +1554,8 @@ const MODULE_KNOB_SIZE: f32 = 34.0;
 const MODULE_WAVETABLE_BOTTOM_KNOB_SIZE: f32 = 48.0;
 /// Width of the Wavetable slider label column, keeping the WT Pos box close to its word.
 const WAVETABLE_SLIDER_LABEL_FRACTION: f32 = 0.17;
+/// Font size of editable module values, matching the wavetable dropdown list text.
+const EDITABLE_VALUE_FONT_SIZE: f32 = 12.5;
 const MODULE_PORT_HEADER_H: f32 = PLUGIN_HEADER_H;
 /// Compact header toggle used to collapse/expand a built-in module card.
 const MODULE_COLLAPSE_TOGGLE_W: f32 = 20.0;
@@ -1646,6 +1689,8 @@ struct ModuleControlLayout {
     wavetable_amp_sliders: Vec<(ParamId, Rect)>,
     /// Editable numeric value boxes under the amplitude/VCA sliders.
     wavetable_amp_values: Vec<(ParamId, Rect)>,
+    /// Theme color swatches of the Wavetable module, taken from the macro color palette.
+    wavetable_color_swatches: Vec<([u8; 3], Rect)>,
 }
 
 /// Number of 8-step pages needed for `step_count` (1..=64 steps -> 1..=8 pages).
@@ -1731,6 +1776,7 @@ fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout
         wavetable_amp_analog: None,
         wavetable_amp_sliders: Vec::new(),
         wavetable_amp_values: Vec::new(),
+        wavetable_color_swatches: Vec::new(),
     };
     match kind {
         ModuleKind::Lfo => {
@@ -2112,7 +2158,7 @@ fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout
                 let cx = x0 + w * [0.15, 0.36, 0.64, 0.85][index];
                 layout.knobs.push((id, knob(cx, top_y)));
             }
-            let select_top = y0 + 90.0;
+            let select_top = y0 + 94.0;
             layout.wavetable_prev = Some(Rect::from_min_max(
                 pos2(x0, select_top),
                 pos2(x0 + 26.0, select_top + 24.0),
@@ -2126,21 +2172,21 @@ fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout
                 pos2(x0 + w - 30.0, select_top + 24.0),
             ));
             layout.display = Some(Rect::from_min_max(
-                pos2(x0, y0 + 120.0),
-                pos2(x0 + w, y0 + 310.0),
+                pos2(x0, y0 + 124.0),
+                pos2(x0 + w, y0 + 314.0),
             ));
             layout.sliders.push((
                 5,
                 Rect::from_min_max(
-                    pos2(x0, y0 + 318.0),
-                    pos2(x0 + w, y0 + 346.0),
+                    pos2(x0, y0 + 322.0),
+                    pos2(x0 + w, y0 + 350.0),
                 ),
             ));
             layout.wavetable_folders = Some(Rect::from_min_max(
-                pos2(x0 + w * 0.58, y0 + 352.0),
-                pos2(x0 + w, y0 + 376.0),
+                pos2(x0 + w * 0.58, y0 + 356.0),
+                pos2(x0 + w, y0 + 380.0),
             ));
-            let bottom_y = y0 + 458.0;
+            let bottom_y = y0 + 462.0;
             for (index, id) in [6u32, 7, 8, 9].into_iter().enumerate() {
                 let cx = x0 + w * [0.15, 0.36, 0.64, 0.85][index];
                 layout.knobs.push((
@@ -2153,7 +2199,7 @@ fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout
             }
             // Fourth storey: amplitude/VCA (Amplitude header + D/A mode, envelope graph,
             // A D S R Vel Gain sliders and their editable value boxes).
-            let amp_top = y0 + 516.0;
+            let amp_top = y0 + 522.0;
             layout.wavetable_amp_digital = Some(Rect::from_min_max(
                 pos2(x0 + w - 52.0, amp_top),
                 pos2(x0 + w - 28.0, amp_top + 20.0),
@@ -2170,7 +2216,7 @@ fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout
             let slider_bottom = slider_top + 98.0;
             let value_top = slider_bottom + 19.0;
             for (index, id) in [10u32, 11, 12, 13, 14, 15].into_iter().enumerate() {
-                let cx = x0 + w * [0.10, 0.26, 0.42, 0.58, 0.74, 0.90][index];
+                let cx = x0 + w * ((index as f32 + 0.5) / 6.0);
                 layout.wavetable_amp_sliders.push((
                     id,
                     Rect::from_min_max(
@@ -2181,9 +2227,18 @@ fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout
                 layout.wavetable_amp_values.push((
                     id,
                     Rect::from_min_max(
-                        pos2(cx - 25.0, value_top),
-                        pos2(cx + 25.0, value_top + 22.0),
+                        pos2(cx - 27.5, value_top),
+                        pos2(cx + 27.5, value_top + 24.0),
                     ),
+                ));
+            }
+            // Bottom row: theme color swatches taken from the macro color palette.
+            let swatch_y = y0 + 788.0;
+            for (index, color) in MACRO_COLOR_PALETTE.iter().enumerate() {
+                let cx = x0 + w * ((index as f32 + 0.5) / MACRO_COLOR_PALETTE.len() as f32);
+                layout.wavetable_color_swatches.push((
+                    *color,
+                    Rect::from_center_size(pos2(cx, swatch_y), Vec2::splat(24.0)),
                 ));
             }
         }
@@ -4145,14 +4200,14 @@ fn paint_wavetable_module_labels(
     let x0 = content.min.x;
     let y0 = content.min.y;
     let w = content.width();
-    let accent = module_color(ModuleKind::Wavetable);
+    let accent = wavetable_theme_accent(control);
     let header_font = FontId::proportional((9.0 * zoom).max(1.0));
     let sections = [
         (x0 + w * 0.255, y0 + 8.0, tr("PITCH", "HAUTEUR")),
         (x0 + w * 0.64, y0 + 8.0, "LEVEL"),
         (x0 + w * 0.85, y0 + 8.0, "PAN"),
-        (x0 + w * 0.255, y0 + 402.0, "UNISON"),
-        (x0 + w * 0.745, y0 + 402.0, "PHASE"),
+        (x0 + w * 0.255, y0 + 406.0, "UNISON"),
+        (x0 + w * 0.745, y0 + 406.0, "PHASE"),
     ];
     for (x, y, label) in sections {
         painter.text(
@@ -4163,7 +4218,7 @@ fn paint_wavetable_module_labels(
             accent,
         );
     }
-    for offset in [84.0, 388.0, 512.0] {
+    for offset in [88.0, 392.0, 518.0, 770.0] {
         let y = y0 + offset;
         painter.line_segment(
             [
@@ -4179,13 +4234,13 @@ fn paint_wavetable_module_labels(
         };
         let label_rect = rect_to_screen(origin, view, module_knob_label_rect(*knob_canvas));
         let value = control.parameter(*id);
-        // Bottom storey knobs (Voices/Detune/Phase/Spread) are larger with bigger label/value
-        // text so the row reads evenly across the full card width.
+        // Bottom storey knobs (Voices/Detune/Phase/Spread) are larger with bigger label text;
+        // every editable numeric value uses the light-gray list text at the Body font size.
         let bottom_storey = matches!(*id, 6..=9);
-        let (label_size, value_size, label_offset, value_offset) = if bottom_storey {
-            (9.5_f32, 10.5_f32, 7.0_f32, 17.5_f32)
+        let (label_size, label_offset, value_offset) = if bottom_storey {
+            (9.5_f32, 6.5_f32, 19.0_f32)
         } else {
-            (8.5_f32, 8.0_f32, 6.0_f32, 15.0_f32)
+            (8.5_f32, 5.5_f32, 18.0_f32)
         };
         painter.text(
             pos2(
@@ -4204,8 +4259,8 @@ fn paint_wavetable_module_labels(
             ),
             Align2::CENTER_CENTER,
             descriptor.display(value),
-            FontId::proportional((value_size * zoom).max(1.0)),
-            accent,
+            FontId::proportional((EDITABLE_VALUE_FONT_SIZE * zoom).max(1.0)),
+            TEXT_COLOR,
         );
     }
 
@@ -4213,7 +4268,7 @@ fn paint_wavetable_module_labels(
     // "Amplitude" shares the same left edge as the WT Pos label above it.
     let amp_header_font = FontId::proportional((10.5 * zoom).max(1.0));
     painter.text(
-        to_screen(origin, view, pos2(x0, y0 + 526.0)),
+        to_screen(origin, view, pos2(x0, y0 + 532.0)),
         Align2::LEFT_CENTER,
         "Amplitude",
         amp_header_font.clone(),
@@ -4233,7 +4288,7 @@ fn paint_wavetable_module_labels(
             to_screen(
                 origin,
                 view,
-                pos2((vel_x + gain_x) * 0.5, y0 + 602.0),
+                pos2((vel_x + gain_x) * 0.5, y0 + 608.0),
             ),
             Align2::CENTER_CENTER,
             "AMP",
@@ -5071,8 +5126,10 @@ fn paint_module_display(
                 .unwrap_or_else(|| Arc::new(host_core::wavetable::Wavetable::fallback_sine()));
             let position = module_parameter_effective(graph, node_id, 5, control.parameter(5))
                 .clamp(0.0, 1.0);
-            // Dense waterfall wireframe like a Vital-style wavetable view: many thin crimson
-            // curves stacked back-to-front, with the selected frame highlighted in bright pink.
+            // Dense waterfall wireframe like a Vital-style wavetable view: many thin curves in
+            // the module theme color stacked back-to-front, with the selected frame highlighted
+            // in a brighter shade of the same color.
+            let highlight = wavetable_highlight_color(accent);
             let layers = 40usize;
             let left = display.min.x + display.width() * 0.02;
             let right = display.max.x - display.width() * 0.02;
@@ -5101,9 +5158,9 @@ fn paint_module_display(
                         Stroke::new(
                             (4.2 * zoom).clamp(2.4, 5.6),
                             Color32::from_rgba_unmultiplied(
-                                WAVETABLE_CURRENT_COLOR.r(),
-                                WAVETABLE_CURRENT_COLOR.g(),
-                                WAVETABLE_CURRENT_COLOR.b(),
+                                highlight.r(),
+                                highlight.g(),
+                                highlight.b(),
                                 42,
                             ),
                         ),
@@ -5113,9 +5170,9 @@ fn paint_module_display(
                         Stroke::new(
                             (1.8 * zoom).clamp(1.2, 2.6),
                             Color32::from_rgba_unmultiplied(
-                                WAVETABLE_CURRENT_COLOR.r(),
-                                WAVETABLE_CURRENT_COLOR.g(),
-                                WAVETABLE_CURRENT_COLOR.b(),
+                                highlight.r(),
+                                highlight.g(),
+                                highlight.b(),
                                 style.stroke_alpha,
                             ),
                         ),
@@ -5126,9 +5183,9 @@ fn paint_module_display(
                         Stroke::new(
                             (0.9 * zoom).clamp(0.65, 1.2),
                             Color32::from_rgba_unmultiplied(
-                                WAVETABLE_COLOR.r(),
-                                WAVETABLE_COLOR.g(),
-                                WAVETABLE_COLOR.b(),
+                                accent.r(),
+                                accent.g(),
+                                accent.b(),
                                 style.stroke_alpha,
                             ),
                         ),
@@ -5609,7 +5666,11 @@ fn paint_node(
                 return;
             };
             let module_layout = module_control_layout(kind, content_canvas);
-            let accent = module_color(kind);
+            let accent = if kind == ModuleKind::Wavetable {
+                wavetable_theme_accent(control)
+            } else {
+                module_color(kind)
+            };
             if let Some(display_canvas) = module_layout.display {
                 paint_module_display(
                     painter,
@@ -6157,7 +6218,7 @@ fn draw_module_value_editor(
         if edit.node != node || edit.parameter != id {
             return ModuleValueEditResult::StillEditing;
         }
-        let font_size = (10.5 * zoom).max(1.0);
+        let font_size = (EDITABLE_VALUE_FONT_SIZE * zoom).max(1.0);
         let mut child = ui.new_child(
             egui::UiBuilder::new()
                 .id_salt(("together_module_value_editor", node, id))
@@ -6333,6 +6394,7 @@ struct ModuleSliderStyle {
     label_color: Color32,
     value_text_color: Color32,
     dark_value_box: bool,
+    font_size: f32,
 }
 
 impl ModuleSliderStyle {
@@ -6341,16 +6403,21 @@ impl ModuleSliderStyle {
         label_color: TEXT_COLOR,
         value_text_color: Color32::from_rgb(24, 24, 24),
         dark_value_box: false,
+        font_size: 11.5,
     };
 
-    /// Wavetable slider: crimson text on a dark crimson-bordered value box, with a narrow label
-    /// column so the box reaches close to the "WT Pos" word.
-    const WAVETABLE: Self = Self {
-        label_width_fraction: WAVETABLE_SLIDER_LABEL_FRACTION,
-        label_color: WAVETABLE_COLOR,
-        value_text_color: WAVETABLE_COLOR,
-        dark_value_box: true,
-    };
+    /// Wavetable slider: themed label, light-gray editable value at the dropdown-list font size
+    /// on a dark themed-bordered box, with a narrow label column so the box reaches close to the
+    /// "WT Pos" word.
+    fn wavetable(accent: Color32) -> Self {
+        Self {
+            label_width_fraction: WAVETABLE_SLIDER_LABEL_FRACTION,
+            label_color: accent,
+            value_text_color: TEXT_COLOR,
+            dark_value_box: true,
+            font_size: EDITABLE_VALUE_FONT_SIZE,
+        }
+    }
 }
 
 /// Paints and drags one horizontal "Label [value]" control row used by the LFO panel.
@@ -6418,7 +6485,7 @@ fn draw_module_slider(
             .on_hover_text(tooltip.to_string());
     }
     let painter = ui.painter();
-    let font_size = (11.5 * zoom).max(1.0);
+    let font_size = (style.font_size * zoom).max(1.0);
     painter.text(
         label_rect.left_center(),
         Align2::LEFT_CENTER,
@@ -8863,11 +8930,18 @@ struct WavetableGroupView {
 fn filter_wavetable_groups(
     entries: &[host_core::wavetable::WavetableEntry],
     query: &str,
+    favorites_only: bool,
+    favorites: &HashSet<String>,
 ) -> Vec<WavetableGroupView> {
     let needle = query.trim().to_lowercase();
     let mut groups: Vec<WavetableGroupView> = Vec::new();
     let mut group_indices: HashMap<String, usize> = HashMap::new();
     for (index, entry) in entries.iter().enumerate() {
+        if favorites_only
+            && !favorites.contains(&browser::wavetable_favorite_key(&entry.key))
+        {
+            continue;
+        }
         let folder_label = if entry.folder.is_empty() {
             "wavetables".to_string()
         } else {
@@ -8899,6 +8973,7 @@ fn filter_wavetable_groups(
 
 /// Custom-painted previous/next wavetable button with a drawn chevron (the default font cannot
 /// render arrow glyphs reliably). Returns whether the button was clicked.
+#[allow(clippy::too_many_arguments)]
 fn draw_wavetable_chevron(
     ui: &mut Ui,
     screen: Rect,
@@ -8907,6 +8982,7 @@ fn draw_wavetable_chevron(
     zoom: f32,
     enabled: bool,
     tooltip: &str,
+    accent: Color32,
 ) -> bool {
     let sense = if enabled {
         Sense::click()
@@ -8917,7 +8993,7 @@ fn draw_wavetable_chevron(
     let hovered = enabled && response.hovered();
     let pressed = enabled && response.is_pointer_button_down_on();
     let fill = if pressed {
-        WAVETABLE_COLOR
+        accent
     } else if hovered {
         CARD_HOVER
     } else if enabled {
@@ -8926,14 +9002,14 @@ fn draw_wavetable_chevron(
         PANEL_BG
     };
     let border = if hovered || pressed {
-        WAVETABLE_COLOR
+        accent
     } else {
         BORDER_DIM
     };
     let chevron_color = if pressed {
         VOID_BG
     } else if enabled {
-        WAVETABLE_COLOR
+        accent
     } else {
         TEXT_DIM
     };
@@ -8983,6 +9059,7 @@ fn draw_wavetable_selector_controls(
 ) {
     ensure_wavetable_catalog(state);
     let entries = state.wavetable_catalog.clone().unwrap_or_default();
+    let accent = wavetable_theme_accent(control);
     let current_key = control.wavetable_path();
     let current_index = entries
         .iter()
@@ -9007,6 +9084,7 @@ fn draw_wavetable_selector_controls(
                 view.zoom,
                 !pointer_over_overlay,
                 tr("Previous wavetable", "Wavetable précédente"),
+                accent,
             );
             if clicked && !entries.is_empty() {
                 let index = if current_index == 0 {
@@ -9030,6 +9108,7 @@ fn draw_wavetable_selector_controls(
                 view.zoom,
                 !pointer_over_overlay,
                 tr("Next wavetable", "Wavetable suivante"),
+                accent,
             );
             if clicked && !entries.is_empty() {
                 let index = (current_index + 1) % entries.len();
@@ -9068,20 +9147,20 @@ fn draw_wavetable_selector_controls(
             menu_margin.right = 0;
             choice_ui.style_mut().spacing.menu_margin = menu_margin;
             choice_ui.style_mut().visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(
-                WAVETABLE_COLOR.r(),
-                WAVETABLE_COLOR.g(),
-                WAVETABLE_COLOR.b(),
+                accent.r(),
+                accent.g(),
+                accent.b(),
                 90,
             );
-            choice_ui.style_mut().visuals.selection.stroke.color = WAVETABLE_COLOR;
+            choice_ui.style_mut().visuals.selection.stroke.color = TEXT_COLOR;
             let mut dropdown_open = false;
             let response = choice_ui
                 .add_enabled_ui(!pointer_over_overlay, |ui| {
                     egui::ComboBox::from_id_salt(("together_wavetable_combo", node.id))
                         .selected_text(
                             egui::RichText::new(selected_text)
-                                .size(label_size)
-                                .color(WAVETABLE_COLOR),
+                                .size((EDITABLE_VALUE_FONT_SIZE * view.zoom).max(1.0))
+                                .color(TEXT_COLOR),
                         )
                         .width(screen.width().max(1.0))
                         .height(300.0)
@@ -9100,20 +9179,37 @@ fn draw_wavetable_selector_controls(
                                     ))
                                     .desired_width(search_width),
                             );
-                            ui.add_space(4.0);
-                            let groups =
-                                filter_wavetable_groups(&entries, &state.wavetable_search);
+                            ui.horizontal(|ui| {
+                                ui.checkbox(
+                                    &mut state.wavetable_favorites_only,
+                                    tr("Favorites only", "Favoris uniquement"),
+                                );
+                            });
+                            ui.add_space(2.0);
+                            let groups = filter_wavetable_groups(
+                                &entries,
+                                &state.wavetable_search,
+                                state.wavetable_favorites_only,
+                                &state.favorite_wavetables,
+                            );
                             if groups.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(tr(
+                                let message = if state.wavetable_favorites_only
+                                    && state.wavetable_search.trim().is_empty()
+                                {
+                                    tr(
+                                        "No favorite wavetables yet — click a star to add one.",
+                                        "Aucune wavetable favorite — cliquez une étoile pour en ajouter.",
+                                    )
+                                } else {
+                                    tr(
                                         "No matching wavetable",
                                         "Aucune wavetable correspondante",
-                                    ))
-                                    .small()
-                                    .color(TEXT_DIM),
-                                );
+                                    )
+                                };
+                                ui.label(egui::RichText::new(message).small().color(TEXT_DIM));
                             } else {
                                 let mut toggled_folder: Option<String> = None;
+                                let mut toggled_favorite: Option<String> = None;
                                 egui::ScrollArea::vertical()
                                     .id_salt(("together_wavetable_list", node.id))
                                     .auto_shrink([false, false])
@@ -9147,15 +9243,51 @@ fn draw_wavetable_selector_controls(
                                                     };
                                                     let marker =
                                                         if entry.builtin { "" } else { "  (user)" };
-                                                    if ui
-                                                        .selectable_label(
-                                                            index == current_index,
-                                                            format!("{}{}", entry.name, marker),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        chosen = Some(index);
-                                                    }
+                                                    let favorite_key =
+                                                        browser::wavetable_favorite_key(&entry.key);
+                                                    let is_favorite = state
+                                                        .favorite_wavetables
+                                                        .contains(&favorite_key);
+                                                    ui.horizontal(|ui| {
+                                                        let star = ui.add(
+                                                            egui::Button::new(
+                                                                egui::RichText::new(if is_favorite {
+                                                                    "★"
+                                                                } else {
+                                                                    "☆"
+                                                                })
+                                                                .color(if is_favorite {
+                                                                    HIGHLIGHT
+                                                                } else {
+                                                                    TEXT_DIM
+                                                                }),
+                                                            )
+                                                            .frame(false)
+                                                            .small(),
+                                                        );
+                                                        if star
+                                                            .on_hover_text(tr(
+                                                                "Add/remove favorite",
+                                                                "Ajouter/retirer des favoris",
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            toggled_favorite =
+                                                                Some(favorite_key.clone());
+                                                        }
+                                                        if ui
+                                                            .selectable_label(
+                                                                index == current_index,
+                                                                format!(
+                                                                    "{}{}",
+                                                                    entry.name, marker
+                                                                ),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            chosen = Some(index);
+                                                        }
+                                                    });
                                                 }
                                             });
                                             if folder_response.header_response.clicked() {
@@ -9167,6 +9299,12 @@ fn draw_wavetable_selector_controls(
                                     if !state.wavetable_expanded_folders.remove(&folder) {
                                         state.wavetable_expanded_folders.insert(folder);
                                     }
+                                }
+                                if let Some(favorite) = toggled_favorite {
+                                    if !state.favorite_wavetables.remove(&favorite) {
+                                        state.favorite_wavetables.insert(favorite);
+                                    }
+                                    persist_wavetable_favorites(state);
                                 }
                             }
                         })
@@ -9204,7 +9342,7 @@ fn draw_wavetable_selector_controls(
                     egui::Button::new(
                         egui::RichText::new(tr("Folders...", "Dossiers..."))
                             .size(label_size)
-                            .color(WAVETABLE_COLOR),
+                            .color(accent),
                     ),
                 )
             }).inner;
@@ -9247,7 +9385,7 @@ fn draw_wavetable_amplitude_controls(
     state: &mut UiState,
     host_sync: Option<(&Arc<TogetherParams>, &ParamSetter)>,
 ) {
-    let accent = module_color(ModuleKind::Wavetable);
+    let accent = wavetable_theme_accent(control);
     let digitizer = control.parameter(16) >= 0.5;
     for (digital, rect_canvas, label, tooltip) in [
         (
@@ -9549,8 +9687,8 @@ fn draw_wavetable_amplitude_controls(
                     screen.center(),
                     Align2::CENTER_CENTER,
                     &value_text,
-                    FontId::proportional((8.5 * view.zoom).max(1.0)),
-                    accent,
+                    FontId::proportional((EDITABLE_VALUE_FONT_SIZE * view.zoom).max(1.0)),
+                    TEXT_COLOR,
                 );
                 paint_module_modulation_overlay(painter, screen, &modulation, false);
             }
@@ -9599,6 +9737,77 @@ fn draw_wavetable_amplitude_controls(
     }
 }
 
+/// Draws the Wavetable module theme color swatches (macro color palette) in the bottom row.
+/// Clicking a swatch applies that color to the whole module and persists it with the patch;
+/// clicking the selected swatch again restores the default crimson accent.
+#[allow(clippy::too_many_arguments)]
+fn draw_wavetable_theme_swatches(
+    ui: &mut Ui,
+    shared: &Arc<SlotShared>,
+    node: &NodeStatus,
+    control: &ModuleControl,
+    layout: &ModuleControlLayout,
+    origin: Pos2,
+    view: CanvasView,
+    pointer_over_overlay: bool,
+) {
+    let selected = control.theme_color();
+    for (index, (color, rect_canvas)) in layout.wavetable_color_swatches.iter().enumerate() {
+        let screen = rect_to_screen(origin, view, *rect_canvas);
+        if screen.width() < 4.0 || screen.height() < 4.0 {
+            continue;
+        }
+        let response = ui.interact(
+            screen,
+            Id::new(("together_wavetable_theme_swatch", node.id, index)),
+            if pointer_over_overlay {
+                Sense::hover()
+            } else {
+                Sense::click()
+            },
+        );
+        let hovered = !pointer_over_overlay && response.hovered();
+        let is_selected = selected == Some(*color);
+        let fill = Color32::from_rgb(color[0], color[1], color[2]);
+        let painter = ui.painter();
+        let radius = (screen.width() * 0.5 - 1.0).max(1.0);
+        let center = screen.center();
+        painter.circle_filled(center, radius, fill);
+        painter.circle_stroke(
+            center,
+            radius,
+            Stroke::new(
+                (1.0 * view.zoom).max(1.0),
+                if is_selected || hovered {
+                    TEXT_COLOR
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 45)
+                },
+            ),
+        );
+        if is_selected {
+            painter.circle_stroke(
+                center,
+                radius + (2.5 * view.zoom).max(1.5),
+                Stroke::new((1.6 * view.zoom).max(1.0), TEXT_COLOR),
+            );
+        }
+        let clicked = !pointer_over_overlay && response.clicked();
+        let _ = response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(tr(
+                "Module theme color — click again to restore the default",
+                "Couleur du thème du module — recliquez pour revenir au défaut",
+            ));
+        if clicked {
+            let mut updated = control.state();
+            updated.theme_color = if is_selected { None } else { Some(*color) };
+            control.set_state(&updated);
+            shared.request_set_module_state(node.id, updated);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_module_controls(
     ui: &mut Ui,
@@ -9616,7 +9825,11 @@ fn draw_module_controls(
 ) {
     let content = module_content_rect(node, node_rect);
     let layout = module_control_layout(kind, content);
-    let accent = module_color(kind);
+    let accent = if kind == ModuleKind::Wavetable {
+        wavetable_theme_accent(control)
+    } else {
+        module_color(kind)
+    };
 
     if kind == ModuleKind::Lfo {
         draw_lfo_controls(
@@ -9706,6 +9919,16 @@ fn draw_module_controls(
             state,
             host_sync,
         );
+        draw_wavetable_theme_swatches(
+            ui,
+            shared,
+            node,
+            control,
+            &layout,
+            origin,
+            view,
+            pointer_over_overlay,
+        );
         for (id, canvas_rect) in &layout.sliders {
             if *id != 5 {
                 continue;
@@ -9740,7 +9963,7 @@ fn draw_module_controls(
                 editing,
                 &modulation,
                 &tooltip,
-                ModuleSliderStyle::WAVETABLE,
+                ModuleSliderStyle::wavetable(accent),
             );
             if editing {
                 match draw_module_value_editor(
@@ -16158,6 +16381,21 @@ fn draw_footer(
 // Presets (save / browse / load / delete / import / export)
 // ---------------------------------------------------------------------------------------------
 
+/// Returns the patch presets visible under the favorites-only filter (case-insensitive names).
+fn filtered_preset_entries<'a>(
+    presets: &'a [PresetEntry],
+    favorites_only: bool,
+    favorites: &HashSet<String>,
+) -> Vec<&'a PresetEntry> {
+    presets
+        .iter()
+        .filter(|entry| {
+            !favorites_only
+                || favorites.contains(&browser::preset_favorite_key(&entry.name))
+        })
+        .collect()
+}
+
 fn refresh_presets(state: &mut UiState) {
     state.presets = presets::list_presets();
     if let Some(selected) = &state.preset_selected {
@@ -16281,6 +16519,10 @@ fn poll_preset_task(
             state.preset_selected = None;
             state.preset_confirm_delete = None;
             state.preset_refresh = true;
+            let key = browser::preset_favorite_key(&name);
+            if state.favorite_presets.remove(&key) {
+                persist_preset_favorites(state);
+            }
         }
         Ok(PresetTaskOutcome::Exported { path }) => {
             state.preset_status = Some((tr_fmt!("Patch exported: {}", "Patch exporté : {}", path.display()), false));
@@ -16345,33 +16587,89 @@ fn show_presets_window(
                 }
             });
             ui.small(tr_fmt!("Folder: {}", "Dossier : {}", presets::presets_dir().display()));
-            ui.separator();
-            if state.presets.is_empty() {
-                ui.label(
-                    egui::RichText::new(tr("No saved presets yet.", "Aucun preset enregistré pour l'instant.")).color(TEXT_DIM),
+            ui.horizontal(|ui| {
+                ui.checkbox(
+                    &mut state.preset_favorites_only,
+                    tr("Favorites only", "Favoris uniquement"),
                 );
+            });
+            ui.separator();
+            let visible_presets: Vec<(String, String, String)> =
+                filtered_preset_entries(
+                    &state.presets,
+                    state.preset_favorites_only,
+                    &state.favorite_presets,
+                )
+                .into_iter()
+                .map(|entry| {
+                    (
+                        entry.name.clone(),
+                        entry.path.display().to_string(),
+                        tr_fmt!(
+                            "{}  ({:.1} KB)",
+                            "{}  ({:.1} Ko)",
+                            entry.name,
+                            entry.size as f64 / 1024.0
+                        ),
+                    )
+                })
+                .collect();
+            if visible_presets.is_empty() {
+                let message = if state.preset_favorites_only {
+                    tr(
+                        "No favorite presets yet — click a star to add one.",
+                        "Aucun preset favori — cliquez une étoile pour en ajouter.",
+                    )
+                } else {
+                    tr(
+                        "No saved presets yet.",
+                        "Aucun preset enregistré pour l'instant.",
+                    )
+                };
+                ui.label(egui::RichText::new(message).color(TEXT_DIM));
             } else {
                 egui::ScrollArea::vertical()
                     .max_height(180.0)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        for entry in &state.presets {
+                        for (name, path_text, label) in &visible_presets {
+                            let favorite_key = browser::preset_favorite_key(name);
+                            let is_favorite = state.favorite_presets.contains(&favorite_key);
                             let selected =
-                                state.preset_selected.as_deref() == Some(entry.name.as_str());
-                            let label =
-                                tr_fmt!("{}  ({:.1} KB)", "{}  ({:.1} Ko)", entry.name, entry.size as f64 / 1024.0);
-                            let response = ui
-                                .selectable_label(selected, label)
-                                .on_hover_text(entry.path.display().to_string());
-                            if response.clicked() {
-                                state.preset_selected = Some(entry.name.clone());
-                                state.preset_confirm_delete = None;
-                                state.preset_name = entry.name.clone();
-                            }
-                            if response.double_clicked() {
-                                state.preset_selected = Some(entry.name.clone());
-                                action = Some(PresetUiAction::Load);
-                            }
+                                state.preset_selected.as_deref() == Some(name.as_str());
+                            ui.horizontal(|ui| {
+                                let star = ui.add(
+                                    egui::Button::new(
+                                        egui::RichText::new(if is_favorite { "★" } else { "☆" })
+                                            .color(if is_favorite { HIGHLIGHT } else { TEXT_DIM }),
+                                    )
+                                    .frame(false),
+                                );
+                                if star
+                                    .on_hover_text(tr(
+                                        "Add/remove favorite",
+                                        "Ajouter/retirer des favoris",
+                                    ))
+                                    .clicked()
+                                {
+                                    if !state.favorite_presets.remove(&favorite_key) {
+                                        state.favorite_presets.insert(favorite_key.clone());
+                                    }
+                                    persist_preset_favorites(state);
+                                }
+                                let response = ui
+                                    .selectable_label(selected, label)
+                                    .on_hover_text(path_text.clone());
+                                if response.clicked() {
+                                    state.preset_selected = Some(name.clone());
+                                    state.preset_confirm_delete = None;
+                                    state.preset_name = name.clone();
+                                }
+                                if response.double_clicked() {
+                                    state.preset_selected = Some(name.clone());
+                                    action = Some(PresetUiAction::Load);
+                                }
+                            });
                         }
                     });
             }
@@ -16932,6 +17230,22 @@ fn refresh_browser_settings(state: &mut UiState) {
             if settings.wavetable_folders != state.wavetable_folders {
                 state.wavetable_folders = settings.wavetable_folders.clone();
                 state.wavetable_catalog = None;
+            }
+            let favorite_wavetables: HashSet<String> = settings
+                .favorite_wavetables
+                .into_iter()
+                .map(|key| browser::wavetable_favorite_key(&key))
+                .collect();
+            if favorite_wavetables != state.favorite_wavetables {
+                state.favorite_wavetables = favorite_wavetables;
+            }
+            let favorite_presets: HashSet<String> = settings
+                .favorite_presets
+                .into_iter()
+                .map(|name| browser::preset_favorite_key(&name))
+                .collect();
+            if favorite_presets != state.favorite_presets {
+                state.favorite_presets = favorite_presets;
             }
             set_language(state.language);
             state.settings_loaded = true;
@@ -20092,6 +20406,34 @@ mod tests {
         rects.into_iter().next()
     }
 
+    /// Text color and font size of the first rendered text shape matching `label`.
+    fn rendered_text_style(output: &egui::FullOutput, label: &str) -> Option<(Color32, f32)> {
+        fn collect_shape(
+            shape: &egui::Shape,
+            label: &str,
+            styles: &mut Vec<(Color32, f32)>,
+        ) {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    if let Some(section) = text.galley.job.sections.first() {
+                        styles.push((section.format.color, section.format.font_id.size));
+                    }
+                }
+                egui::Shape::Vec(children) => {
+                    for child in children {
+                        collect_shape(child, label, styles);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut styles = Vec::new();
+        for clipped in &output.shapes {
+            collect_shape(&clipped.shape, label, &mut styles);
+        }
+        styles.into_iter().next()
+    }
+
     fn rendered_text_centers(output: &egui::FullOutput, label: &str) -> Vec<Pos2> {
         fn collect_shape(shape: &egui::Shape, label: &str, centers: &mut Vec<Pos2>) {
             match shape {
@@ -21443,6 +21785,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         store.set_duplicate_policy(DuplicatePolicy::HideVst3Duplicates);
+        store.set_favorite_presets(vec!["Lead Bright".to_string()]);
+        store.set_favorite_wavetables(vec!["Basic/Sine HQ.wav".to_string()]);
 
         let host_params = Arc::new(HostParamState::new());
         let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
@@ -21478,6 +21822,8 @@ mod tests {
         headless_browser_frame(&ctx, &mut state, &shared, &status, &snapshot, Vec::new(), 0.0);
         // Settings file selected "hide VST3 duplicates": only the CLAP Gain is shown.
         assert_eq!(state.duplicate_policy, DuplicatePolicy::HideVst3Duplicates);
+        assert!(state.favorite_presets.contains("lead bright"));
+        assert!(state.favorite_wavetables.contains("basic/sine hq.wav"));
         let formats_for_gain: Vec<String> = state
             .browser_groups
             .iter()
@@ -26438,6 +26784,7 @@ mod tests {
                 .chain(layout.wavetable_amp_analog.iter())
                 .chain(layout.wavetable_amp_sliders.iter().map(|(_, rect)| rect))
                 .chain(layout.wavetable_amp_values.iter().map(|(_, rect)| rect))
+                .chain(layout.wavetable_color_swatches.iter().map(|(_, rect)| rect))
             {
                 assert!(
                     rect.min.x >= content.min.x - 0.01
@@ -29178,7 +29525,8 @@ mod tests {
             entry("User/Soft Pad.wav", "Soft Pad", "User", false),
             entry("User/Saw User.wav", "Saw User", "User", false),
         ];
-        let all = filter_wavetable_groups(&entries, "");
+        let no_favorites = HashSet::new();
+        let all = filter_wavetable_groups(&entries, "", false, &no_favorites);
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].folder, "Basic");
         assert_eq!(all[0].entries, vec![0, 1]);
@@ -29186,20 +29534,29 @@ mod tests {
         assert_eq!(all[1].entries, vec![2, 3]);
 
         // A folder match keeps every entry of that folder.
-        let by_folder = filter_wavetable_groups(&entries, "basic");
+        let by_folder = filter_wavetable_groups(&entries, "basic", false, &no_favorites);
         assert_eq!(by_folder.len(), 1);
         assert_eq!(by_folder[0].entries, vec![0, 1]);
 
         // A name/key match filters entries and hides folders without matches.
-        let by_name = filter_wavetable_groups(&entries, "saw");
+        let by_name = filter_wavetable_groups(&entries, "saw", false, &no_favorites);
         assert_eq!(by_name.len(), 2);
         assert_eq!(by_name[0].entries, vec![1]);
         assert_eq!(by_name[1].entries, vec![3]);
 
-        let user_only = filter_wavetable_groups(&entries, "USER/soft");
+        let user_only = filter_wavetable_groups(&entries, "USER/soft", false, &no_favorites);
         assert_eq!(user_only.len(), 1);
         assert_eq!(user_only[0].entries, vec![2]);
-        assert!(filter_wavetable_groups(&entries, "missing").is_empty());
+        assert!(filter_wavetable_groups(&entries, "missing", false, &no_favorites).is_empty());
+
+        // Favorites-only keeps just the starred entries (case-insensitive key match).
+        let favorites: HashSet<String> =
+            HashSet::from([browser::wavetable_favorite_key("User/Saw User.wav")]);
+        let favorite_only = filter_wavetable_groups(&entries, "", true, &favorites);
+        assert_eq!(favorite_only.len(), 1);
+        assert_eq!(favorite_only[0].folder, "User");
+        assert_eq!(favorite_only[0].entries, vec![3]);
+        assert!(filter_wavetable_groups(&entries, "", true, &no_favorites).is_empty());
     }
 
     #[test]
@@ -29254,7 +29611,7 @@ mod tests {
         };
         let ctx = egui::Context::default();
         let mut state = UiState::default();
-        state.canvas.zoom = 0.75;
+        state.canvas.zoom = 0.65;
         let frame = |state: &mut UiState, events: Vec<egui::Event>, time: f64| {
             headless_canvas_frame_with_input(
                 &ctx,
@@ -29298,6 +29655,20 @@ mod tests {
             wt_pos_rect.min.x,
             amplitude_rect.min.x
         );
+        // Editable values use the light-gray wavetable list text at Body-sized font.
+        let expected_value_size = EDITABLE_VALUE_FONT_SIZE * state.canvas.zoom;
+        for value_label in ["20 %", "75 %"] {
+            let (color, size) = rendered_text_style(&output, value_label)
+                .unwrap_or_else(|| panic!("editable value '{value_label}' was not rendered"));
+            assert_eq!(
+                color, TEXT_COLOR,
+                "editable value '{value_label}' must use the light-gray list color"
+            );
+            assert!(
+                (size - expected_value_size).abs() <= 0.1,
+                "editable value '{value_label}' font size {size} must match {expected_value_size}"
+            );
+        }
         let geometry = state.canvas_geometry.expect("canvas geometry");
         let node_layout = build_layouts(&state.canvas, status.graph.as_ref().expect("graph"))
             .into_iter()
@@ -29446,6 +29817,148 @@ mod tests {
     }
 
     #[test]
+    fn preset_favorites_filter_uses_case_insensitive_names() {
+        let presets = vec![
+            PresetEntry {
+                name: "Lead Bright".to_string(),
+                path: PathBuf::from("Lead Bright.json"),
+                modified: None,
+                size: 100,
+            },
+            PresetEntry {
+                name: "Pad Warm".to_string(),
+                path: PathBuf::from("Pad Warm.json"),
+                modified: None,
+                size: 200,
+            },
+        ];
+        let no_favorites = HashSet::new();
+        assert_eq!(filtered_preset_entries(&presets, false, &no_favorites).len(), 2);
+        assert!(filtered_preset_entries(&presets, true, &no_favorites).is_empty());
+        let favorites: HashSet<String> =
+            HashSet::from([browser::preset_favorite_key("lead bright")]);
+        let visible = filtered_preset_entries(&presets, true, &favorites);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].name, "Lead Bright");
+    }
+
+    #[test]
+    fn wavetable_theme_swatches_apply_macro_colors_and_persist() {
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        shared.request_add_module_at(ModuleKind::Wavetable, Some((260.0, 20.0)));
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.module_kind == Some(ModuleKind::Wavetable))
+        });
+        let node = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Wavetable))
+            .expect("wavetable node")
+            .clone();
+        let control = node.module.clone().expect("wavetable control");
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        state.canvas.zoom = 0.55;
+        let frame = |state: &mut UiState, events: Vec<egui::Event>, time: f64| {
+            headless_canvas_frame_with_input(
+                &ctx,
+                state,
+                &shared,
+                &status,
+                events,
+                Some(time),
+                Modifiers::NONE,
+            )
+        };
+        let _ = frame(&mut state, Vec::new(), 0.0);
+        let _ = frame(&mut state, Vec::new(), 0.1);
+        let geometry = state.canvas_geometry.expect("canvas geometry");
+        let node_layout = build_layouts(&state.canvas, status.graph.as_ref().expect("graph"))
+            .into_iter()
+            .find(|layout| layout.id == node.id)
+            .expect("wavetable layout");
+        let content = module_content_rect(&node, node_layout.rect);
+        let layout = module_control_layout(ModuleKind::Wavetable, content);
+        assert_eq!(
+            layout.wavetable_color_swatches.len(),
+            MACRO_COLOR_PALETTE.len()
+        );
+        let click_at_pos = |state: &mut UiState, position: Pos2, time: f64| {
+            let _ = frame(
+                state,
+                vec![
+                    egui::Event::PointerMoved(position),
+                    pointer_button_event(position, PointerButton::Primary, true),
+                ],
+                time,
+            );
+            let _ = frame(
+                state,
+                vec![
+                    egui::Event::PointerMoved(position),
+                    pointer_button_event(position, PointerButton::Primary, false),
+                ],
+                time + 0.05,
+            );
+        };
+        let target_color = MACRO_COLOR_PALETTE[2];
+        let swatch = rect_to_screen(
+            geometry.origin,
+            geometry.view,
+            layout.wavetable_color_swatches[2].1,
+        );
+        click_at_pos(&mut state, swatch.center(), 0.3);
+        assert_eq!(
+            control.theme_color(),
+            Some(target_color),
+            "clicking a theme swatch must apply its macro palette color"
+        );
+        let recolored = frame(&mut state, Vec::new(), 0.5);
+        assert_eq!(
+            rendered_text_style(&recolored, "Amplitude")
+                .expect("Amplitude label after recoloring")
+                .0,
+            Color32::from_rgb(target_color[0], target_color[1], target_color[2]),
+            "the whole Wavetable module theme must follow the selected swatch"
+        );
+        assert!(
+            wait_until(
+                || {
+                    slot.persisted_patch()
+                        .snapshot()
+                        .nodes
+                        .iter()
+                        .find(|entry| entry.id == node.id)
+                        .and_then(|entry| entry.module.as_ref())
+                        .and_then(|module| module.theme_color)
+                        == Some(target_color)
+                },
+                Duration::from_secs(5)
+            ),
+            "the Wavetable theme color must be saved in the patch"
+        );
+        // Clicking the selected swatch again restores the default crimson accent.
+        click_at_pos(&mut state, swatch.center(), 0.9);
+        assert_eq!(control.theme_color(), None);
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
     fn wavetable_dropdown_folders_start_collapsed_and_stay_open_while_toggling() {
         let host = Arc::new(HostParamState::new());
         let mut slot = PluginSlot::new(Arc::clone(&host), Arc::new(|_, _| {}));
@@ -29545,8 +30058,56 @@ mod tests {
             }
         }
         let expanded = expanded.expect("expanded Basic folder should list its entries");
-        let basic_again = rendered_text_center(&expanded, "Basic")
-            .expect("Basic folder header after expanding");
+        // Starring a wavetable row adds it to favorites without closing the dropdown.
+        let sine = rendered_text_center(&expanded, "Sine HQ")
+            .expect("Sine HQ entry in the expanded Basic folder");
+        let star = rendered_text_centers(&expanded, "☆")
+            .into_iter()
+            .min_by(|left, right| {
+                (left.y - sine.y)
+                    .abs()
+                    .partial_cmp(&(right.y - sine.y).abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .expect("unfavorited entry star in the wavetable dropdown");
+        assert!(
+            (star.y - sine.y).abs() < 12.0,
+            "star {star:?} should belong to the Sine HQ row {sine:?}"
+        );
+        click(&mut state, star, 0.60);
+        assert!(
+            ctx.memory(|memory| memory.any_popup_open()),
+            "starring a wavetable must not close the dropdown"
+        );
+        let favorite_key = browser::wavetable_favorite_key("Basic/Sine HQ.wav");
+        assert!(
+            state.favorite_wavetables.contains(&favorite_key),
+            "clicking the star must add the wavetable key to favorites"
+        );
+        // Toggling the Favorites-only filter keeps only favorite entries and the popup open.
+        let favorites_only = rendered_text_center(&expanded, "Favorites only")
+            .expect("Favorites only toggle in the wavetable dropdown");
+        click(&mut state, favorites_only, 0.70);
+        assert!(state.wavetable_favorites_only);
+        assert!(
+            ctx.memory(|memory| memory.any_popup_open()),
+            "enabling the favorites filter must not close the dropdown"
+        );
+        let mut filtered = None;
+        for step in 0..12 {
+            let output = frame(&mut state, Vec::new(), 0.75 + step as f64 * 0.04);
+            if rendered_text_center(&output, "Sine HQ").is_some() {
+                filtered = Some(output);
+                break;
+            }
+        }
+        let filtered = filtered.expect("favorite Sine HQ must stay listed");
+        assert!(
+            rendered_text_center(&filtered, "Triangle").is_none(),
+            "favorites-only filter must hide non-favorite wavetables"
+        );
+        let basic_again = rendered_text_center(&filtered, "Basic")
+            .expect("Basic folder header after filtering favorites");
         click(&mut state, basic_again, 0.90);
         assert!(
             ctx.memory(|memory| memory.any_popup_open()),

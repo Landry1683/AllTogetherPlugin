@@ -128,6 +128,12 @@ pub struct BrowserSettings {
     /// Additional user folders scanned for wavetable generator presets (`.wt` and `.wav`).
     #[serde(default)]
     pub wavetable_folders: Vec<String>,
+    /// Favorite patch preset names (lowercase keys).
+    #[serde(default)]
+    pub favorite_presets: Vec<String>,
+    /// Favorite wavetable preset keys (lowercase keys).
+    #[serde(default)]
+    pub favorite_wavetables: Vec<String>,
 }
 
 /// Normalizes a plugin name for duplicate detection (trimmed, whitespace collapsed, lowercase).
@@ -136,6 +142,16 @@ pub fn normalize_plugin_name(name: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
+}
+
+/// Stable case-insensitive key of a saved patch preset used for favorites.
+pub fn preset_favorite_key(name: &str) -> String {
+    name.trim().to_lowercase()
+}
+
+/// Stable case-insensitive key of a wavetable entry used for favorites.
+pub fn wavetable_favorite_key(key: &str) -> String {
+    key.trim().replace('\\', "/").to_lowercase()
 }
 
 /// Stable, case-insensitive key identifying a scanned plugin across cache rescans/restarts.
@@ -512,6 +528,10 @@ struct BrowserSettingsFile {
     language: Language,
     #[serde(default)]
     wavetable_folders: Vec<String>,
+    #[serde(default)]
+    favorite_presets: Vec<String>,
+    #[serde(default)]
+    favorite_wavetables: Vec<String>,
 }
 
 impl BrowserSettingsFile {
@@ -524,6 +544,8 @@ impl BrowserSettingsFile {
             panel_width: self.panel_width.filter(|width| width.is_finite()),
             language: self.language,
             wavetable_folders: self.wavetable_folders,
+            favorite_presets: self.favorite_presets,
+            favorite_wavetables: self.favorite_wavetables,
         }
     }
 }
@@ -582,6 +604,8 @@ pub fn save_browser_settings_file(path: &Path, settings: &BrowserSettings) -> Re
         panel_width: settings.panel_width,
         language: settings.language,
         wavetable_folders: settings.wavetable_folders.clone(),
+        favorite_presets: settings.favorite_presets.clone(),
+        favorite_wavetables: settings.favorite_wavetables.clone(),
     })
     .map_err(|err| tr_fmt!("could not serialize settings: {err}", "sérialisation des réglages impossible : {err}"))?;
     let file_name = path
@@ -743,6 +767,16 @@ impl BrowserSettingsStore {
     /// Updates the user wavetable folders scanned by the wavetable generator and persists them.
     pub fn set_wavetable_folders(&self, folders: Vec<String>) {
         self.update_settings(|settings| settings.wavetable_folders = folders);
+    }
+
+    /// Updates the favorite patch presets and persists them.
+    pub fn set_favorite_presets(&self, favorites: Vec<String>) {
+        self.update_settings(|settings| settings.favorite_presets = favorites);
+    }
+
+    /// Updates the favorite wavetable presets and persists them.
+    pub fn set_favorite_wavetables(&self, favorites: Vec<String>) {
+        self.update_settings(|settings| settings.favorite_wavetables = favorites);
     }
 }
 
@@ -1307,6 +1341,8 @@ mod tests {
             panel_width: Some(280.0),
             language: Language::Fr,
             wavetable_folders: vec!["C:\\Wavetables".to_string()],
+            favorite_presets: vec!["my-preset".to_string()],
+            favorite_wavetables: vec!["basic/sine.wt".to_string()],
         };
         save_browser_settings_file(&path, &settings).expect("save settings");
         let (loaded, warning) = load_browser_settings_file(&path);

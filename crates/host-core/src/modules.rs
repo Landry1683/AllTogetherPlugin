@@ -2496,6 +2496,8 @@ pub struct ModuleState {
     pub sequencer_steps: [f32; MODULE_SEQUENCER_MAX_STEPS],
     /// Wavetable key of the wavetable generator (relative built-in path or absolute user path).
     pub wavetable: String,
+    /// Wavetable module theme color (RGB from the macro palette); `None` = default accent.
+    pub theme_color: Option<[u8; 3]>,
 }
 
 impl ModuleState {
@@ -2535,6 +2537,7 @@ impl ModuleState {
             splitter_rest_enabled: false,
             sequencer_steps,
             wavetable,
+            theme_color: None,
         }
     }
 
@@ -2566,6 +2569,7 @@ impl ModuleState {
             self.wavetable = wavetable::DEFAULT_WAVETABLE_KEY.to_string();
         } else if self.kind != ModuleKind::Wavetable {
             self.wavetable.clear();
+            self.theme_color = None;
         }
         self
     }
@@ -2681,8 +2685,33 @@ pub struct ModuleControl {
     sequencer_steps: [AtomicU32; MODULE_SEQUENCER_MAX_STEPS],
     /// Selected wavetable key for wavetable generator modules (loader/UI threads only).
     wavetable: Mutex<String>,
+    /// Wavetable module theme color encoded as `THEME_COLOR_FLAG | 0xRRGGBB` (0 = default).
+    theme_color: AtomicU32,
     /// Loaded wavetable shared with the UI 3D preview (module/loader/UI threads only).
     wavetable_preview: Mutex<Option<Arc<Wavetable>>>,
+}
+
+/// Bit set in the encoded [`ModuleControl::theme_color`] value when a custom color is selected.
+const THEME_COLOR_FLAG: u32 = 1 << 24;
+
+fn encode_theme_color(color: Option<[u8; 3]>) -> u32 {
+    match color {
+        Some([r, g, b]) => {
+            THEME_COLOR_FLAG | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)
+        }
+        None => 0,
+    }
+}
+
+fn decode_theme_color(bits: u32) -> Option<[u8; 3]> {
+    if bits & THEME_COLOR_FLAG == 0 {
+        return None;
+    }
+    Some([
+        ((bits >> 16) & 0xFF) as u8,
+        ((bits >> 8) & 0xFF) as u8,
+        (bits & 0xFF) as u8,
+    ])
 }
 
 impl std::fmt::Debug for ModuleControl {
@@ -2725,6 +2754,7 @@ impl ModuleControl {
             splitter_rest_enabled: AtomicBool::new(state.splitter_rest_enabled),
             sequencer_steps,
             wavetable: Mutex::new(state.wavetable.clone()),
+            theme_color: AtomicU32::new(encode_theme_color(state.theme_color)),
             wavetable_preview: Mutex::new(None),
         }
     }
@@ -2894,7 +2924,13 @@ impl ModuleControl {
             splitter_rest_enabled,
             sequencer_steps,
             wavetable: self.wavetable_path(),
+            theme_color: self.theme_color(),
         }
+    }
+
+    /// Custom theme color of a Wavetable module (`None` = default crimson accent).
+    pub fn theme_color(&self) -> Option<[u8; 3]> {
+        decode_theme_color(self.theme_color.load(Ordering::Acquire))
     }
 
     /// Replaces the full state (parameters + module-specific configuration). Ignores states of a
@@ -2932,6 +2968,8 @@ impl ModuleControl {
         if let Ok(mut wavetable) = self.wavetable.lock() {
             *wavetable = state.wavetable.clone();
         }
+        self.theme_color
+            .store(encode_theme_color(state.theme_color), Ordering::Release);
         true
     }
 }
@@ -9409,5 +9447,23 @@ mod tests {
             half_gain,
             full_velocity
         );
+    }
+
+    #[test]
+    fn wavetable_theme_color_round_trips_and_clears_for_non_wavetable() {
+        let mut state = ModuleState::default_for(ModuleKind::Wavetable);
+        assert_eq!(state.theme_color, None);
+        state.theme_color = Some([46, 230, 107]);
+        let control = ModuleControl::new(&state);
+        assert_eq!(control.theme_color(), Some([46, 230, 107]));
+        assert_eq!(control.state().theme_color, Some([46, 230, 107]));
+        let mut updated = state.clone();
+        updated.theme_color = Some([0, 212, 255]);
+        assert!(control.set_state(&updated));
+        assert_eq!(control.theme_color(), Some([0, 212, 255]));
+        assert_eq!(control.state().theme_color, Some([0, 212, 255]));
+        let mut other = ModuleState::default_for(ModuleKind::Lfo);
+        other.theme_color = Some([1, 2, 3]);
+        assert_eq!(other.sanitized().theme_color, None);
     }
 }

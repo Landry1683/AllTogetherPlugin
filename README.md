@@ -189,7 +189,10 @@ in a CLAP DAW (REAPER, Bitwig, etc.).
   without rebuilding the audio stream), **Wavetable folders** (additional user
   folders scanned recursively for `.wt` and `.wav` generator presets; the bundled
   `assets/wavetables` library is always available), **Language** (`English` by default,
-  `Français`), VST3/CLAP duplicates, classification folders and list sorting. Changing the language applies immediately to the entire interface
+  `Français`), VST3/CLAP duplicates, classification folders and list sorting. The **Patch
+  presets** window also supports favorites: each preset row has a star (`☆`/`★`), a
+  `Favorites only` filter hides non-favorite presets, and the favorite list is persisted in
+  `browser-settings.json`. Changing the language applies immediately to the entire interface
   (labels, tooltips, dialogs, module node and parameter names, error messages) and is saved to
   `browser-settings.json` in the application data folder (`%APPDATA%\AllTogetherPlugin` on
   Windows, `$XDG_CONFIG_HOME/AllTogetherPlugin` or `~/.config/AllTogetherPlugin` on Linux) with
@@ -466,25 +469,32 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
   - **middle storey**: wavetable selector with chevron previous/next buttons and a searchable
     dropdown with collapsible folder headers (`Basic`, `Generated`, `Oneshot`, `Rhythmic`,
     `Sampled`, `Scripted`, `Waldorf` plus user folders; all folders start collapsed, toggling a
-    folder keeps the dropdown open, and its solid scrollbar is flush with the right edge), a **3D
-    waterfall wavetable view** on a dark backdrop: 40 thin crimson/rose wireframe curves stacked
-    back-to-front (frame 1 at the bottom, largest and most opaque, later frames receding upwards,
-    shrinking, shifting right and fading) with the current frame highlighted on top in bright
-    pink, an enlarged `WT Pos` slider (0 to 100%, morphs between frames; its left edge is widened
-    toward the label and the label shares the `Amplitude` header's left alignment) and a
-    `Folders...` button that adds user wavetable folders to the Settings list; supports `.wt`
-    (`vawt` int16/float32) and `.wav` (RIFF PCM 16/24/32-bit and float 32/64-bit, mono, with
-    frame size from `smpl` / `srge` / `clm ` or inferred);
+    folder keeps the dropdown open, and its solid scrollbar is flush with the right edge). Each
+    entry has a favorite star (`☆`/`★`) and the dropdown offers a `Favorites only` filter;
+    favorites are saved in `browser-settings.json`. A **3D waterfall wavetable view** on a dark
+    backdrop shows 40 thin wireframe curves in the module theme color stacked back-to-front
+    (frame 1 at the bottom, largest and most opaque, later frames receding upwards, shrinking,
+    shifting right and fading) with the current frame highlighted on top in a brighter shade, an
+    enlarged `WT Pos` slider (0 to 100%, morphs between frames; its left edge is widened toward
+    the label and the label shares the `Amplitude` header's left alignment) and a `Folders...`
+    button that adds user wavetable folders to the Settings list; supports `.wt` (`vawt`
+    int16/float32) and `.wav` (RIFF PCM 16/24/32-bit and float 32/64-bit, mono, with frame size
+    from `smpl` / `srge` / `clm ` or inferred);
   - **bottom storey**: `Unison` (`Voices` 1 to 16, `Detune` 0 to 100%), `Phase` (0 to 360°) and
-    `Phase spread` (0 to 100%) with enlarged knobs and larger label/value text;
+    `Phase spread` (0 to 100%) with enlarged knobs and larger label text;
   - **fourth storey — Amplitude/VCA**: `Amplitude` graph (filled envelope curve in the Wavetable
     color) with `D`/`A` envelope mode buttons (Digital = linear segments, Analog = exponential
     segments) and vertical sliders `A`, `D`, `S`, `R` (Attack, Decay, Release 1 ms to 10 s
     logarithmic, Sustain 0 to 100%), plus the `AMP` group with `Vel` (velocity sensitivity 0 to
     100%) and `Gain` (-60 to +12 dB); each slider has an editable value box underneath (click to
-    type a value with the keyboard, Enter commits, Escape cancels, double click resets). All texts
-    and sliders of the Wavetable card (including the preset selector, `WT Pos` and `Folders...`)
-    use the same crimson/rose accent as its wireframe;
+    type a value with the keyboard, Enter commits, Escape cancels, double click resets). Every
+    editable value in the Wavetable card (knob values, selector text, `WT Pos` and amplitude
+    value boxes) uses the same light-gray text color and Body font size as the wavetable dropdown
+    list; labels, controls and sliders follow the module theme color;
+  - **theme color swatches**: the bottom row of the Wavetable card offers the 8 macro color
+    palette swatches; clicking one recolors the whole module (labels, controls, graph, selector,
+    sliders and wireframe) and is saved with the patch (`theme_color` on the module state), while
+    clicking the selected swatch again restores the default crimson accent;
   - **audio engine**: polyphonic voices (up to 24 notes, each with up to 16 detuned unison
     oscillators spread in stereo), per-voice VCA ADSR envelope (Attack -> Decay -> Sustain ->
     Release from the current level when the key is released, with Digital/Analog modes), velocity
