@@ -4128,16 +4128,22 @@ fn paint_wavetable_module_labels(
     }
 }
 
+/// Dark backdrop of the Wavetable 3D wireframe view.
+const WAVETABLE_DISPLAY_BG: Color32 = Color32::from_rgb(27, 27, 30);
+/// Base color of the Wavetable waterfall mesh lines (crimson/rose like a Vital-style wave view).
+const WAVETABLE_MESH_COLOR: Color32 = Color32::from_rgb(226, 52, 98);
+/// Highlight color of the currently selected Wavetable frame.
+const WAVETABLE_CURRENT_COLOR: Color32 = Color32::from_rgb(255, 78, 124);
+
 /// Perspective style of one wavetable frame at `depth` (`0` = first frame, `1` = last frame).
 /// Frame 1 is at the bottom, full-size and most opaque; later frames recede upwards, shrink,
-/// shift right and fade.
+/// shift right and fade, forming a dense wireframe waterfall surface.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct WavetableDepthStyle {
     scale: f32,
     x_shift: f32,
     y_from_top: f32,
     amplitude_factor: f32,
-    fill_alpha: u8,
     stroke_alpha: u8,
 }
 
@@ -4148,19 +4154,14 @@ fn wavetable_depth_style(depth: f32, current: bool) -> WavetableDepthStyle {
         0.0
     };
     WavetableDepthStyle {
-        scale: 1.0 - 0.38 * depth,
-        x_shift: depth * 0.12,
+        scale: 1.0 - 0.28 * depth,
+        x_shift: depth * 0.14,
         y_from_top: 1.0 - depth,
-        amplitude_factor: 1.0 - 0.45 * depth,
-        fill_alpha: if current {
-            52
-        } else {
-            (44.0 - depth * 26.0).max(0.0) as u8
-        },
+        amplitude_factor: 1.0 - 0.22 * depth,
         stroke_alpha: if current {
-            0
+            250
         } else {
-            (180.0 - depth * 130.0).max(0.0) as u8
+            (172.0 - depth * 98.0).max(0.0) as u8
         },
     }
 }
@@ -4188,7 +4189,12 @@ fn paint_module_display(
         return;
     }
     let clipped = painter.with_clip_rect(display);
-    clipped.rect_filled(display, corner_radius(zoom, 3.0), CONTROL_BG);
+    let display_bg = if kind == ModuleKind::Wavetable {
+        WAVETABLE_DISPLAY_BG
+    } else {
+        CONTROL_BG
+    };
+    clipped.rect_filled(display, corner_radius(zoom, 3.0), display_bg);
     clipped.rect_stroke(
         display,
         corner_radius(zoom, 3.0),
@@ -4196,10 +4202,12 @@ fn paint_module_display(
         StrokeKind::Inside,
     );
     let mid_y = display.center().y;
-    clipped.line_segment(
-        [pos2(display.min.x + 2.0, mid_y), pos2(display.max.x - 2.0, mid_y)],
-        Stroke::new(1.0f32, GRID_MAJOR),
-    );
+    if kind != ModuleKind::Wavetable {
+        clipped.line_segment(
+            [pos2(display.min.x + 2.0, mid_y), pos2(display.max.x - 2.0, mid_y)],
+            Stroke::new(1.0f32, GRID_MAJOR),
+        );
+    }
     let wave_stroke = Stroke::new((1.6 * zoom).clamp(1.0, 2.4), accent);
     match kind {
         ModuleKind::Lfo => {
@@ -4826,87 +4834,77 @@ fn paint_module_display(
                 .unwrap_or_else(|| Arc::new(host_core::wavetable::Wavetable::fallback_sine()));
             let position = module_parameter_effective(graph, node_id, 5, control.parameter(5))
                 .clamp(0.0, 1.0);
-            let frame_count = table.wave_count().max(1);
-            let layers = 14usize;
-            let left = display.min.x + 10.0;
-            let right = display.max.x - 10.0;
-            let top = display.min.y + 10.0;
-            let bottom = display.max.y - 24.0;
+            // Dense waterfall wireframe like a Vital-style wavetable view: many thin crimson
+            // curves stacked back-to-front, with the selected frame highlighted in bright pink.
+            let layers = 40usize;
+            let left = display.min.x + display.width() * 0.02;
+            let right = display.max.x - display.width() * 0.02;
+            let top = display.min.y + display.height() * 0.17;
+            let bottom = display.min.y + display.height() * 0.76;
             let mid_x = (left + right) * 0.5;
-            // Frame 1 sits at the bottom, front and largest; later frames recede upwards,
-            // shrink, shift right and fade. Draw back-to-front so the nearest frame overlaps.
-            for layer in (0..layers).rev() {
-                let depth = layer as f32 / (layers - 1) as f32;
-                let frame_index = if frame_count <= 1 {
-                    0
-                } else {
-                    ((depth * (frame_count - 1) as f32).round() as usize)
-                        .min(frame_count - 1)
-                };
-                let frame = table.frame(frame_index);
-                let current = (depth - position).abs() < 0.065;
+            let points_count = 64usize;
+            let draw_frame = |depth: f32, current: bool| {
                 let style = wavetable_depth_style(depth, current);
                 let half = (right - left) * 0.5 * style.scale;
                 let center_x = mid_x + style.x_shift * display.width();
                 let base_y = top + (bottom - top) * style.y_from_top;
-                let amplitude = (display.height() * 0.21) * style.amplitude_factor;
-                let points_count = 40usize;
+                let amplitude = (display.height() * 0.20) * style.amplitude_factor;
                 let mut points = Vec::with_capacity(points_count + 1);
                 for point in 0..=points_count {
                     let phase = point as f32 / points_count as f32;
-                    let sample_pos = phase * frame.len() as f32;
-                    let index0 = (sample_pos.floor() as usize) % frame.len();
-                    let index1 = (index0 + 1) % frame.len();
-                    let mix = sample_pos - sample_pos.floor();
-                    let value = frame[index0] + (frame[index1] - frame[index0]) * mix;
+                    let value = table.sample(phase, depth);
                     points.push(pos2(
                         center_x - half + phase * 2.0 * half,
                         base_y - value * amplitude,
                     ));
                 }
-                let fill = Color32::from_rgba_unmultiplied(214, 142, 38, style.fill_alpha);
-                for pair in points.windows(2) {
-                    clipped.add(Shape::convex_polygon(
-                        vec![
-                            pair[0],
-                            pair[1],
-                            pos2(pair[1].x, base_y),
-                            pos2(pair[0].x, base_y),
-                        ],
-                        fill,
-                        Stroke::NONE,
+                if current {
+                    clipped.add(Shape::line(
+                        points.clone(),
+                        Stroke::new(
+                            (4.2 * zoom).clamp(2.4, 5.6),
+                            Color32::from_rgba_unmultiplied(
+                                WAVETABLE_CURRENT_COLOR.r(),
+                                WAVETABLE_CURRENT_COLOR.g(),
+                                WAVETABLE_CURRENT_COLOR.b(),
+                                42,
+                            ),
+                        ),
+                    ));
+                    clipped.add(Shape::line(
+                        points,
+                        Stroke::new(
+                            (1.8 * zoom).clamp(1.2, 2.6),
+                            Color32::from_rgba_unmultiplied(
+                                WAVETABLE_CURRENT_COLOR.r(),
+                                WAVETABLE_CURRENT_COLOR.g(),
+                                WAVETABLE_CURRENT_COLOR.b(),
+                                style.stroke_alpha,
+                            ),
+                        ),
+                    ));
+                } else {
+                    clipped.add(Shape::line(
+                        points,
+                        Stroke::new(
+                            (0.9 * zoom).clamp(0.65, 1.2),
+                            Color32::from_rgba_unmultiplied(
+                                WAVETABLE_MESH_COLOR.r(),
+                                WAVETABLE_MESH_COLOR.g(),
+                                WAVETABLE_MESH_COLOR.b(),
+                                style.stroke_alpha,
+                            ),
+                        ),
                     ));
                 }
-                let stroke = if current {
-                    Stroke::new((2.4 * zoom).clamp(1.6, 3.2), Color32::from_rgb(255, 190, 64))
-                } else {
-                    Stroke::new(
-                        (1.0 * zoom).clamp(0.8, 1.4),
-                        Color32::from_rgba_unmultiplied(
-                            228,
-                            162,
-                            72,
-                            style.stroke_alpha,
-                        ),
-                    )
-                };
-                clipped.add(Shape::line(points, stroke));
+            };
+            for layer in (0..layers).rev() {
+                let depth = layer as f32 / (layers - 1) as f32;
+                draw_frame(depth, false);
             }
-            let foot_font = FontId::proportional((10.0 * zoom).max(1.0));
-            clipped.text(
-                pos2(left, display.max.y - 10.0),
-                Align2::LEFT_CENTER,
-                "3D",
-                foot_font.clone(),
-                TEXT_DIM,
-            );
-            clipped.text(
-                pos2(right, display.max.y - 10.0),
-                Align2::RIGHT_CENTER,
-                format!("{:.0} %", position * 100.0),
-                foot_font,
-                accent,
-            );
+            // Draw the selected frame on top so the active wavetable position stays legible
+            // through the dense mesh.
+            draw_frame(position, true);
         }
         _ => {}
     }
@@ -28463,19 +28461,18 @@ mod tests {
         assert_eq!(front.y_from_top, 1.0, "frame 1 must sit at the bottom");
         assert_eq!(front.x_shift, 0.0);
         assert_eq!(front.amplitude_factor, 1.0);
-        assert!(front.fill_alpha > back.fill_alpha);
         assert!(front.stroke_alpha > back.stroke_alpha);
-        assert!((back.scale - 0.62).abs() < 1e-6);
+        assert!((back.scale - 0.72).abs() < 1e-6);
         assert!(
             (back.y_from_top).abs() < 1e-6,
             "last frame must sit at the top"
         );
         assert!(
-            (back.x_shift - 0.12).abs() < 1e-6,
+            (back.x_shift - 0.14).abs() < 1e-6,
             "last frame shifts right"
         );
         assert!(back.amplitude_factor < front.amplitude_factor);
-        assert!(wavetable_depth_style(0.0, true).fill_alpha > front.fill_alpha);
+        assert!(wavetable_depth_style(0.0, true).stroke_alpha > front.stroke_alpha);
     }
 
     #[test]
@@ -28521,7 +28518,7 @@ mod tests {
         };
         let _ = frame(&mut state, Vec::new(), 0.0);
         let output = frame(&mut state, Vec::new(), 0.1);
-        for label in ["PITCH", "LEVEL", "PAN", "UNISON", "PHASE", "3D", "WT Pos"] {
+        for label in ["PITCH", "LEVEL", "PAN", "UNISON", "PHASE", "WT Pos"] {
             assert!(
                 rendered_text_center(&output, label).is_some(),
                 "wavetable generator label '{label}' was not rendered"

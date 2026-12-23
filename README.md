@@ -465,12 +465,13 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
     `Pan` (L/C/R);
   - **middle storey**: wavetable selector with chevron previous/next buttons and a searchable
     dropdown with collapsible folder headers (`Basic`, `Generated`, `Oneshot`, `Rhythmic`,
-    `Sampled`, `Scripted`, `Waldorf` plus user folders), a **3D perspective wavetable view** (frame 1
-    at the bottom, largest and most opaque, later frames receding upwards, shrinking, shifting
-    right and fading; the current frame is highlighted), a full-width `WT Pos` slider (0 to 100%,
-    morphs between frames) and a `Folders...` button that adds user wavetable folders to the
-    Settings list; supports `.wt` (`vawt` int16/float32) and `.wav` (RIFF PCM 16/24/32-bit and
-    float 32/64-bit, mono, with frame size from `smpl` / `srge` / `clm ` or inferred);
+    `Sampled`, `Scripted`, `Waldorf` plus user folders), a **3D waterfall wavetable view** on a
+    dark backdrop: 40 thin crimson/rose wireframe curves stacked back-to-front (frame 1 at the
+    bottom, largest and most opaque, later frames receding upwards, shrinking, shifting right and
+    fading) with the current frame highlighted on top in bright pink, a full-width `WT Pos` slider
+    (0 to 100%, morphs between frames) and a `Folders...` button that adds user wavetable folders
+    to the Settings list; supports `.wt` (`vawt` int16/float32) and `.wav` (RIFF PCM 16/24/32-bit
+    and float 32/64-bit, mono, with frame size from `smpl` / `srge` / `clm ` or inferred);
   - **bottom storey** (moved down to use the full card height): `Unison` (`Voices` 1 to 16,
     `Detune` 0 to 100%), `Phase` (0 to 360°) and `Phase spread` (0 to 100%);
   - **audio engine**: polyphonic voices (up to 24 notes, each with up to 16 detuned unison
@@ -481,8 +482,7 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
   - every parameter (pitch, octave, level, pan, wavetable position, unison voices/detune, phase and
     phase spread) is exposed to macros, LFO/envelope/step-sequencer/Audio Sidechain modulators,
     MIDI CC, aftertouch, Learn / Learn MIDI CC / Learn Aftertouch, the matrix and the DAW generic
-    parameters; the selected
-    wavetable key is saved with the patch;
+    parameters; the selected wavetable key is saved with the patch;
   - **automatic DAW MIDI fallback**: built-in modules with a MIDI input (Wavetable, ADSR Envelope,
     LFO retrigger, Arpeggiator, MIDI processors…) receive the DAW MIDI stream from the Input node
     when they have no explicit incoming MIDI cable, so a Wavetable or an ADSR assigned to its
