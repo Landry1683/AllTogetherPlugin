@@ -84,6 +84,15 @@ fn modulation_connector_color() -> Color32 {
     macro_color(MODULATION_CABLE_RGB)
 }
 
+fn modulation_cable_preview_color() -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        MODULATION_CABLE_RGB[0],
+        MODULATION_CABLE_RGB[1],
+        MODULATION_CABLE_RGB[2],
+        170,
+    )
+}
+
 const LANE_COLORS: [Color32; 8] = [
     ACCENT,
     HIGHLIGHT,
@@ -830,12 +839,23 @@ enum Drag {
     Cable {
         origin: PortOrigin,
     },
+    /// Dragging a modulation cable from a source connector (macro/modulator) to a target node
+    /// connector, or the other way round.
+    ModulationConnect {
+        origin: ModulationDragOrigin,
+    },
     Fader {
         node: NodeId,
         lane: usize,
         start_settings: host_core::graph::MixerLaneSettings,
         moved: bool,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModulationDragOrigin {
+    Source(MacroId),
+    Target(NodeId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -879,6 +899,10 @@ struct NodeLayout {
     collapsed: bool,
     /// Header button rectangle (canvas coordinates) toggling module collapse.
     collapse_toggle: Option<Rect>,
+    /// True when this node accepts Matrix modulation cables on its left connector.
+    modulation_target: bool,
+    /// Matrix modulation source id when this node is a modulator module (right connector).
+    modulation_source: Option<MacroId>,
 }
 
 /// Identifies one modulation cable: every matrix row sharing a source and target node is grouped
@@ -892,8 +916,6 @@ struct ModulationCableKey {
 #[derive(Clone, Copy, Debug)]
 struct ModulationCableLayout {
     key: ModulationCableKey,
-    /// Graph node of the source when the source is a modulator module (LFO, envelope, ...).
-    source_node: Option<NodeId>,
     /// Cubic Bézier control points in screen coordinates.
     from: Pos2,
     c1: Pos2,
@@ -914,6 +936,10 @@ enum Hit {
     Node(NodeId),
     Cable(Connection),
     ModulationCable(ModulationCableKey),
+    /// Source connector on a macro knob or modulator module output (start of a modulation drag).
+    ModulationSource { source: MacroId },
+    /// Target connector on the left side of a plugin/module node.
+    ModulationTarget { node: NodeId },
     Canvas,
 }
 
@@ -932,6 +958,9 @@ struct CanvasMenu {
     target: MenuTarget,
     /// Current page when editing multiple assignments grouped on one modulation cable.
     modulation_page: usize,
+    /// True on the frames right after a graph drag created a draft assignment and the loader has
+    /// not yet published it in `graph.macro_assignments`.
+    modulation_new: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2514,9 +2543,71 @@ fn build_layouts(canvas: &CanvasState, graph: &GraphInfo) -> Vec<NodeLayout> {
                 output_toggle,
                 collapsed,
                 collapse_toggle,
+                modulation_target: matches!(node.kind, NodeKind::Plugin | NodeKind::Module)
+                    && !node.parameters.is_empty(),
+                modulation_source: if node.kind == NodeKind::Module
+                    && node.module_kind.is_some_and(ModuleKind::is_modulator)
+                {
+                    Some(modulator_source_id(node.id))
+                } else {
+                    None
+                },
             }
         })
         .collect()
+}
+
+/// Screen-space anchor of one Matrix modulation source. Returns `(position, leaves vertically)`;
+/// macros leave their knob connector vertically, modulator modules leave their right-side
+/// connector horizontally, and MIDI CCs sit along the canvas left edge.
+fn modulation_source_anchor(
+    source_id: MacroId,
+    canvas: &CanvasState,
+    graph: &GraphInfo,
+    canvas_rect: Rect,
+    origin: Pos2,
+    view: CanvasView,
+    layouts: &[NodeLayout],
+) -> Option<(Pos2, bool)> {
+    if let Some(source_node) = modulator_source_node(source_id) {
+        let layout = layouts.iter().find(|layout| layout.id == source_node)?;
+        return Some((
+            to_screen(
+                origin,
+                view,
+                modulation_source_connector_center(layout.rect),
+            ),
+            false,
+        ));
+    }
+    if let Some(controller) = midi_cc_source_controller(source_id) {
+        // Incoming MIDI CC sources have no graph node: anchor them along the left edge.
+        let y = (canvas_rect.min.y + 24.0 + (controller as f32 % 12.0) * 14.0)
+            .min(canvas_rect.max.y - 12.0);
+        return Some((pos2(canvas_rect.min.x + 6.0, y), false));
+    }
+    // Macro sources must exist in the graph; fall back to a top-edge anchor when the macro strip
+    // has not been laid out yet (headless canvas tests).
+    graph
+        .macros
+        .iter()
+        .find(|definition| definition.id == source_id)?;
+    let index = graph
+        .macros
+        .iter()
+        .position(|definition| definition.id == source_id)
+        .unwrap_or(0);
+    let anchor = canvas
+        .macro_knob_anchors
+        .get(&source_id)
+        .copied()
+        .unwrap_or_else(|| {
+            pos2(
+                canvas_rect.min.x + 32.0 + index as f32 * 34.0,
+                canvas_rect.min.y + 6.0,
+            )
+        });
+    Some((anchor, true))
 }
 
 /// Builds the purple modulation cables representing Matrix assignments in the graph. Rows that
@@ -2557,45 +2648,20 @@ fn build_modulation_cables(
             view,
             modulation_target_connector_center(target_layout.rect),
         );
-        let (from, source_node, from_vertical) =
-            if let Some(source_node) = modulator_source_node(assignment.macro_id) {
-                let Some(source_layout) = layouts.iter().find(|layout| layout.id == source_node)
-                else {
-                    continue;
-                };
-                let from = to_screen(
-                    origin,
-                    view,
-                    modulation_source_connector_center(source_layout.rect),
-                );
-                (from, Some(source_node), false)
-            } else if let Some(controller) = midi_cc_source_controller(assignment.macro_id) {
-                // Incoming MIDI CC sources have no graph node: anchor them along the left edge.
-                let y = (canvas_rect.min.y + 24.0 + (controller as f32 % 12.0) * 14.0)
-                    .min(canvas_rect.max.y - 12.0);
-                (pos2(canvas_rect.min.x + 6.0, y), None, false)
-            } else {
-                let anchor = canvas
-                    .macro_knob_anchors
-                    .get(&assignment.macro_id)
-                    .copied()
-                    .unwrap_or_else(|| {
-                        let index = graph
-                            .macros
-                            .iter()
-                            .position(|definition| definition.id == assignment.macro_id)
-                            .unwrap_or(0);
-                        pos2(
-                            canvas_rect.min.x + 32.0 + index as f32 * 34.0,
-                            canvas_rect.min.y + 6.0,
-                        )
-                    });
-                (anchor, None, true)
-            };
+        let Some((from, from_vertical)) = modulation_source_anchor(
+            assignment.macro_id,
+            canvas,
+            graph,
+            canvas_rect,
+            origin,
+            view,
+            layouts,
+        ) else {
+            continue;
+        };
         let (c1, c2) = modulation_cable_controls(from, to, view.zoom, from_vertical);
         cables.push(ModulationCableLayout {
             key,
-            source_node,
             from,
             c1,
             c2,
@@ -2603,6 +2669,59 @@ fn build_modulation_cables(
         });
     }
     cables
+}
+
+/// Snaps a modulation drag pointer to a target node's left connector.
+fn modulation_target_at_pointer(
+    pointer: Pos2,
+    origin: Pos2,
+    view: CanvasView,
+    layouts: &[NodeLayout],
+) -> Option<NodeId> {
+    let radius = (14.0 * view.zoom).clamp(12.0, 20.0);
+    layouts.iter().rev().find_map(|layout| {
+        if !layout.modulation_target {
+            return None;
+        }
+        let center = to_screen(
+            origin,
+            view,
+            modulation_target_connector_center(layout.rect),
+        );
+        (pointer.distance(center) <= radius).then_some(layout.id)
+    })
+}
+
+/// Snaps a modulation drag pointer to a macro knob connector or a modulator module output
+/// connector.
+fn modulation_source_at_pointer(
+    pointer: Pos2,
+    canvas: &CanvasState,
+    origin: Pos2,
+    view: CanvasView,
+    layouts: &[NodeLayout],
+) -> Option<MacroId> {
+    let radius = (14.0 * view.zoom).clamp(12.0, 20.0);
+    if let Some(source) = layouts.iter().rev().find_map(|layout| {
+        let source = layout.modulation_source?;
+        let center = to_screen(
+            origin,
+            view,
+            modulation_source_connector_center(layout.rect),
+        );
+        (pointer.distance(center) <= radius).then_some(source)
+    }) {
+        return Some(source);
+    }
+    canvas
+        .macro_knob_anchors
+        .iter()
+        .filter_map(|(source, center)| {
+            let distance = pointer.distance(*center);
+            (distance <= 14.0).then_some((distance, *source))
+        })
+        .min_by(|left, right| left.0.total_cmp(&right.0))
+        .map(|(_, source)| source)
 }
 
 fn layout_rect(layouts: &[NodeLayout], node: NodeId) -> Option<Rect> {
@@ -3236,6 +3355,31 @@ fn hit_test_with_modulation(
             kind: port.kind,
             is_output: port.is_output,
         });
+    }
+    // Modulation source/target connectors are always visible and draggable; test them before
+    // cables and node bodies so grabbing a connector near an existing cable starts a drag.
+    let connector_radius = (12.0 * view.zoom).clamp(10.0, 18.0);
+    for layout in layouts.iter().rev() {
+        if layout.modulation_target {
+            let center = to_screen(
+                origin,
+                view,
+                modulation_target_connector_center(layout.rect),
+            );
+            if pointer.distance(center) <= connector_radius {
+                return Hit::ModulationTarget { node: layout.id };
+            }
+        }
+        if let Some(source) = layout.modulation_source {
+            let center = to_screen(
+                origin,
+                view,
+                modulation_source_connector_center(layout.rect),
+            );
+            if pointer.distance(center) <= connector_radius {
+                return Hit::ModulationSource { source };
+            }
+        }
     }
     // Cables are painted above the node cards: test them before node bodies so hovering a cable
     // crossing a node highlights the cable. When an audio/MIDI cable and a modulation cable
@@ -4819,57 +4963,50 @@ fn paint_modulation_connector(
 }
 
 /// Draws the purple modulation input connector on the left side of every targetable node
-/// (plugin or module exposing parameters) and source connector on the right side of modulator
-/// module sources. Cables terminate on these connectors.
+/// (plugin or module exposing parameters) and source connector on the right side of every
+/// modulator module. Both source and target connectors are always visible, even without any
+/// assignment, and are used as drag handles to create modulation cables.
 #[allow(clippy::too_many_arguments)]
 fn paint_modulation_connectors(
     painter: &egui::Painter,
     origin: Pos2,
     view: CanvasView,
     layouts: &[NodeLayout],
-    graph: &GraphInfo,
     cables: &[ModulationCableLayout],
     hovered: Option<ModulationCableKey>,
     active: Option<ModulationCableKey>,
+    hovered_target: Option<NodeId>,
+    hovered_source: Option<MacroId>,
 ) {
     for layout in layouts {
-        let Some(node) = graph.nodes.iter().find(|node| node.id == layout.id) else {
-            continue;
-        };
-        if !matches!(node.kind, NodeKind::Plugin | NodeKind::Module)
-            || node.parameters.is_empty()
-        {
-            continue;
+        if layout.modulation_target {
+            let center = to_screen(
+                origin,
+                view,
+                modulation_target_connector_center(layout.rect),
+            );
+            let highlighted = hovered_target == Some(layout.id)
+                || cables.iter().any(|cable| {
+                    cable.key.node == layout.id
+                        && (hovered == Some(cable.key)
+                            || active == Some(cable.key))
+                });
+            paint_modulation_connector(painter, center, view.zoom, highlighted);
         }
-        let center = to_screen(
-            origin,
-            view,
-            modulation_target_connector_center(layout.rect),
-        );
-        let highlighted = cables.iter().any(|cable| {
-            cable.key.node == layout.id
-                && (hovered == Some(cable.key) || active == Some(cable.key))
-        });
-        paint_modulation_connector(painter, center, view.zoom, highlighted);
-    }
-    let mut seen_sources: HashSet<NodeId> = HashSet::new();
-    for cable in cables {
-        let Some(source_node) = cable.source_node else {
-            continue;
-        };
-        if !seen_sources.insert(source_node) {
-            continue;
+        if let Some(source) = layout.modulation_source {
+            let center = to_screen(
+                origin,
+                view,
+                modulation_source_connector_center(layout.rect),
+            );
+            let highlighted = hovered_source == Some(source)
+                || cables.iter().any(|cable| {
+                    cable.key.source == source
+                        && (hovered == Some(cable.key)
+                            || active == Some(cable.key))
+                });
+            paint_modulation_connector(painter, center, view.zoom, highlighted);
         }
-        let Some(layout) = layouts.iter().find(|layout| layout.id == source_node) else {
-            continue;
-        };
-        let center = to_screen(
-            origin,
-            view,
-            modulation_source_connector_center(layout.rect),
-        );
-        let highlighted = hovered == Some(cable.key) || active == Some(cable.key);
-        paint_modulation_connector(painter, center, view.zoom, highlighted);
     }
 }
 
@@ -8590,8 +8727,11 @@ fn handle_canvas_input(
     let origin = canvas_rect.min;
     let pointer_screen = ui.input(|input| input.pointer.latest_pos());
     let canvas_contains = pointer_screen.is_some_and(|p| canvas_rect.contains(p));
-    let over_overlay = pointer_screen
-        .is_some_and(|p| overlay_rects.iter().any(|rect| rect.contains(p)));
+    // Any open egui popup (for example a ComboBox opened inside a context menu) captures the
+    // pointer: canvas clicks underneath must not clear the menu or start node drags.
+    let popup_open = ui.memory(|memory| memory.any_popup_open());
+    let over_overlay = popup_open
+        || pointer_screen.is_some_and(|p| overlay_rects.iter().any(|rect| rect.contains(p)));
 
     // Keyboard shortcuts (ignored while a text field has focus, e.g. the patch title).
     let text_focus = ui.ctx().wants_keyboard_input();
@@ -8633,7 +8773,6 @@ fn handle_canvas_input(
     // those floating lists must scroll the list, not change the graph zoom even when the pointer
     // leaves the menu/frame rectangle.
     let scroll = ui.input(|input| input.raw_scroll_delta);
-    let popup_open = ui.memory(|memory| memory.any_popup_open());
     if !over_overlay
         && canvas.menu.is_none()
         && !popup_open
@@ -8823,6 +8962,20 @@ fn handle_canvas_input(
                         canvas.selected_node = None;
                         canvas.drag = Drag::None;
                     }
+                    Hit::ModulationSource { source } => {
+                        canvas.selected_connection = None;
+                        canvas.selected_node = None;
+                        canvas.drag = Drag::ModulationConnect {
+                            origin: ModulationDragOrigin::Source(source),
+                        };
+                    }
+                    Hit::ModulationTarget { node } => {
+                        canvas.selected_connection = None;
+                        canvas.selected_node = None;
+                        canvas.drag = Drag::ModulationConnect {
+                            origin: ModulationDragOrigin::Target(node),
+                        };
+                    }
                     Hit::Canvas => {
                         canvas.selected_node = None;
                         canvas.selected_connection = None;
@@ -8904,7 +9057,9 @@ fn handle_canvas_input(
                     canvas.pan += pointer_delta;
                 }
             }
-            Drag::Cable { .. } | Drag::None => {}
+            Drag::Cable { .. }
+            | Drag::ModulationConnect { .. }
+            | Drag::None => {}
         }
 
         // Release.
@@ -8961,6 +9116,64 @@ fn handle_canvas_input(
                                     )
                                 };
                                 shared.request_connect(from, to, port_origin.kind);
+                            }
+                        }
+                    }
+                }
+                Drag::ModulationConnect { origin: drag_origin } => {
+                    if let Some(pointer) = pointer_screen {
+                        let connection = match drag_origin {
+                            ModulationDragOrigin::Source(source) => {
+                                modulation_target_at_pointer(pointer, origin, view, layouts)
+                                    .map(|node| (source, node))
+                            }
+                            ModulationDragOrigin::Target(node) => {
+                                modulation_source_at_pointer(
+                                    pointer,
+                                    canvas,
+                                    origin,
+                                    view,
+                                    layouts,
+                                )
+                                .map(|source| (source, node))
+                            }
+                        };
+                        if let Some((source, node)) = connection {
+                            let exists = graph.macro_assignments.iter().any(|assignment| {
+                                assignment.macro_id == source && assignment.node == node
+                            });
+                            if exists
+                                || macro_assignment_count(graph, source)
+                                    < MAX_ASSIGNMENTS_PER_MACRO
+                            {
+                                if !exists {
+                                    shared.request_add_macro_assignment(
+                                        source,
+                                        node,
+                                        UNSET_TARGET_PARAMETER,
+                                    );
+                                }
+                                let canvas_pos = screen_to_canvas(origin, view, pointer);
+                                canvas.menu = Some(CanvasMenu {
+                                    screen_pos: pointer,
+                                    canvas_pos: (canvas_pos.x, canvas_pos.y),
+                                    target: MenuTarget::ModulationCable(
+                                        ModulationCableKey { source, node },
+                                    ),
+                                    modulation_page: 0,
+                                    modulation_new: !exists,
+                                });
+                                canvas.menu_rect = None;
+                                canvas.menu_fresh = true;
+                            } else {
+                                *local_error = Some((
+                                    tr_fmt!(
+                                        "Source is full ({} assignments maximum) — choose another source.",
+                                        "La source est pleine ({} assignations maximum) — choisissez une autre source.",
+                                        MAX_ASSIGNMENTS_PER_MACRO
+                                    ),
+                                    Instant::now(),
+                                ));
                             }
                         }
                     }
@@ -9025,6 +9238,7 @@ fn handle_canvas_input(
                     canvas_pos: (canvas_pos.x, canvas_pos.y),
                     target,
                     modulation_page: 0,
+                    modulation_new: false,
                 });
                 canvas.menu_fresh = true;
             }
@@ -9124,7 +9338,13 @@ fn show_context_menu(
             .collect(),
         _ => Vec::new(),
     };
-    if matches!(menu.target, MenuTarget::ModulationCable(_)) && modulation_rows.is_empty() {
+    if !modulation_rows.is_empty() {
+        menu.modulation_new = false;
+    }
+    if matches!(menu.target, MenuTarget::ModulationCable(_))
+        && modulation_rows.is_empty()
+        && !menu.modulation_new
+    {
         canvas.menu = None;
         canvas.menu_rect = None;
         return;
@@ -9423,6 +9643,18 @@ fn show_context_menu(
                                 tr("Missing target node", "Nœud cible manquant").to_string()
                             });
                         let total = modulation_rows.len();
+                        if total == 0 {
+                            ui.small(
+                                egui::RichText::new(tr(
+                                    "Creating modulation connection…",
+                                    "Création de la connexion de modulation…",
+                                ))
+                                .color(TEXT_DIM),
+                            );
+                            ui.ctx()
+                                .request_repaint_after(Duration::from_millis(30));
+                            return;
+                        }
                         let mut page = menu.modulation_page.min(total.saturating_sub(1));
                         if total > 1 {
                             ui.horizontal(|ui| {
@@ -9707,6 +9939,7 @@ fn show_context_menu(
     canvas.menu_rect = Some(menu_rect);
     if let Some(current) = canvas.menu.as_mut() {
         current.modulation_page = menu.modulation_page;
+        current.modulation_new = menu.modulation_new;
     }
     if let Some(assignment) = modulation_update {
         shared.request_update_macro_assignment(assignment);
@@ -10019,6 +10252,97 @@ fn draw_canvas_inner(
         Some(MenuTarget::ModulationCable(key)) => Some(key),
         _ => None,
     };
+    let mut highlight_modulation_target = match hovered_hit {
+        Some(Hit::ModulationTarget { node }) => Some(node),
+        _ => None,
+    };
+    let mut highlight_modulation_source = match hovered_hit {
+        Some(Hit::ModulationSource { source }) => Some(source),
+        _ => None,
+    };
+    let mut modulation_preview: Option<(Pos2, Pos2, Pos2, Pos2)> = None;
+    if let Drag::ModulationConnect { origin: drag_origin } = &state.canvas.drag {
+        let drag_origin = *drag_origin;
+        if let Some(pointer) = ui.input(|input| input.pointer.latest_pos()) {
+            match drag_origin {
+                ModulationDragOrigin::Source(source) => {
+                    highlight_modulation_source = Some(source);
+                    if let Some((from, from_vertical)) = modulation_source_anchor(
+                        source,
+                        &state.canvas,
+                        graph,
+                        canvas_rect,
+                        origin,
+                        view,
+                        &layouts,
+                    ) {
+                        let target_node =
+                            modulation_target_at_pointer(pointer, origin, view, &layouts);
+                        if let Some(node) = target_node {
+                            highlight_modulation_target = Some(node);
+                        }
+                        let to = target_node
+                            .and_then(|node| layouts.iter().find(|layout| layout.id == node))
+                            .map(|layout| {
+                                to_screen(
+                                    origin,
+                                    view,
+                                    modulation_target_connector_center(layout.rect),
+                                )
+                            })
+                            .unwrap_or(pointer);
+                        let (c1, c2) = modulation_cable_controls(
+                            from,
+                            to,
+                            view.zoom,
+                            from_vertical,
+                        );
+                        modulation_preview = Some((from, c1, c2, to));
+                    }
+                }
+                ModulationDragOrigin::Target(node) => {
+                    highlight_modulation_target = Some(node);
+                    if let Some(layout) = layouts.iter().find(|layout| layout.id == node) {
+                        let to = to_screen(
+                            origin,
+                            view,
+                            modulation_target_connector_center(layout.rect),
+                        );
+                        let source = modulation_source_at_pointer(
+                            pointer,
+                            &state.canvas,
+                            origin,
+                            view,
+                            &layouts,
+                        );
+                        if let Some(source) = source {
+                            highlight_modulation_source = Some(source);
+                        }
+                        let (from, from_vertical) = source
+                            .and_then(|source| {
+                                modulation_source_anchor(
+                                    source,
+                                    &state.canvas,
+                                    graph,
+                                    canvas_rect,
+                                    origin,
+                                    view,
+                                    &layouts,
+                                )
+                            })
+                            .unwrap_or((pointer, false));
+                        let (c1, c2) = modulation_cable_controls(
+                            from,
+                            to,
+                            view.zoom,
+                            from_vertical,
+                        );
+                        modulation_preview = Some((from, c1, c2, to));
+                    }
+                }
+            }
+        }
+    }
 
     // Update mixer meter decay on the UI side (the audio thread stores block peaks).
     let now = Instant::now();
@@ -10099,6 +10423,17 @@ fn draw_canvas_inner(
             cable.to,
             modulation_cable_color(),
             width,
+        );
+    }
+    if let Some((p0, c1, c2, p3)) = modulation_preview {
+        paint_cubic_cable(
+            &modulation_painter,
+            p0,
+            c1,
+            c2,
+            p3,
+            modulation_cable_preview_color(),
+            2.4,
         );
     }
 
@@ -10265,10 +10600,11 @@ fn draw_canvas_inner(
         origin,
         view,
         &layouts,
-        graph,
         &modulation_cables,
         hovered_modulation,
         active_modulation,
+        highlight_modulation_target,
+        highlight_modulation_source,
     );
     if let Some(port_origin) = drag_cable_origin {
         if let Some(origin_center) = find_port_center(
@@ -11923,10 +12259,50 @@ fn draw_macro_strip(
                                     .color(color)
                                     .size(42.0),
                             );
-                            state.canvas.macro_knob_anchors.insert(
-                                definition.id,
-                                pos2(knob.rect.center().x, knob.rect.max.y),
+                            // Always-visible purple modulation source connector on the macro knob.
+                            let connector_center =
+                                pos2(knob.rect.max.x + 4.0, knob.rect.center().y);
+                            state
+                                .canvas
+                                .macro_knob_anchors
+                                .insert(definition.id, connector_center);
+                            let connector_rect =
+                                Rect::from_center_size(connector_center, vec2(14.0, 14.0));
+                            let connector_response = ui.interact(
+                                connector_rect,
+                                Id::new((
+                                    "together_macro_modulation_connector",
+                                    definition.id,
+                                )),
+                                Sense::click_and_drag(),
                             );
+                            let pointer = ui.input(|input| input.pointer.latest_pos());
+                            let connector_highlighted = connector_response.hovered()
+                                || connector_response.dragged()
+                                || pointer.is_some_and(|pointer| {
+                                    pointer.distance(connector_center) <= 12.0
+                                        && matches!(
+                                            state.canvas.drag,
+                                            Drag::ModulationConnect {
+                                                origin: ModulationDragOrigin::Target(_)
+                                            }
+                                        )
+                                });
+                            paint_modulation_connector(
+                                ui.painter(),
+                                connector_center,
+                                0.9,
+                                connector_highlighted,
+                            );
+                            if !state.show_macro_matrix && connector_response.drag_started() {
+                                state.canvas.selected_node = None;
+                                state.canvas.selected_connection = None;
+                                state.canvas.menu = None;
+                                state.canvas.menu_rect = None;
+                                state.canvas.drag = Drag::ModulationConnect {
+                                    origin: ModulationDragOrigin::Source(definition.id),
+                                };
+                            }
                             if knob.changed() {
                                 definition.set_value(value);
                                 if let Some(slot) = definition.pool_slot {
@@ -16865,24 +17241,31 @@ mod tests {
 
     /// Finds the screen center of a rendered text shape (used to click dropdown popup items).
     fn rendered_text_center(output: &egui::FullOutput, label: &str) -> Option<Pos2> {
-        fn find_shape(shape: &egui::Shape, label: &str) -> Option<Pos2> {
+        rendered_text_centers(output, label).into_iter().next()
+    }
+
+    fn rendered_text_centers(output: &egui::FullOutput, label: &str) -> Vec<Pos2> {
+        fn collect_shape(shape: &egui::Shape, label: &str, centers: &mut Vec<Pos2>) {
             match shape {
-                egui::Shape::Text(text) if text.galley.text() == label => Some(
+                egui::Shape::Text(text) if text.galley.text() == label => centers.push(
                     text.galley
                         .rect
                         .translate(text.pos.to_vec2())
                         .center(),
                 ),
                 egui::Shape::Vec(children) => {
-                    children.iter().find_map(|child| find_shape(child, label))
+                    for child in children {
+                        collect_shape(child, label, centers);
+                    }
                 }
-                _ => None,
+                _ => {}
             }
         }
-        output
-            .shapes
-            .iter()
-            .find_map(|clipped| find_shape(&clipped.shape, label))
+        let mut centers = Vec::new();
+        for clipped in &output.shapes {
+            collect_shape(&clipped.shape, label, &mut centers);
+        }
+        centers
     }
 
     /// Clip rectangle applied to the first rendered text shape matching `label`.
@@ -19038,6 +19421,360 @@ mod tests {
     }
 
     #[test]
+    fn dragging_modulation_connectors_creates_an_assignment_and_opens_the_dialog() {
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() >= 2);
+        shared.request_add_module_at(ModuleKind::Lfo, Some((80.0, 100.0)));
+        shared.request_add_module_at(ModuleKind::Filter, Some((480.0, 200.0)));
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.module_kind == Some(ModuleKind::Lfo))
+                && graph
+                    .nodes
+                    .iter()
+                    .any(|node| node.module_kind == Some(ModuleKind::Filter))
+        });
+        let lfo_id = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Lfo))
+            .expect("LFO node")
+            .id;
+        let filter_node = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Filter))
+            .expect("Filter node")
+            .clone();
+        let filter_param = filter_node
+            .parameters
+            .iter()
+            .find(|param| param.title.to_lowercase().contains("cutoff"))
+            .cloned()
+            .expect("Filter cutoff parameter");
+        let source_id = modulator_source_id(lfo_id);
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        let geometry = state.canvas_geometry.expect("canvas geometry");
+        let graph = status.graph.as_ref().expect("graph");
+        let layouts = build_layouts(&state.canvas, graph);
+        let lfo_layout = layouts
+            .iter()
+            .find(|layout| layout.id == lfo_id)
+            .expect("LFO layout");
+        let filter_layout = layouts
+            .iter()
+            .find(|layout| layout.id == filter_node.id)
+            .expect("Filter layout");
+        // Source and target connectors are present and hit-testable before any assignment.
+        assert!(lfo_layout.modulation_source.is_some());
+        assert!(filter_layout.modulation_target);
+        let ports: Vec<PortLayout> = layouts
+            .iter()
+            .flat_map(|layout| layout.ports.iter().cloned())
+            .collect();
+        let source_center = to_screen(
+            geometry.origin,
+            geometry.view,
+            modulation_source_connector_center(lfo_layout.rect),
+        );
+        let target_center = to_screen(
+            geometry.origin,
+            geometry.view,
+            modulation_target_connector_center(filter_layout.rect),
+        );
+        assert!(matches!(
+            hit_test_with_modulation(
+                source_center,
+                geometry.origin,
+                geometry.view,
+                &layouts,
+                &ports,
+                &graph.connections,
+                &[],
+            ),
+            Hit::ModulationSource { source } if source == source_id
+        ));
+        assert!(matches!(
+            hit_test_with_modulation(
+                target_center,
+                geometry.origin,
+                geometry.view,
+                &layouts,
+                &ports,
+                &graph.connections,
+                &[],
+            ),
+            Hit::ModulationTarget { node } if node == filter_node.id
+        ));
+
+        // Drag from the modulator source connector to the target node's left connector.
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![
+                egui::Event::PointerMoved(source_center),
+                pointer_button_event(source_center, PointerButton::Primary, true),
+            ],
+        );
+        assert!(matches!(
+            state.canvas.drag,
+            Drag::ModulationConnect {
+                origin: ModulationDragOrigin::Source(source)
+            } if source == source_id
+        ));
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![egui::Event::PointerMoved(target_center)],
+        );
+        headless_canvas_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &status,
+            vec![
+                egui::Event::PointerMoved(target_center),
+                pointer_button_event(target_center, PointerButton::Primary, false),
+            ],
+        );
+        let key = ModulationCableKey {
+            source: source_id,
+            node: filter_node.id,
+        };
+        assert!(matches!(
+            state.canvas.menu.map(|menu| menu.target),
+            Some(MenuTarget::ModulationCable(opened)) if opened == key
+        ));
+        assert_eq!(
+            state.canvas.menu.map(|menu| menu.modulation_new),
+            Some(true)
+        );
+        let updated = wait_for_graph(&shared, |graph| {
+            graph
+                .macro_assignments
+                .iter()
+                .any(|assignment| assignment.macro_id == source_id && assignment.node == filter_node.id)
+        });
+        assert_eq!(updated.macro_assignments.len(), 1);
+        assert_eq!(
+            updated.macro_assignments[0].parameter,
+            UNSET_TARGET_PARAMETER,
+            "a fresh graph connection starts as a draft row until a parameter is picked"
+        );
+
+        // The dialog is the same one as right-clicking the modulation cable: choose a parameter.
+        let status2 = SlotStatus {
+            graph: Some(updated.clone()),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let run = |state: &mut UiState, events: Vec<egui::Event>, time: f64| {
+            headless_canvas_frame_with_input(
+                &ctx,
+                state,
+                &shared,
+                &status2,
+                events,
+                Some(time),
+                Modifiers::NONE,
+            )
+        };
+        let dialog = run(&mut state, Vec::new(), 0.1);
+        assert_eq!(
+            state.canvas.menu.map(|menu| menu.modulation_new),
+            Some(false)
+        );
+        let placeholder = rendered_text_center(&dialog, "Choose parameter…")
+            .expect("new modulation connection dialog should show the parameter placeholder");
+        let click = |state: &mut UiState, position: Pos2, time: f64| {
+            let _ = run(
+                state,
+                vec![
+                    egui::Event::PointerMoved(position),
+                    pointer_button_event(position, PointerButton::Primary, true),
+                ],
+                time,
+            );
+            let _ = run(
+                state,
+                vec![
+                    egui::Event::PointerMoved(position),
+                    pointer_button_event(position, PointerButton::Primary, false),
+                ],
+                time + 0.05,
+            );
+        };
+        click(&mut state, placeholder, 0.2);
+        let popup = run(&mut state, Vec::new(), 0.3);
+        let centers = rendered_text_centers(&popup, &filter_param.title);
+        let param_choice = centers
+            .iter()
+            .copied()
+            .find(|position| {
+                state
+                    .canvas
+                    .menu_rect
+                    .is_some_and(|rect| position.x >= rect.min.x && position.x <= rect.max.x)
+            })
+            .or_else(|| centers.last().copied())
+            .expect("target parameter should be listed in the dialog dropdown");
+        click(&mut state, param_choice, 0.4);
+        assert!(
+            state.canvas.menu.is_some(),
+            "choosing a parameter in the dropdown must keep the modulation dialog open"
+        );
+        let assigned = wait_for_graph(&shared, |graph| {
+            graph
+                .macro_assignments
+                .iter()
+                .any(|assignment| {
+                    assignment.macro_id == source_id
+                        && assignment.node == filter_node.id
+                        && assignment.parameter == filter_param.id
+                })
+        });
+        assert_eq!(assigned.macro_assignments.len(), 1);
+        assert_eq!(assigned.macro_assignments[0].parameter, filter_param.id);
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn dragging_macro_connector_to_node_creates_a_macro_assignment() {
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() >= 2);
+        shared.request_add_module_at(ModuleKind::Filter, Some((320.0, 40.0)));
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.module_kind == Some(ModuleKind::Filter))
+        });
+        let filter_id = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Filter))
+            .expect("Filter node")
+            .id;
+        let params = test_ui_params(&slot, &host_params);
+        let pending = Arc::new(PendingHostEdits::new());
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        headless_ui_frame(&ctx, &mut state, &shared, &params, &host_params, &pending, Vec::new(), 0.0);
+        headless_ui_frame(&ctx, &mut state, &shared, &params, &host_params, &pending, Vec::new(), 0.05);
+        let macro_center = *state
+            .canvas
+            .macro_knob_anchors
+            .get(&1)
+            .expect("macro 1 connector anchor");
+        assert!(ctx
+            .read_response(Id::new(("together_macro_modulation_connector", 1)))
+            .is_some());
+        let geometry = state.canvas_geometry.expect("canvas geometry");
+        let layouts = build_layouts(&state.canvas, &graph);
+        let filter_layout = layouts
+            .iter()
+            .find(|layout| layout.id == filter_id)
+            .expect("Filter layout");
+        let target_center = to_screen(
+            geometry.origin,
+            geometry.view,
+            modulation_target_connector_center(filter_layout.rect),
+        );
+        // Drag from the macro knob connector down into the canvas target connector.
+        headless_ui_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &params,
+            &host_params,
+            &pending,
+            vec![
+                egui::Event::PointerMoved(macro_center),
+                pointer_button_event(macro_center, PointerButton::Primary, true),
+            ],
+            0.10,
+        );
+        headless_ui_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &params,
+            &host_params,
+            &pending,
+            vec![egui::Event::PointerMoved(macro_center + vec2(0.0, 12.0))],
+            0.15,
+        );
+        headless_ui_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &params,
+            &host_params,
+            &pending,
+            vec![egui::Event::PointerMoved(target_center)],
+            0.20,
+        );
+        headless_ui_frame(
+            &ctx,
+            &mut state,
+            &shared,
+            &params,
+            &host_params,
+            &pending,
+            vec![
+                egui::Event::PointerMoved(target_center),
+                pointer_button_event(target_center, PointerButton::Primary, false),
+            ],
+            0.25,
+        );
+        let key = ModulationCableKey {
+            source: 1,
+            node: filter_id,
+        };
+        let assigned = wait_for_graph(&shared, |graph| {
+            graph
+                .macro_assignments
+                .iter()
+                .any(|assignment| assignment.macro_id == 1 && assignment.node == filter_id)
+        });
+        assert_eq!(assigned.macro_assignments.len(), 1);
+        assert_eq!(
+            assigned.macro_assignments[0].parameter,
+            UNSET_TARGET_PARAMETER
+        );
+        assert!(matches!(
+            state.canvas.menu.map(|menu| menu.target),
+            Some(MenuTarget::ModulationCable(opened)) if opened == key
+        ));
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
     fn right_clicking_the_output_node_offers_to_add_and_remove_daw_outputs() {
         let output_id = host_core::graph::OUTPUT_NODE_ID;
         let host_params = Arc::new(HostParamState::new());
@@ -20585,6 +21322,20 @@ mod tests {
         let mut state = UiState::default();
         headless_ui_frame(&ctx, &mut state, &shared, &params, &host_params, &pending, Vec::new(), 0.0);
         headless_ui_frame(&ctx, &mut state, &shared, &params, &host_params, &pending, Vec::new(), 0.05);
+        for macro_id in 1..=8 {
+            assert!(
+                ctx.read_response(Id::new((
+                    "together_macro_modulation_connector",
+                    macro_id
+                )))
+                .is_some(),
+                "macro {macro_id} should expose an always-visible modulation connector"
+            );
+            assert!(
+                state.canvas.macro_knob_anchors.contains_key(&macro_id),
+                "macro {macro_id} connector anchor should be recorded"
+            );
+        }
         let rect_of = |id: &str| {
             ctx.read_response(Id::new(id))
                 .unwrap_or_else(|| panic!("missing response {id}"))
@@ -21482,6 +22233,7 @@ mod tests {
             canvas_pos: (20.0, 20.0),
             target: MenuTarget::Connection(connection),
             modulation_page: 0,
+            modulation_new: false,
         });
         state.canvas.menu_fresh = true;
         headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());

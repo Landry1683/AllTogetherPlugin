@@ -401,14 +401,19 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
   Filter response display also animates with the modulated cutoff/resonance/character settings; the
   tooltip shows the source(s) ("Assigned to: …"). Every Matrix assignment is also drawn in the
   graph as a **purple modulation cable** using macro palette **Color 5** (`#9b5cff`) at **40 %
-  opacity**. Modulation cables arrive on a purple connector on the **left side** of plugin/module
-  nodes (modulator module sources leave from a matching connector on their right side, macros from
-  the macro knob, and MIDI CC sources from the canvas edge). Rows sharing a source and target node
-  are merged on one cable: **right-clicking the cable** opens the same fields as the Matrix row
-  (source, target node, target parameter, minimum, maximum, curve, current value, enabled,
-  delete). Source and target node are displayed there but **locked** (change them in the Matrix);
-  the parameter and its settings remain editable, and when several parameters are assigned on that
-  cable a `◀ Page X / N ▶` pager lets you cycle through them.
+  opacity**. **Source and target connectors are always visible**, even without any assignment:
+  each macro knob has a purple source connector on its right side, each modulator module has a
+  source connector on its right side, and every targetable plugin/module node has a target
+  connector on its **left side** (MIDI CC sources hang off the canvas left edge). Modulation
+  cables can be **created directly in the graph by dragging from a source connector to a target
+  connector** (or the reverse direction, including from a canvas target back to a macro knob).
+  Dropping on a new source/node pair creates a draft assignment and opens the same dialog as
+  right-clicking a modulation cable, where the target parameter and settings are chosen; rows
+  sharing a source and target node are merged on one cable. **Right-clicking a cable** opens the
+  same fields as the Matrix row (source, target node, target parameter, minimum, maximum, curve,
+  current value, enabled, delete). Source and target node are displayed there but **locked**
+  (change them in the Matrix); the parameter and its settings remain editable, and when several
+  parameters are assigned on that cable a `◀ Page X / N ▶` pager lets you cycle through them.
 - **Editing module values**:
   - a **single click** on a rotary button, a value or an `Amount`/`Phase`/`Frequency` row opens a
     keyboard input field (the displayed value is selected; `Enter` or a click elsewhere confirms,
