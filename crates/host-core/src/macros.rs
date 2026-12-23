@@ -27,6 +27,11 @@ pub type MacroId = u64;
 /// Stable identifier of one macro-to-parameter assignment.
 pub type MacroAssignmentId = u64;
 
+/// Placeholder parameter id of a matrix row whose target parameter has not been chosen yet. The
+/// loader accepts draft rows with this id but never compiles/processes them until a real parameter
+/// is picked in the matrix.
+pub const UNSET_TARGET_PARAMETER: ParamId = ParamId::MAX;
+
 /// Curve applied to a macro value before mapping it to the `[min, max]` target range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MacroCurve {

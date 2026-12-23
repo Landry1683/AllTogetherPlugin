@@ -230,11 +230,14 @@ in a CLAP DAW (REAPER, Bitwig, etc.).
   edit everything (source, node, parameter, min, max, linear/inverted curve, enable, add/delete),
   with search and grouping by macro or by node. Each source (macro, modulator or MIDI CC) can drive
   **up to 16 parameters** (`MAX_ASSIGNMENTS_PER_MACRO` in `crates/host-core/src/macros.rs`); the
-  `Add Row`/`Ajouter une ligne` button fills the first available source then moves on to the next,
-  preferring a target parameter not yet driven by any source (and only sharing a target, with summed
-  contributions, when every parameter is already used), and the loader refuses any 17th assignment
-  on the same source. Rows inside a group keep their creation order, so editing a source or target
-  (for example adding a second LFO row) never makes existing rows jump around.
+  `Add Row`/`Ajouter une ligne` button fills the first available source then moves on to the next and
+  creates the row with **no default target parameter** (`Choose parameter…`/`Choisir un paramètre…`):
+  the row stays an inert draft until the user picks a parameter in its `Target parameter` dropdown
+  (changing the target node resets the parameter to the same empty choice). The loader accepts and
+  saves draft rows but never compiles or processes them until a real parameter is chosen, and
+  refuses any 17th assignment on the same source. Rows inside a group keep their creation order, so
+  editing a source or target (for example adding a second LFO row) never makes existing rows jump
+  around.
 - **MIDI CC assignments**: the green `Add MIDI CC`/`Ajouter MIDI CC` button creates a row whose
   source is an incoming MIDI controller (CC 1, modulation wheel, by default, then CC 7, 11 and 74);
   the "Source" list of each row also offers the 128 controllers `MIDI CC 0` to `MIDI CC 127`. The

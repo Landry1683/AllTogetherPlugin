@@ -36,7 +36,7 @@ use host_core::graph::{
 use host_core::macros::{
     load_macro_value, store_macro_value, MacroAssignment, MacroAssignmentId, MacroCurve,
     MacroDefinition, MacroId, MacroPlan, MidiCcState, NodeMacroContext, MACRO_POOL_COUNT,
-    MAX_ASSIGNMENTS_PER_MACRO,
+    MAX_ASSIGNMENTS_PER_MACRO, UNSET_TARGET_PARAMETER,
 };
 use host_core::modules::{
     create_builtin_module, is_midi_cc_source_id, is_modulator_source_id, midi_cc_source_controller,
@@ -4308,7 +4308,9 @@ impl Loader {
                     match &plan_node.kind {
                         PlanKind::Plugin(_) => {}
                         PlanKind::Module(module) => {
-                            if module_parameter_descriptor(module.kind, parameter).is_none() {
+                            if parameter != UNSET_TARGET_PARAMETER
+                                && module_parameter_descriptor(module.kind, parameter).is_none()
+                            {
                                 return Err(tr("Unknown target parameter on this module", "Paramètre cible inconnu sur ce module").to_string());
                             }
                         }
@@ -4319,11 +4321,13 @@ impl Loader {
                             )
                         }
                     }
-                    if plan.macro_assignments.iter().any(|assignment| {
-                        assignment.macro_id == macro_id
-                            && assignment.node == node
-                            && assignment.parameter == parameter
-                    }) {
+                    if parameter != UNSET_TARGET_PARAMETER
+                        && plan.macro_assignments.iter().any(|assignment| {
+                            assignment.macro_id == macro_id
+                                && assignment.node == node
+                                && assignment.parameter == parameter
+                        })
+                    {
                         return Err(tr("This assignment already exists", "Cette assignation existe déjà").to_string());
                     }
                     let count = plan
@@ -4394,8 +4398,9 @@ impl Loader {
                             match &plan_node.kind {
                                 PlanKind::Plugin(_) => {}
                                 PlanKind::Module(module) => {
-                                    if module_parameter_descriptor(module.kind, sanitized.parameter)
-                                        .is_none()
+                                    if sanitized.parameter != UNSET_TARGET_PARAMETER
+                                        && module_parameter_descriptor(module.kind, sanitized.parameter)
+                                            .is_none()
                                     {
                                         return Err(
                                             tr("Unknown target parameter on this module", "Paramètre cible inconnu sur ce module").to_string()
@@ -4410,12 +4415,14 @@ impl Loader {
                                 }
                             }
                         }
-                        if plan.macro_assignments.iter().any(|entry| {
-                            entry.id != sanitized.id
-                                && entry.macro_id == sanitized.macro_id
-                                && entry.node == sanitized.node
-                                && entry.parameter == sanitized.parameter
-                        }) {
+                        if sanitized.parameter != UNSET_TARGET_PARAMETER
+                            && plan.macro_assignments.iter().any(|entry| {
+                                entry.id != sanitized.id
+                                    && entry.macro_id == sanitized.macro_id
+                                    && entry.node == sanitized.node
+                                    && entry.parameter == sanitized.parameter
+                            })
+                        {
                             return Err(tr("This assignment already exists", "Cette assignation existe déjà").to_string());
                         }
                         if previous.macro_id != sanitized.macro_id {
@@ -5323,6 +5330,9 @@ impl Loader {
             .macro_assignments
             .iter()
             .filter(|assignment| {
+                if assignment.parameter == UNSET_TARGET_PARAMETER {
+                    return false;
+                }
                 let source_ok = self.plan.macro_exists(assignment.macro_id)
                     || is_midi_cc_source_id(assignment.macro_id)
                     || (is_modulator_source_id(assignment.macro_id)

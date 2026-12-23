@@ -27,6 +27,7 @@ use host_core::i18n::{language, set_language, tr, Language};
 use host_core::tr_fmt;
 use host_core::macros::{
     MacroAssignment, MacroAssignmentId, MacroCurve, MacroId, MAX_ASSIGNMENTS_PER_MACRO,
+    UNSET_TARGET_PARAMETER,
 };
 #[cfg(test)]
 use host_core::macros::MidiCcState;
@@ -10172,6 +10173,9 @@ fn find_macro_param(
     node_id: NodeId,
     parameter: ParamId,
 ) -> Option<(&NodeStatus, &MacroParamInfo)> {
+    if parameter == UNSET_TARGET_PARAMETER {
+        return None;
+    }
     let node = find_node(graph, node_id)?;
     let param = node.parameters.iter().find(|param| param.id == parameter)?;
     Some((node, param))
@@ -11503,63 +11507,18 @@ fn macro_param_options_ui(
     picked
 }
 
-/// Picks a free `(macro, node, parameter)` combination for the matrix `Add Row` button. It never
-/// returns an already existing assignment (which caused the loader to reject the third row).
+/// Picks the `(source, target node, UNSET_TARGET_PARAMETER)` for the matrix `Add Row` button. The
+/// target parameter is deliberately left unset (no default value): the user must pick it in the
+/// row's "Target parameter" dropdown.
 fn default_assignment_target(graph: &GraphInfo) -> Option<(MacroId, NodeId, ParamId)> {
     let sources = modulation_sources(graph);
-    if sources.is_empty() {
-        return None;
-    }
-    // First pass: keep adding to the first source (macro or modulator) that still has room (up to
-    // `MAX_ASSIGNMENTS_PER_MACRO`) and pick a target parameter not yet used by ANY source. This
-    // avoids creating a second row on the same parameter that would reject a later source change
-    // ("already exists") when the user switches the new row to a source already driving it.
-    for source in &sources {
-        if macro_assignment_count(graph, source.id) >= MAX_ASSIGNMENTS_PER_MACRO {
-            continue;
-        }
-        for node in &graph.nodes {
-            if !matches!(node.kind, NodeKind::Plugin | NodeKind::Module) {
-                continue;
-            }
-            for param in node.parameters.iter() {
-                let already_targeted = graph
-                    .macro_assignments
-                    .iter()
-                    .any(|assignment| assignment.node == node.id && assignment.parameter == param.id);
-                if !already_targeted {
-                    return Some((source.id, node.id, param.id));
-                }
-            }
-        }
-    }
-    // Second pass: every target parameter is already driven by some source, so allow sharing a
-    // target (contributions sum, Σ) with the first source that does not already target it.
-    for source in &sources {
-        let assigned: Vec<(NodeId, ParamId)> = graph
-            .macro_assignments
-            .iter()
-            .filter(|assignment| assignment.macro_id == source.id)
-            .map(|assignment| (assignment.node, assignment.parameter))
-            .collect();
-        if assigned.len() >= MAX_ASSIGNMENTS_PER_MACRO {
-            continue;
-        }
-        for node in &graph.nodes {
-            if !matches!(node.kind, NodeKind::Plugin | NodeKind::Module) {
-                continue;
-            }
-            for param in node.parameters.iter() {
-                if !assigned
-                    .iter()
-                    .any(|&(node_id, parameter)| node_id == node.id && parameter == param.id)
-                {
-                    return Some((source.id, node.id, param.id));
-                }
-            }
-        }
-    }
-    None
+    let source = sources
+        .iter()
+        .find(|source| macro_assignment_count(graph, source.id) < MAX_ASSIGNMENTS_PER_MACRO)?;
+    let node = graph.nodes.iter().find(|node| {
+        matches!(node.kind, NodeKind::Plugin | NodeKind::Module) && !node.parameters.is_empty()
+    })?;
+    Some((source.id, node.id, UNSET_TARGET_PARAMETER))
 }
 
 enum MacroMatrixAction {
@@ -11570,10 +11529,14 @@ enum MacroMatrixAction {
     ToggleLearn,
 }
 
-/// Picks a free `(MIDI CC source, node, parameter)` for the matrix "Add MIDI CC" button.
-/// Prefers the modulation wheel (CC 1), volume (CC 7), expression (CC 11) and the common
-/// sound-control CC 74 before falling back to any other free controller.
+/// Picks the `(MIDI CC source, target node, UNSET_TARGET_PARAMETER)` for the matrix
+/// "Add MIDI CC" button. Prefers the modulation wheel (CC 1), volume (CC 7), expression (CC 11)
+/// and the common sound-control CC 74 before falling back to any other free controller. The target
+/// parameter is left unset (no default value) for the user to choose.
 fn default_midi_cc_target(graph: &GraphInfo) -> Option<(MacroId, NodeId, ParamId)> {
+    let node = graph.nodes.iter().find(|node| {
+        matches!(node.kind, NodeKind::Plugin | NodeKind::Module) && !node.parameters.is_empty()
+    })?;
     let mut controllers: Vec<u8> = (0..MIDI_CC_COUNT as u8).collect();
     controllers.sort_by_key(|controller| match *controller {
         1 => 0u16,
@@ -11582,32 +11545,10 @@ fn default_midi_cc_target(graph: &GraphInfo) -> Option<(MacroId, NodeId, ParamId
         74 => 3,
         other => 4 + u16::from(other),
     });
-    for controller in controllers {
-        let source_id = midi_cc_source_id(controller);
-        let assigned: Vec<(NodeId, ParamId)> = graph
-            .macro_assignments
-            .iter()
-            .filter(|assignment| assignment.macro_id == source_id)
-            .map(|assignment| (assignment.node, assignment.parameter))
-            .collect();
-        if assigned.len() >= MAX_ASSIGNMENTS_PER_MACRO {
-            continue;
-        }
-        for node in &graph.nodes {
-            if !matches!(node.kind, NodeKind::Plugin | NodeKind::Module) {
-                continue;
-            }
-            for param in node.parameters.iter() {
-                if !assigned
-                    .iter()
-                    .any(|&(node_id, parameter)| node_id == node.id && parameter == param.id)
-                {
-                    return Some((source_id, node.id, param.id));
-                }
-            }
-        }
-    }
-    None
+    let controller = controllers.into_iter().find(|controller| {
+        macro_assignment_count(graph, midi_cc_source_id(*controller)) < MAX_ASSIGNMENTS_PER_MACRO
+    })?;
+    Some((midi_cc_source_id(controller), node.id, UNSET_TARGET_PARAMETER))
 }
 
 /// Rounded search field matching the plugin browser search bar (used by the macro matrix).
@@ -11907,6 +11848,9 @@ fn draw_macro_matrix(
                                         assignment.parameter,
                                     );
                                     let target_valid = target.is_some();
+                                    let target_unset =
+                                        assignment.parameter == UNSET_TARGET_PARAMETER;
+                                    let selected_node = find_node(graph, assignment.node);
                                     let mut edited = assignment.clone();
                                     let mut changed = false;
                                     let mut remove = false;
@@ -11991,12 +11935,15 @@ fn draw_macro_matrix(
                                     });
 
                                     // Target node dropdown (plugin nodes with automatable params).
-                                    let node_text = match target {
-                                        Some((node, _)) => {
+                                    let node_text = match selected_node {
+                                        Some(node) => {
                                             egui::RichText::new(&node.name).color(TEXT_COLOR)
                                         }
-                                        None => egui::RichText::new("cible manquante")
-                                            .color(ERROR_COLOR),
+                                        None => egui::RichText::new(tr(
+                                            "missing target node",
+                                            "nœud cible manquant",
+                                        ))
+                                        .color(ERROR_COLOR),
                                     };
                                     egui::ComboBox::from_id_salt((
                                         "together_macro_matrix_node",
@@ -12018,27 +11965,34 @@ fn draw_macro_matrix(
                                                 && !selected
                                             {
                                                 edited.node = node.id;
-                                                if !node
-                                                    .parameters
-                                                    .iter()
-                                                    .any(|param| param.id == edited.parameter)
-                                                {
-                                                    if let Some(first) = node.parameters.first() {
-                                                        edited.parameter = first.id;
-                                                    }
-                                                }
+                                                // A parameter id only makes sense on its own node:
+                                                // require an explicit choice on the new node instead
+                                                // of silently picking its first parameter.
+                                                edited.parameter = UNSET_TARGET_PARAMETER;
                                                 changed = true;
                                             }
                                         }
                                     });
 
-                                    // Target parameter dropdown.
-                                    let param_text = match target {
-                                        Some((_, param)) => {
-                                            egui::RichText::new(&param.title).color(TEXT_COLOR)
-                                        }
-                                        None => egui::RichText::new("cible manquante")
+                                    // Target parameter dropdown. A freshly added row has no default
+                                    // value: the user must choose the target parameter explicitly.
+                                    let param_text = if target_unset {
+                                        egui::RichText::new(tr(
+                                            "Choose parameter…",
+                                            "Choisir un paramètre…",
+                                        ))
+                                        .color(TEXT_DIM)
+                                    } else {
+                                        match target {
+                                            Some((_, param)) => {
+                                                egui::RichText::new(&param.title).color(TEXT_COLOR)
+                                            }
+                                            None => egui::RichText::new(tr(
+                                                "missing target",
+                                                "cible manquante",
+                                            ))
                                             .color(ERROR_COLOR),
+                                        }
                                     };
                                     egui::ComboBox::from_id_salt((
                                         "together_macro_matrix_param",
@@ -19044,7 +18998,7 @@ mod tests {
     }
 
     #[test]
-    fn matrix_add_line_picks_free_targets_beyond_two_rows() {
+    fn matrix_add_row_leaves_target_parameter_unset_and_respects_source_cap() {
         let graph = graph_with_parameters(
             |node| {
                 if node == 3 {
@@ -19065,21 +19019,21 @@ mod tests {
             ],
             Vec::new(),
         );
-        // Simulate adding rows with the exact logic used by the matrix "Add Row" button: a macro
-        // takes up to 4 parameters, then the next macro is filled, and no macro ever exceeds 4.
+        // Add Row fills the first source with room (up to 16 rows), always targets the first
+        // node exposing parameters and leaves the target parameter unset (no default value).
         let mut assignments = Vec::new();
-        let mut picked = Vec::new();
-        for id in 1..=10 {
+        for id in 1..=(MAX_ASSIGNMENTS_PER_MACRO as u64 * 2) {
             let mut current = graph.clone();
             current.macro_assignments = assignments.clone();
             let (macro_id, node, parameter) =
-                default_assignment_target(&current).expect("a free target remains");
-            assert!(!assignments.iter().any(|assignment: &MacroAssignment| {
-                assignment.macro_id == macro_id
-                    && assignment.node == node
-                    && assignment.parameter == parameter
-            }));
-            picked.push((macro_id, node, parameter));
+                default_assignment_target(&current).expect("a source still has room");
+            assert_eq!(
+                parameter, UNSET_TARGET_PARAMETER,
+                "a new matrix row must not pick a default target parameter"
+            );
+            assert_eq!(node, 3);
+            let expected_source = if id <= MAX_ASSIGNMENTS_PER_MACRO as u64 { 1 } else { 2 };
+            assert_eq!(macro_id, expected_source);
             assignments.push(MacroAssignment {
                 id,
                 macro_id,
@@ -19091,70 +19045,20 @@ mod tests {
                 enabled: true,
             });
         }
-        assert_eq!(
-            picked,
-            vec![
-                (1, 3, 10),
-                (1, 3, 11),
-                (1, 3, 12),
-                (1, 3, 13),
-                (1, 4, 20),
-                (2, 3, 10),
-                (2, 3, 11),
-                (2, 3, 12),
-                (2, 3, 13),
-                (2, 4, 20),
-            ]
-        );
         let mut current = graph.clone();
-        current.macro_assignments = assignments.clone();
-        assert!(default_assignment_target(&current).is_none());
-        for definition in &graph.macros {
-            assert!(
-                macro_assignment_count(&current, definition.id) <= MAX_ASSIGNMENTS_PER_MACRO,
-                "no source may exceed the 16-assignment cap"
-            );
-        }
-        // With one macro and more than 16 free targets, the source takes exactly 16 rows and
-        // then refuses further additions until another source or target exists.
-        let mut single_macro = graph_with_parameters(
-            |node| {
-                if node == 3 {
-                    (10..=27).map(|id| param_info(id, "Param")).collect()
-                } else {
-                    vec![param_info(100, "Gain"), param_info(101, "Pan")]
-                }
-            },
-            &[("Synth", 3), ("Gain", 4)],
+        current.macro_assignments = assignments;
+        assert!(
+            default_assignment_target(&current).is_none(),
+            "all sources at 16 rows must stop further additions"
+        );
+        // A graph without any plugin/module target parameter cannot add a row.
+        let no_targets = graph_with_parameters(
+            |_| Vec::new(),
+            &[("Empty", 3)],
             vec![macro_info_for_test(1, "Macro 1", 0)],
             Vec::new(),
         );
-        let mut picked_single = Vec::new();
-        for id in 1..=MAX_ASSIGNMENTS_PER_MACRO as u64 {
-            let (macro_id, node, parameter) =
-                default_assignment_target(&single_macro).expect("a free target remains below 16");
-            assert_eq!(macro_id, 1);
-            picked_single.push((node, parameter));
-            single_macro.macro_assignments.push(MacroAssignment {
-                id,
-                macro_id,
-                node,
-                parameter,
-                min: 0.0,
-                max: 1.0,
-                curve: MacroCurve::Linear,
-                enabled: true,
-            });
-        }
-        assert_eq!(picked_single.len(), 16);
-        assert_eq!(
-            macro_assignment_count(&single_macro, 1),
-            MAX_ASSIGNMENTS_PER_MACRO
-        );
-        assert!(
-            default_assignment_target(&single_macro).is_none(),
-            "a single source with 20 targets must stop at 16 assignments"
-        );
+        assert!(default_assignment_target(&no_targets).is_none());
     }
 
     #[test]
@@ -20154,10 +20058,11 @@ mod tests {
             Vec::new(),
         );
         graph.midi_cc.store(74, 0.5);
-        // "Add MIDI CC" prefers the modulation wheel (CC 1) and picks a free target.
+        // "Add MIDI CC" prefers the modulation wheel (CC 1) and leaves the parameter unset.
         let (source, node, parameter) = default_midi_cc_target(&graph).expect("CC target");
         assert_eq!(source, midi_cc_source_id(1));
-        assert_eq!((node, parameter), (3, 10));
+        assert_eq!(node, 3);
+        assert_eq!(parameter, UNSET_TARGET_PARAMETER);
         let view = find_source_view(&graph, source).expect("MIDI CC source view");
         assert!(view.midi_cc);
         assert_eq!(view.name, "MIDI CC 1");
@@ -20289,6 +20194,78 @@ mod tests {
         let graph = wait_for_graph(&shared, |graph| graph.macro_assignments.len() == 1);
         assert_eq!(graph.macro_assignments[0].node, module_id);
         assert_eq!(graph.macro_assignments[0].macro_id, 1);
+        assert_eq!(
+            graph.macro_assignments[0].parameter, UNSET_TARGET_PARAMETER,
+            "Add Row must leave the target parameter empty until the user chooses it"
+        );
+        // The matrix shows a placeholder instead of a default parameter, and picking a parameter
+        // in the dropdown updates the row and makes it active.
+        let status = SlotStatus {
+            graph: Some(graph.clone()),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let run_frame_output = |ctx: &egui::Context,
+                                state: &mut UiState,
+                                events: Vec<egui::Event>,
+                                time: f64|
+         -> egui::FullOutput {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        draw_macro_matrix(ui, state, &shared, &status, vec2(950.0, 520.0));
+                    });
+            })
+        };
+        let output = run_frame_output(&ctx, &mut state, Vec::new(), 0.20);
+        let placeholder = rendered_text_center(&output, "Choose parameter…")
+            .expect("fresh row should display the choose-parameter placeholder");
+        let click = |ctx: &egui::Context, state: &mut UiState, position: Pos2, time: f64| {
+            let _ = run_frame_output(
+                ctx,
+                state,
+                vec![
+                    egui::Event::PointerMoved(position),
+                    pointer_button_event(position, PointerButton::Primary, true),
+                ],
+                time,
+            );
+            let _ = run_frame_output(
+                ctx,
+                state,
+                vec![
+                    egui::Event::PointerMoved(position),
+                    pointer_button_event(position, PointerButton::Primary, false),
+                ],
+                time + 0.05,
+            );
+        };
+        click(&ctx, &mut state, placeholder, 0.25);
+        let popup = run_frame_output(&ctx, &mut state, Vec::new(), 0.35);
+        let attack = rendered_text_center(&popup, "Attack")
+            .expect("target parameter list should list the Envelope Attack parameter");
+        click(&ctx, &mut state, attack, 0.40);
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .macro_assignments
+                .first()
+                .is_some_and(|assignment| assignment.parameter != UNSET_TARGET_PARAMETER)
+        });
+        assert_eq!(graph.macro_assignments[0].node, module_id);
+        assert_eq!(graph.macro_assignments[0].parameter, 1);
+        assert!(
+            find_macro_param(&graph, module_id, 1).is_some(),
+            "the chosen Envelope parameter must resolve to a real target"
+        );
         slot.deactivate();
         drop(slot);
     }
@@ -20367,7 +20344,7 @@ mod tests {
         );
         let graph = wait_for_graph(&shared, |graph| graph.macro_assignments.len() == 1);
         assert_eq!(graph.macro_assignments[0].node, module_id);
-        assert_eq!(graph.macro_assignments[0].parameter, 1);
+        assert_eq!(graph.macro_assignments[0].parameter, UNSET_TARGET_PARAMETER);
         assert_eq!(graph.macro_assignments[0].macro_id, midi_cc_source_id(1));
         let row = build_macro_matrix_rows(&graph, "", MacroMatrixGroup::ByMacro);
         assert_eq!(
@@ -23443,33 +23420,44 @@ mod tests {
             .expect("LFO node")
             .id;
         let lfo_source = modulator_source_id(lfo_id);
+        let filter_node = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Filter))
+            .expect("Filter node");
+        let first_param = filter_node.parameters[0].id;
+        let second_param = filter_node.parameters[1].id;
+        let first_param_title = filter_node.parameters[0].title.clone();
+        let second_param_title = filter_node.parameters[1].title.clone();
+        assert!(
+            second_param_title.to_lowercase() < first_param_title.to_lowercase(),
+            "the second target must sort before the first alphabetically to exercise row order"
+        );
 
-        // Row 1: Add Row creates a Macro 1 assignment, then the user picks the LFO source.
+        // Row 1: Add Row creates a Macro 1 draft row (no default parameter), then the user picks
+        // the LFO source and the target parameter.
         let (macro_id, node, parameter) = default_assignment_target(&graph).expect("first target");
+        assert_eq!(parameter, UNSET_TARGET_PARAMETER);
         shared.request_add_macro_assignment(macro_id, node, parameter);
         let graph = wait_for_graph(&shared, |graph| graph.macro_assignments.len() == 1);
         let first_id = graph.macro_assignments[0].id;
         let mut first = graph.macro_assignments[0].clone();
         first.macro_id = lfo_source;
+        first.parameter = first_param;
         shared.request_update_macro_assignment(first);
         let graph = wait_for_graph(&shared, |graph| {
-            graph
-                .macro_assignments
-                .first()
-                .is_some_and(|assignment| assignment.macro_id == lfo_source)
+            graph.macro_assignments.first().is_some_and(|assignment| {
+                assignment.macro_id == lfo_source && assignment.parameter == first_param
+            })
         });
         let first_target = (graph.macro_assignments[0].node, graph.macro_assignments[0].parameter);
         let _ = shared.status().error;
 
-        // Row 2: Add Row must not reuse a parameter already driven by the LFO, otherwise picking
-        // LFO on the new row would be rejected as a duplicate.
+        // Row 2: Add Row leaves its parameter unset too; picking the LFO source and the second
+        // parameter keeps the first LFO assignment intact.
         let (macro_id, node, parameter) =
-            default_assignment_target(&graph).expect("second free target");
-        assert_ne!(
-            (node, parameter),
-            first_target,
-            "Add Row should prefer a parameter not already targeted by any source"
-        );
+            default_assignment_target(&graph).expect("second draft row");
+        assert_eq!(parameter, UNSET_TARGET_PARAMETER);
         shared.request_add_macro_assignment(macro_id, node, parameter);
         let graph = wait_for_graph(&shared, |graph| graph.macro_assignments.len() == 2);
         let second_id = graph
@@ -23485,6 +23473,7 @@ mod tests {
             .cloned()
             .expect("second assignment");
         second.macro_id = lfo_source;
+        second.parameter = second_param;
         shared.request_update_macro_assignment(second);
         let graph = wait_for_graph(&shared, |graph| {
             graph
