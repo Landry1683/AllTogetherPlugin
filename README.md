@@ -446,16 +446,17 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
   input and a stereo audio output, arranged vertically on its card:
   - **top storey**: `Pitch` (-24 to +24 semitones), `Octave` (-4 to +4), `Level` (0 to 100%) and
     `Pan` (L/C/R);
-  - **middle storey**: wavetable selector with `◀` / `▶` stepping and a searchable-by-folder
-    dropdown (`Basic`, `Generated`, `Oneshot`, `Rhythmic`, `Sampled`, `Scripted`, `Waldorf` plus
-    user folders), a **3D perspective wavetable view** (stacked frames with the current frame
-    highlighted and the live wavetable position), `WT Pos` (0 to 100%, morphs between frames) and
-    a `Folders...` button that adds user wavetable folders to the Settings list; supports `.wt`
-    (`vawt` int16/float32) and `.wav` (RIFF PCM 16/24/32-bit and float 32/64-bit, mono, with
-    frame size from `smpl` / `srge` / `clm ` or inferred);
-  - **bottom storey**: `Unison` (`Voices` 1 to 8, `Detune` 0 to 100%), `Phase` (0 to 360°) and
-    `Phase spread` (0 to 100%);
-  - **audio engine**: polyphonic voices (up to 24 notes, each with up to 8 detuned unison
+  - **middle storey**: wavetable selector with chevron previous/next buttons and a searchable
+    dropdown with collapsible folder headers (`Basic`, `Generated`, `Oneshot`, `Rhythmic`,
+    `Sampled`, `Scripted`, `Waldorf` plus user folders), a **3D perspective wavetable view** (frame 1
+    at the bottom, largest and most opaque, later frames receding upwards, shrinking, shifting
+    right and fading; the current frame is highlighted), a full-width `WT Pos` slider (0 to 100%,
+    morphs between frames) and a `Folders...` button that adds user wavetable folders to the
+    Settings list; supports `.wt` (`vawt` int16/float32) and `.wav` (RIFF PCM 16/24/32-bit and
+    float 32/64-bit, mono, with frame size from `smpl` / `srge` / `clm ` or inferred);
+  - **bottom storey** (moved down to use the full card height): `Unison` (`Voices` 1 to 16,
+    `Detune` 0 to 100%), `Phase` (0 to 360°) and `Phase spread` (0 to 100%);
+  - **audio engine**: polyphonic voices (up to 24 notes, each with up to 16 detuned unison
     oscillators spread in stereo), linear interpolation in phase and between wavetable frames,
     pitch bend, velocity, smooth attack/release to avoid clicks, note-off / CC 123 / all-notes-off
     handling, no allocation, lock or log on the audio thread; selecting another wavetable rebuilds

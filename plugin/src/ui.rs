@@ -669,6 +669,10 @@ pub struct UiState {
     /// Scanned wavetable catalog (built-in library + user folders), rebuilt when folders change.
     wavetable_catalog: Option<Vec<host_core::wavetable::WavetableEntry>>,
     wavetable_catalog_folders: Vec<String>,
+    /// Search query inside the wavetable preset dropdown.
+    wavetable_search: String,
+    /// Wavetable folder names currently collapsed in the preset dropdown.
+    wavetable_collapsed_folders: HashSet<String>,
     // Plugin browser (left panel) state. The filtered/grouped model is rebuilt only when the
     // query, filters, favorites, collapsed vendors or scan cache change, and the list is
     // virtualized to render only visible rows.
@@ -865,6 +869,8 @@ impl Default for UiState {
             wavetable_folders: Vec::new(),
             wavetable_catalog: None,
             wavetable_catalog_folders: Vec::new(),
+            wavetable_search: String::new(),
+            wavetable_collapsed_folders: HashSet::new(),
             browser_tab: BrowserTab::Plugins,
             browser_search: String::new(),
             browser_show_instruments: true,
@@ -2054,12 +2060,18 @@ fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout
                 pos2(x0, y0 + 120.0),
                 pos2(x0 + w, y0 + 310.0),
             ));
-            layout.knobs.push((5, knob(x0 + w * 0.32, y0 + 342.0)));
-            layout.wavetable_folders = Some(Rect::from_min_max(
-                pos2(x0 + w * 0.58, y0 + 332.0),
-                pos2(x0 + w, y0 + 356.0),
+            layout.sliders.push((
+                5,
+                Rect::from_min_max(
+                    pos2(x0, y0 + 320.0),
+                    pos2(x0 + w, y0 + 344.0),
+                ),
             ));
-            let bottom_y = y0 + 426.0;
+            layout.wavetable_folders = Some(Rect::from_min_max(
+                pos2(x0 + w * 0.58, y0 + 352.0),
+                pos2(x0 + w, y0 + 376.0),
+            ));
+            let bottom_y = y0 + 458.0;
             for (index, id) in [6u32, 7, 8, 9].into_iter().enumerate() {
                 let cx = x0 + w * [0.15, 0.36, 0.64, 0.85][index];
                 layout.knobs.push((id, knob(cx, bottom_y)));
@@ -4020,8 +4032,8 @@ fn paint_wavetable_module_labels(
         (x0 + w * 0.255, y0 + 8.0, tr("PITCH", "HAUTEUR")),
         (x0 + w * 0.64, y0 + 8.0, "LEVEL"),
         (x0 + w * 0.85, y0 + 8.0, "PAN"),
-        (x0 + w * 0.255, y0 + 386.0, "UNISON"),
-        (x0 + w * 0.745, y0 + 386.0, "PHASE"),
+        (x0 + w * 0.255, y0 + 402.0, "UNISON"),
+        (x0 + w * 0.745, y0 + 402.0, "PHASE"),
     ];
     for (x, y, label) in sections {
         painter.text(
@@ -4032,7 +4044,7 @@ fn paint_wavetable_module_labels(
             accent,
         );
     }
-    for offset in [84.0, 370.0] {
+    for offset in [84.0, 388.0] {
         let y = y0 + offset;
         painter.line_segment(
             [
@@ -4062,6 +4074,43 @@ fn paint_wavetable_module_labels(
             FontId::proportional((8.0 * zoom).max(1.0)),
             TEXT_COLOR,
         );
+    }
+}
+
+/// Perspective style of one wavetable frame at `depth` (`0` = first frame, `1` = last frame).
+/// Frame 1 is at the bottom, full-size and most opaque; later frames recede upwards, shrink,
+/// shift right and fade.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WavetableDepthStyle {
+    scale: f32,
+    x_shift: f32,
+    y_from_top: f32,
+    amplitude_factor: f32,
+    fill_alpha: u8,
+    stroke_alpha: u8,
+}
+
+fn wavetable_depth_style(depth: f32, current: bool) -> WavetableDepthStyle {
+    let depth = if depth.is_finite() {
+        depth.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    WavetableDepthStyle {
+        scale: 1.0 - 0.38 * depth,
+        x_shift: depth * 0.12,
+        y_from_top: 1.0 - depth,
+        amplitude_factor: 1.0 - 0.45 * depth,
+        fill_alpha: if current {
+            52
+        } else {
+            (44.0 - depth * 26.0).max(0.0) as u8
+        },
+        stroke_alpha: if current {
+            0
+        } else {
+            (180.0 - depth * 130.0).max(0.0) as u8
+        },
     }
 }
 
@@ -4733,20 +4782,23 @@ fn paint_module_display(
             let top = display.min.y + 10.0;
             let bottom = display.max.y - 24.0;
             let mid_x = (left + right) * 0.5;
-            for layer in 0..layers {
-                let t = layer as f32 / (layers - 1) as f32;
+            // Frame 1 sits at the bottom, front and largest; later frames recede upwards,
+            // shrink, shift right and fade. Draw back-to-front so the nearest frame overlaps.
+            for layer in (0..layers).rev() {
+                let depth = layer as f32 / (layers - 1) as f32;
                 let frame_index = if frame_count <= 1 {
                     0
                 } else {
-                    ((t * (frame_count - 1) as f32).round() as usize)
+                    ((depth * (frame_count - 1) as f32).round() as usize)
                         .min(frame_count - 1)
                 };
                 let frame = table.frame(frame_index);
-                let scale = 0.62 + 0.38 * t;
-                let center_x = mid_x + (0.5 - t) * display.width() * 0.12;
-                let half = (right - left) * 0.5 * scale;
-                let base_y = top + (bottom - top) * t;
-                let amplitude = (display.height() * 0.21) * (0.55 + 0.45 * t);
+                let current = (depth - position).abs() < 0.065;
+                let style = wavetable_depth_style(depth, current);
+                let half = (right - left) * 0.5 * style.scale;
+                let center_x = mid_x + style.x_shift * display.width();
+                let base_y = top + (bottom - top) * style.y_from_top;
+                let amplitude = (display.height() * 0.21) * style.amplitude_factor;
                 let points_count = 40usize;
                 let mut points = Vec::with_capacity(points_count + 1);
                 for point in 0..=points_count {
@@ -4761,9 +4813,7 @@ fn paint_module_display(
                         base_y - value * amplitude,
                     ));
                 }
-                let current = (t - position).abs() < 0.065;
-                let fill_alpha = if current { 46 } else { 18 + (t * 26.0) as u8 };
-                let fill = Color32::from_rgba_unmultiplied(214, 142, 38, fill_alpha);
+                let fill = Color32::from_rgba_unmultiplied(214, 142, 38, style.fill_alpha);
                 for pair in points.windows(2) {
                     clipped.add(Shape::convex_polygon(
                         vec![
@@ -4785,7 +4835,7 @@ fn paint_module_display(
                             228,
                             162,
                             72,
-                            50 + (t * 130.0) as u8,
+                            style.stroke_alpha,
                         ),
                     )
                 };
@@ -8469,6 +8519,124 @@ fn draw_arp_controls(
     }
 }
 
+/// One folder group of the wavetable preset dropdown, holding indices into the catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WavetableGroupView {
+    folder: String,
+    entries: Vec<usize>,
+}
+
+/// Filters the wavetable catalog by folder, entry name or key (case-insensitive) and groups the
+/// remaining entries by folder. Folder order follows the catalog; empty folders are omitted.
+fn filter_wavetable_groups(
+    entries: &[host_core::wavetable::WavetableEntry],
+    query: &str,
+) -> Vec<WavetableGroupView> {
+    let needle = query.trim().to_lowercase();
+    let mut groups: Vec<WavetableGroupView> = Vec::new();
+    let mut group_indices: HashMap<String, usize> = HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let folder_label = if entry.folder.is_empty() {
+            "wavetables".to_string()
+        } else {
+            entry.folder.to_lowercase()
+        };
+        let folder_matches = !needle.is_empty() && folder_label.contains(&needle);
+        let entry_matches = needle.is_empty()
+            || entry.name.to_lowercase().contains(&needle)
+            || entry.key.to_lowercase().contains(&needle);
+        if !folder_matches && !entry_matches {
+            continue;
+        }
+        let group_index = match group_indices.get(&entry.folder).copied() {
+            Some(group_index) => group_index,
+            None => {
+                let group_index = groups.len();
+                group_indices.insert(entry.folder.clone(), group_index);
+                groups.push(WavetableGroupView {
+                    folder: entry.folder.clone(),
+                    entries: Vec::new(),
+                });
+                group_index
+            }
+        };
+        groups[group_index].entries.push(index);
+    }
+    groups
+}
+
+/// Custom-painted previous/next wavetable button with a drawn chevron (the default font cannot
+/// render arrow glyphs reliably). Returns whether the button was clicked.
+fn draw_wavetable_chevron(
+    ui: &mut Ui,
+    screen: Rect,
+    id: Id,
+    points_left: bool,
+    zoom: f32,
+    enabled: bool,
+    tooltip: &str,
+) -> bool {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let response = ui.interact(screen, id, sense);
+    let hovered = enabled && response.hovered();
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let fill = if pressed {
+        HIGHLIGHT
+    } else if hovered {
+        CARD_HOVER
+    } else if enabled {
+        CARD_BG
+    } else {
+        PANEL_BG
+    };
+    let border = if hovered || pressed {
+        HIGHLIGHT
+    } else {
+        BORDER_DIM
+    };
+    let chevron_color = if pressed {
+        VOID_BG
+    } else if enabled {
+        TEXT_COLOR
+    } else {
+        TEXT_DIM
+    };
+    let painter = ui.painter();
+    let radius = corner_radius(zoom, 3.0);
+    painter.rect_filled(screen, radius, fill);
+    painter.rect_stroke(
+        screen,
+        radius,
+        Stroke::new(1.0_f32, border),
+        StrokeKind::Inside,
+    );
+    let center = screen.center();
+    let arm = (screen.height() * 0.22).clamp(2.0, 6.0);
+    let tip_x = if points_left { -arm * 0.5 } else { arm * 0.5 };
+    let outer_x = -tip_x;
+    let chevron = vec![
+        center + vec2(outer_x, -arm),
+        center + vec2(tip_x, 0.0),
+        center + vec2(outer_x, arm),
+    ];
+    painter.add(Shape::line(
+        chevron,
+        Stroke::new((1.8 * zoom).clamp(1.2, 2.4), chevron_color),
+    ));
+    let clicked = enabled && response.clicked();
+    let response = if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
+    let _ = response.on_hover_text(tooltip.to_string());
+    clicked
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_wavetable_selector_controls(
     ui: &mut Ui,
@@ -8499,13 +8667,16 @@ fn draw_wavetable_selector_controls(
     if let Some(prev_canvas) = layout.wavetable_prev {
         let screen = rect_to_screen(origin, view, prev_canvas);
         if screen.width() >= 4.0 && screen.height() >= 4.0 {
-            let response = ui.add_enabled_ui(!pointer_over_overlay, |ui| {
-                ui.put(
-                    screen,
-                    egui::Button::new(egui::RichText::new("?").size(label_size)),
-                )
-            }).inner;
-            if response.clicked() && !entries.is_empty() {
+            let clicked = draw_wavetable_chevron(
+                ui,
+                screen,
+                Id::new(("together_wavetable_prev", node.id)),
+                true,
+                view.zoom,
+                !pointer_over_overlay,
+                tr("Previous wavetable", "Wavetable précédente"),
+            );
+            if clicked && !entries.is_empty() {
                 let index = if current_index == 0 {
                     entries.len() - 1
                 } else {
@@ -8513,24 +8684,25 @@ fn draw_wavetable_selector_controls(
                 };
                 choose(&entries[index]);
             }
-            let _ = response.on_hover_text(tr("Previous wavetable", "Wavetable pr?c?dente"));
         }
     }
 
     if let Some(next_canvas) = layout.wavetable_next {
         let screen = rect_to_screen(origin, view, next_canvas);
         if screen.width() >= 4.0 && screen.height() >= 4.0 {
-            let response = ui.add_enabled_ui(!pointer_over_overlay, |ui| {
-                ui.put(
-                    screen,
-                    egui::Button::new(egui::RichText::new("?").size(label_size)),
-                )
-            }).inner;
-            if response.clicked() && !entries.is_empty() {
+            let clicked = draw_wavetable_chevron(
+                ui,
+                screen,
+                Id::new(("together_wavetable_next", node.id)),
+                false,
+                view.zoom,
+                !pointer_over_overlay,
+                tr("Next wavetable", "Wavetable suivante"),
+            );
+            if clicked && !entries.is_empty() {
                 let index = (current_index + 1) % entries.len();
                 choose(&entries[index]);
             }
-            let _ = response.on_hover_text(tr("Next wavetable", "Wavetable suivante"));
         }
     }
 
@@ -8564,48 +8736,91 @@ fn draw_wavetable_selector_controls(
                         .selected_text(egui::RichText::new(selected_text).size(label_size))
                         .width(screen.width().max(1.0))
                         .show_ui(ui, |ui| {
-                            ui.set_min_width(screen.width().max(220.0));
-                            egui::ScrollArea::vertical()
-                                .id_salt(("together_wavetable_list", node.id))
-                                .max_height(260.0)
-                                .show(ui, |ui| {
-                                    let mut last_folder: Option<&str> = None;
-                                    for (index, entry) in entries.iter().enumerate() {
-                                        if last_folder != Some(entry.folder.as_str()) {
-                                            if last_folder.is_some() {
-                                                ui.separator();
-                                            }
-                                            last_folder = Some(entry.folder.as_str());
-                                            ui.label(
-                                                egui::RichText::new(if entry.folder.is_empty() {
-                                                    tr("Wavetables", "Wavetables")
-                                                } else {
-                                                    entry.folder.as_str()
-                                                })
-                                                .small()
-                                                .strong()
-                                                .color(TEXT_DIM),
-                                            );
-                                        }
-                                        let marker = if entry.builtin { "" } else { "  (user)" };
-                                        if ui
-                                            .selectable_label(
-                                                index == current_index,
-                                                format!("{}{}", entry.name, marker),
+                            ui.set_min_width(screen.width().max(240.0));
+                            let _ = ui.add(
+                                egui::TextEdit::singleline(&mut state.wavetable_search)
+                                    .id(Id::new(("together_wavetable_search", node.id)))
+                                    .hint_text(tr(
+                                        "Search wavetables...",
+                                        "Rechercher des wavetables...",
+                                    ))
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.add_space(4.0);
+                            let groups =
+                                filter_wavetable_groups(&entries, &state.wavetable_search);
+                            if groups.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(tr(
+                                        "No matching wavetable",
+                                        "Aucune wavetable correspondante",
+                                    ))
+                                    .small()
+                                    .color(TEXT_DIM),
+                                );
+                            } else {
+                                let mut toggled_folder: Option<String> = None;
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("together_wavetable_list", node.id))
+                                    .max_height(260.0)
+                                    .show(ui, |ui| {
+                                        for group in &groups {
+                                            let open = !state
+                                                .wavetable_collapsed_folders
+                                                .contains(&group.folder);
+                                            let folder_label = if group.folder.is_empty() {
+                                                tr("Wavetables", "Wavetables")
+                                            } else {
+                                                group.folder.as_str()
+                                            };
+                                            let folder_response = egui::CollapsingHeader::new(
+                                                egui::RichText::new(folder_label)
+                                                    .small()
+                                                    .strong()
+                                                    .color(TEXT_DIM),
                                             )
-                                            .clicked()
-                                        {
-                                            chosen = Some(index);
+                                            .id_salt((
+                                                "together_wavetable_folder",
+                                                node.id,
+                                                group.folder.as_str(),
+                                            ))
+                                            .open(Some(open))
+                                            .show(ui, |ui| {
+                                                for &index in &group.entries {
+                                                    let Some(entry) = entries.get(index) else {
+                                                        continue;
+                                                    };
+                                                    let marker =
+                                                        if entry.builtin { "" } else { "  (user)" };
+                                                    if ui
+                                                        .selectable_label(
+                                                            index == current_index,
+                                                            format!("{}{}", entry.name, marker),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        chosen = Some(index);
+                                                    }
+                                                }
+                                            });
+                                            if folder_response.header_response.clicked() {
+                                                toggled_folder = Some(group.folder.clone());
+                                            }
                                         }
+                                    });
+                                if let Some(folder) = toggled_folder {
+                                    if !state.wavetable_collapsed_folders.remove(&folder) {
+                                        state.wavetable_collapsed_folders.insert(folder);
                                     }
-                                });
+                                }
+                            }
                         })
                         .response
                 })
                 .inner;
             let _ = response.on_hover_text(tr(
-                "Wavetable preset: click to choose, arrows to step through the list",
-                "Preset wavetable : cliquez pour choisir, fl?ches pour parcourir la liste",
+                "Wavetable preset: click to choose, chevrons to step through the list",
+                "Preset wavetable : cliquez pour choisir, chevrons pour parcourir la liste",
             ));
             if let Some(index) = chosen {
                 if let Some(entry) = entries.get(index) {
@@ -8613,6 +8828,7 @@ fn draw_wavetable_selector_controls(
                         choose(entry);
                     }
                 }
+                state.wavetable_search.clear();
             }
         }
     }
@@ -8733,6 +8949,104 @@ fn draw_module_controls(
             pointer_over_overlay,
             state,
         );
+        for (id, canvas_rect) in &layout.sliders {
+            if *id != 5 {
+                continue;
+            }
+            let screen = rect_to_screen(origin, view, *canvas_rect);
+            if screen.width() < 4.0 || screen.height() < 4.0 {
+                continue;
+            }
+            let Some(descriptor) = module_parameter_descriptor(ModuleKind::Wavetable, *id) else {
+                continue;
+            };
+            let modulation = module_parameter_modulation(graph, node.id, *id);
+            let current = control.parameter(*id);
+            let value_text = descriptor.display(current);
+            let tooltip = format!(
+                "{} : {}{}",
+                descriptor.title(),
+                value_text,
+                module_assignment_tooltip_suffix(&modulation)
+            );
+            let editing = module_value_edit_matches(state, node.id, *id);
+            let result = draw_module_slider(
+                ui,
+                screen,
+                Id::new((MODULE_VALUE_SLIDER_ID, node.id, *id)),
+                descriptor.short_title(),
+                &value_text,
+                current,
+                accent,
+                view.zoom,
+                pointer_over_overlay,
+                editing,
+                &modulation,
+                &tooltip,
+            );
+            if editing {
+                match draw_module_value_editor(
+                    ui,
+                    result.value_rect,
+                    state,
+                    node.id,
+                    *id,
+                    descriptor,
+                    view.zoom,
+                ) {
+                    ModuleValueEditResult::Commit(value) => commit_module_parameter_edit(
+                        graph,
+                        shared,
+                        node.id,
+                        control,
+                        state,
+                        host_sync,
+                        *id,
+                        value,
+                    ),
+                    ModuleValueEditResult::ResetDefault => commit_module_parameter_edit(
+                        graph,
+                        shared,
+                        node.id,
+                        control,
+                        state,
+                        host_sync,
+                        *id,
+                        descriptor.default_normalized,
+                    ),
+                    ModuleValueEditResult::Cancel | ModuleValueEditResult::StillEditing => {}
+                }
+            } else {
+                if result.hovered {
+                    state.hover_value = Some(current);
+                }
+                if let Some(value) = result.changed {
+                    commit_module_parameter_edit(
+                        graph,
+                        shared,
+                        node.id,
+                        control,
+                        state,
+                        host_sync,
+                        *id,
+                        value,
+                    );
+                } else if result.double_clicked {
+                    commit_module_parameter_edit(
+                        graph,
+                        shared,
+                        node.id,
+                        control,
+                        state,
+                        host_sync,
+                        *id,
+                        descriptor.default_normalized,
+                    );
+                } else if result.clicked {
+                    start_module_value_edit(state, node.id, *id, value_text);
+                }
+            }
+        }
     }
 
     for (id, knob_rect) in &layout.knobs {
@@ -27068,6 +27382,69 @@ mod tests {
     }
 
     #[test]
+    fn wavetable_dropdown_search_groups_and_filters_folders() {
+        let entry = |key: &str, name: &str, folder: &str, builtin: bool| {
+            host_core::wavetable::WavetableEntry {
+                key: key.to_string(),
+                name: name.to_string(),
+                folder: folder.to_string(),
+                builtin,
+            }
+        };
+        let entries = vec![
+            entry("Basic/Sine.wt", "Sine", "Basic", true),
+            entry("Basic/Saw.wt", "Saw", "Basic", true),
+            entry("User/Soft Pad.wav", "Soft Pad", "User", false),
+            entry("User/Saw User.wav", "Saw User", "User", false),
+        ];
+        let all = filter_wavetable_groups(&entries, "");
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].folder, "Basic");
+        assert_eq!(all[0].entries, vec![0, 1]);
+        assert_eq!(all[1].folder, "User");
+        assert_eq!(all[1].entries, vec![2, 3]);
+
+        // A folder match keeps every entry of that folder.
+        let by_folder = filter_wavetable_groups(&entries, "basic");
+        assert_eq!(by_folder.len(), 1);
+        assert_eq!(by_folder[0].entries, vec![0, 1]);
+
+        // A name/key match filters entries and hides folders without matches.
+        let by_name = filter_wavetable_groups(&entries, "saw");
+        assert_eq!(by_name.len(), 2);
+        assert_eq!(by_name[0].entries, vec![1]);
+        assert_eq!(by_name[1].entries, vec![3]);
+
+        let user_only = filter_wavetable_groups(&entries, "USER/soft");
+        assert_eq!(user_only.len(), 1);
+        assert_eq!(user_only[0].entries, vec![2]);
+        assert!(filter_wavetable_groups(&entries, "missing").is_empty());
+    }
+
+    #[test]
+    fn wavetable_3d_depth_starts_bottom_large_opaque_and_recedes_upwards() {
+        let front = wavetable_depth_style(0.0, false);
+        let back = wavetable_depth_style(1.0, false);
+        assert_eq!(front.scale, 1.0);
+        assert_eq!(front.y_from_top, 1.0, "frame 1 must sit at the bottom");
+        assert_eq!(front.x_shift, 0.0);
+        assert_eq!(front.amplitude_factor, 1.0);
+        assert!(front.fill_alpha > back.fill_alpha);
+        assert!(front.stroke_alpha > back.stroke_alpha);
+        assert!((back.scale - 0.62).abs() < 1e-6);
+        assert!(
+            (back.y_from_top).abs() < 1e-6,
+            "last frame must sit at the top"
+        );
+        assert!(
+            (back.x_shift - 0.12).abs() < 1e-6,
+            "last frame shifts right"
+        );
+        assert!(back.amplitude_factor < front.amplitude_factor);
+        assert!(wavetable_depth_style(0.0, true).fill_alpha > front.fill_alpha);
+    }
+
+    #[test]
     fn wavetable_generator_renders_vertical_sections_3d_view_and_steps_presets() {
         let host = Arc::new(HostParamState::new());
         let mut slot = PluginSlot::new(Arc::clone(&host), Arc::new(|_, _| {}));
@@ -27110,13 +27487,17 @@ mod tests {
         };
         let _ = frame(&mut state, Vec::new(), 0.0);
         let output = frame(&mut state, Vec::new(), 0.1);
-        for label in ["PITCH", "LEVEL", "PAN", "UNISON", "PHASE", "3D"] {
+        for label in ["PITCH", "LEVEL", "PAN", "UNISON", "PHASE", "3D", "WT Pos"] {
             assert!(
                 rendered_text_center(&output, label).is_some(),
                 "wavetable generator label '{label}' was not rendered"
             );
         }
-        let next = rendered_text_center(&output, "?").expect("next wavetable button");
+        let next = ctx
+            .read_response(Id::new(("together_wavetable_next", node.id)))
+            .expect("next wavetable chevron response")
+            .rect
+            .center();
         let _ = frame(
             &mut state,
             vec![egui::Event::PointerMoved(next)],

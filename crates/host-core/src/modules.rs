@@ -2199,9 +2199,9 @@ const WAVETABLE_PARAMS: [ModuleParamDescriptor; 9] = [
         short_title_fr: "Voix",
         units: "",
         default_normalized: 0.0,
-        step_count: 7,
+        step_count: 15,
         min_plain: 1.0,
-        max_plain: 8.0,
+        max_plain: 16.0,
         scale: ModuleParamScale::Linear,
         format: ModuleParamFormat::Integer,
     },
@@ -6547,7 +6547,7 @@ impl BuiltinModule for MidSideSplitterModule {
 // ---------------------------------------------------------------------------------------------
 
 const WAVETABLE_MAX_VOICES: usize = 24;
-const WAVETABLE_UNISON_MAX: usize = 8;
+const WAVETABLE_UNISON_MAX: usize = 16;
 const WAVETABLE_ATTACK_SECONDS: f32 = 0.004;
 const WAVETABLE_RELEASE_SECONDS: f32 = 0.02;
 
@@ -6730,7 +6730,7 @@ impl BuiltinModule for WavetableModule {
         let level = param(context.parameters, 3);
         let pan = -1.0 + 2.0 * param(context.parameters, 4);
         let wt_position = param(context.parameters, 5);
-        let unison = (1.0 + 7.0 * param(context.parameters, 6))
+        let unison = (1.0 + 15.0 * param(context.parameters, 6))
             .round()
             .clamp(1.0, WAVETABLE_UNISON_MAX as f32) as usize;
         let detune = param(context.parameters, 7);
@@ -8904,7 +8904,13 @@ mod tests {
 
     #[test]
     fn wavetable_generator_is_polyphonic_and_releases_all_voices() {
-        let state = ModuleState::default_for(ModuleKind::Wavetable);
+        let mut state = ModuleState::default_for(ModuleKind::Wavetable);
+        let voices = module_parameter_descriptor(ModuleKind::Wavetable, 6)
+            .expect("unison voices descriptor");
+        assert_eq!(voices.step_count, 15);
+        assert_eq!(voices.min_plain, 1.0);
+        assert_eq!(voices.max_plain, 16.0);
+        state.params[5] = 1.0;
         let control = Arc::new(ModuleControl::new(&state));
         let mut module = WavetableModule::new(control);
         module.configure(48_000.0, 128).expect("configure");
