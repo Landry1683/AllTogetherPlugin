@@ -18,6 +18,7 @@ pub mod macros;
 pub mod midi;
 pub mod modules;
 pub mod paths;
+pub mod sample;
 pub mod wavetable;
 #[cfg(feature = "vst3")]
 pub mod vst3;

@@ -77,6 +77,12 @@ const AFTERTOUCH_COLOR: Color32 = Color32::from_rgb(255, 159, 67);
 const WAVETABLE_COLOR: Color32 = Color32::from_rgb(226, 52, 98);
 /// Dark backdrop of the Wavetable 3D wireframe view.
 const WAVETABLE_DISPLAY_BG: Color32 = Color32::from_rgb(27, 27, 30);
+/// Accent color of the Oscillator module card.
+const OSCILLATOR_COLOR: Color32 = Color32::from_rgb(46, 230, 107);
+/// Accent color of the Sampler module card.
+const SAMPLER_COLOR: Color32 = Color32::from_rgb(255, 159, 67);
+/// Accent color of the Granular module card.
+const GRANULAR_COLOR: Color32 = Color32::from_rgb(180, 124, 255);
 /// Matrix assignments are drawn in the graph as Color 5 (electric purple) cables at 40% opacity.
 const MODULATION_CABLE_RGB: [u8; 3] = MACRO_COLOR_PALETTE[4];
 const MODULATION_CABLE_ALPHA: u8 = 102;
@@ -435,6 +441,154 @@ fn open_wavetable_folder_dialog(dialog: &Arc<Mutex<DialogState>>) {
     }
 }
 
+/// Opens the WAV picker used by the Sampler and Granular modules on its own thread.
+fn open_sample_file_dialog(dialog: &Arc<Mutex<DialogState>>) {
+    let mut guard = lock_dialog(dialog);
+    if guard.open {
+        return;
+    }
+    guard.open = true;
+    guard.result = None;
+    guard.error = None;
+    let dialog_state = Arc::clone(dialog);
+    match std::thread::Builder::new()
+        .name("together-plugin-dialog".to_string())
+        .spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .set_title(tr(
+                    "Choose an audio file (.wav)",
+                    "Choisir un fichier audio (.wav)",
+                ))
+                .add_filter(tr("WAV audio", "Audio WAV"), &["wav", "wave"])
+                .pick_file();
+            let mut dialog = lock_dialog(&dialog_state);
+            dialog.open = false;
+            dialog.result = picked;
+        }) {
+        Ok(_) => {}
+        Err(err) => {
+            guard.open = false;
+            guard.error = Some(tr_fmt!(
+                "Could not open the dialog: {err}",
+                "Impossible d'ouvrir le dialogue : {err}"
+            ));
+        }
+    }
+}
+
+/// Background task state for saving a finished recording to disk.
+#[derive(Default)]
+struct SampleRecordTask {
+    running: bool,
+    result: Option<Result<(NodeId, PathBuf), String>>,
+}
+
+fn lock_sample_record_task(task: &Mutex<SampleRecordTask>) -> MutexGuard<'_, SampleRecordTask> {
+    task.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Runs the recording snapshot + WAV writing off the UI and audio threads.
+fn spawn_sample_record_task(
+    task: &Arc<Mutex<SampleRecordTask>>,
+    work: impl FnOnce() -> Result<(NodeId, PathBuf), String> + Send + 'static,
+) {
+    {
+        let mut guard = lock_sample_record_task(task);
+        if guard.running {
+            return;
+        }
+        guard.running = true;
+        guard.result = None;
+    }
+    let task_state = Arc::clone(task);
+    let spawned = std::thread::Builder::new()
+        .name("together-plugin-record".to_string())
+        .spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                .unwrap_or_else(|_| {
+                    Err(tr(
+                        "recording operation interrupted",
+                        "opération d'enregistrement interrompue",
+                    )
+                    .to_string())
+                });
+            let mut guard = lock_sample_record_task(&task_state);
+            guard.running = false;
+            guard.result = Some(result);
+        });
+    if let Err(error) = spawned {
+        let mut guard = lock_sample_record_task(task);
+        guard.running = false;
+        guard.result = Some(Err(tr_fmt!(
+            "could not save the recording: {error}",
+            "impossible d'enregistrer la capture : {error}"
+        )));
+    }
+}
+
+/// Applies a newly loaded/recorded sample path to a Sampler / Granular node state.
+fn set_node_sample(
+    shared: &Arc<SlotShared>,
+    graph: &GraphInfo,
+    node_id: NodeId,
+    path: String,
+) {
+    let Some(node) = graph.nodes.iter().find(|node| node.id == node_id) else {
+        return;
+    };
+    let Some(control) = node.module.as_ref() else {
+        return;
+    };
+    let mut module_state = control.state();
+    if module_state.sample == path {
+        return;
+    }
+    module_state.sample = path;
+    shared.request_set_module_state(node_id, module_state);
+}
+
+/// Fetches the current graph snapshot and applies a new sample path to the target node.
+fn set_node_sample_from_shared(shared: &Arc<SlotShared>, node_id: NodeId, path: String) {
+    let status = shared.status();
+    if let Some(graph) = status.graph.as_ref() {
+        set_node_sample(shared, graph, node_id, path);
+    }
+}
+
+/// Picks up the WAV file picked for a Sampler / Granular module and applies finished recordings
+/// saved by the background task. Thread-safe to call every frame (results are `take`n).
+fn poll_sample_tasks(state: &mut UiState, shared: &Arc<SlotShared>) {
+    let (sample_dialog_open, sample_dialog_result, sample_dialog_error) = {
+        let mut dialog = lock_dialog(&state.sample_dialog);
+        (dialog.open, dialog.result.take(), dialog.error.take())
+    };
+    let sample_dialog_was_open = state.sample_dialog_was_open;
+    state.sample_dialog_was_open = sample_dialog_open;
+    if let Some(path) = sample_dialog_result {
+        if let Some(node_id) = state.sample_dialog_target.take() {
+            set_node_sample_from_shared(shared, node_id, path.to_string_lossy().into_owned());
+        }
+    } else if sample_dialog_was_open && !sample_dialog_open {
+        state.sample_dialog_target = None;
+    }
+    if let Some(error) = sample_dialog_error {
+        state.sample_dialog_target = None;
+        state.local_error = Some((error, Instant::now()));
+    }
+    let sample_record_result = {
+        let mut task = lock_sample_record_task(&state.sample_record_task);
+        task.result.take()
+    };
+    if let Some(result) = sample_record_result {
+        match result {
+            Ok((node_id, path)) => {
+                set_node_sample_from_shared(shared, node_id, path.to_string_lossy().into_owned());
+            }
+            Err(message) => state.local_error = Some((message, Instant::now())),
+        }
+    }
+}
+
 /// Ensures the wavetable catalog matches the configured user folders.
 fn ensure_wavetable_catalog(state: &mut UiState) {
     let folders_changed = state.wavetable_catalog.is_none()
@@ -726,6 +880,15 @@ pub struct UiState {
     /// Background folder picker used to add user wavetable folders.
     wavetable_dialog: Arc<Mutex<DialogState>>,
     wavetable_dialog_was_open: bool,
+    /// Background WAV picker used by Sampler / Granular modules.
+    sample_dialog: Arc<Mutex<DialogState>>,
+    sample_dialog_was_open: bool,
+    /// Node that requested the open sample file dialog.
+    sample_dialog_target: Option<NodeId>,
+    /// Background task writing a finished recording to disk.
+    sample_record_task: Arc<Mutex<SampleRecordTask>>,
+    /// Directory where recorded samples are written (defaults to appdata/recordings).
+    recordings_dir: Option<PathBuf>,
     /// User wavetable folders configured in the settings file.
     wavetable_folders: Vec<String>,
     /// Scanned wavetable catalog (built-in library + user folders), rebuilt when folders change.
@@ -941,6 +1104,11 @@ impl Default for UiState {
             folder_dialog_was_open: false,
             wavetable_dialog: Arc::new(Mutex::new(DialogState::default())),
             wavetable_dialog_was_open: false,
+            sample_dialog: Arc::new(Mutex::new(DialogState::default())),
+            sample_dialog_was_open: false,
+            sample_dialog_target: None,
+            sample_record_task: Arc::new(Mutex::new(SampleRecordTask::default())),
+            recordings_dir: None,
             wavetable_folders: Vec::new(),
             wavetable_catalog: None,
             wavetable_catalog_folders: Vec::new(),
@@ -1546,6 +1714,9 @@ fn module_color(kind: ModuleKind) -> Color32 {
         | ModuleKind::MidiTransposeVelocity
         | ModuleKind::Arp => HIGHLIGHT,
         ModuleKind::Wavetable => WAVETABLE_COLOR,
+        ModuleKind::Oscillator => OSCILLATOR_COLOR,
+        ModuleKind::Sampler => SAMPLER_COLOR,
+        ModuleKind::Granular => GRANULAR_COLOR,
     }
 }
 
@@ -1691,6 +1862,10 @@ struct ModuleControlLayout {
     wavetable_amp_values: Vec<(ParamId, Rect)>,
     /// Theme color swatches of the Wavetable module, taken from the macro color palette.
     wavetable_color_swatches: Vec<([u8; 3], Rect)>,
+    /// "Load..." button of a Sampler / Granular module.
+    sample_load: Option<Rect>,
+    /// "Rec"/"Stop" recording button of a Sampler / Granular module.
+    sample_record: Option<Rect>,
 }
 
 /// Number of 8-step pages needed for `step_count` (1..=64 steps -> 1..=8 pages).
@@ -1777,6 +1952,8 @@ fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout
         wavetable_amp_sliders: Vec::new(),
         wavetable_amp_values: Vec::new(),
         wavetable_color_swatches: Vec::new(),
+        sample_load: None,
+        sample_record: None,
     };
     match kind {
         ModuleKind::Lfo => {
@@ -2242,6 +2419,129 @@ fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout
                 ));
             }
         }
+        ModuleKind::Oscillator => {
+            // Waveform dropdown, live waveform display, pitch/glide/bend/FM depth knobs then
+            // level/pan knobs and the PM/FM mode switch.
+            layout.choices.push((
+                1,
+                Rect::from_min_max(pos2(x0, y0), pos2(x0 + w, y0 + 24.0)),
+            ));
+            layout.display = Some(Rect::from_min_max(
+                pos2(x0, y0 + 32.0),
+                pos2(x0 + w, y0 + 112.0),
+            ));
+            let first_row = y0 + 152.0;
+            for (index, id) in [2u32, 3, 4, 5].into_iter().enumerate() {
+                let cx = x0 + w * [0.14, 0.38, 0.62, 0.86][index];
+                layout.knobs.push((id, knob(cx, first_row)));
+            }
+            let second_row = y0 + 222.0;
+            layout.knobs.push((7, knob(x0 + w * 0.17, second_row)));
+            layout.knobs.push((8, knob(x0 + w * 0.42, second_row)));
+            layout.choices.push((
+                6,
+                Rect::from_min_max(
+                    pos2(x0 + w * 0.66, second_row - 12.0),
+                    pos2(x0 + w, second_row + 12.0),
+                ),
+            ));
+        }
+        ModuleKind::Sampler => {
+            // Load/record buttons, waveform display with status line, play/direction/voice
+            // dropdowns, pitch/finetune/varispeed/root knobs then level/pan/time knobs and the
+            // timestretch switch.
+            layout.sample_load = Some(Rect::from_min_max(
+                pos2(x0, y0),
+                pos2(x0 + w * 0.56 - 3.0, y0 + 24.0),
+            ));
+            layout.sample_record = Some(Rect::from_min_max(
+                pos2(x0 + w * 0.56 + 3.0, y0),
+                pos2(x0 + w, y0 + 24.0),
+            ));
+            layout.display = Some(Rect::from_min_max(
+                pos2(x0, y0 + 54.0),
+                pos2(x0 + w, y0 + 132.0),
+            ));
+            layout.choices.push((
+                1,
+                Rect::from_min_max(
+                    pos2(x0, y0 + 142.0),
+                    pos2(x0 + w * 0.5 - 3.0, y0 + 166.0),
+                ),
+            ));
+            layout.choices.push((
+                3,
+                Rect::from_min_max(
+                    pos2(x0 + w * 0.5 + 3.0, y0 + 142.0),
+                    pos2(x0 + w, y0 + 166.0),
+                ),
+            ));
+            layout.choices.push((
+                2,
+                Rect::from_min_max(pos2(x0, y0 + 172.0), pos2(x0 + w, y0 + 196.0)),
+            ));
+            let first_row = y0 + 240.0;
+            for (index, id) in [4u32, 5, 6, 11].into_iter().enumerate() {
+                let cx = x0 + w * [0.125, 0.375, 0.625, 0.875][index];
+                layout.knobs.push((id, knob(cx, first_row)));
+            }
+            let second_row = y0 + 308.0;
+            layout.knobs.push((9, knob(x0 + w * 0.15, second_row)));
+            layout.knobs.push((10, knob(x0 + w * 0.38, second_row)));
+            layout.knobs.push((8, knob(x0 + w * 0.61, second_row)));
+            layout.toggles.push((
+                7,
+                Rect::from_min_max(
+                    pos2(x0 + w * 0.76, second_row - 12.0),
+                    pos2(x0 + w, second_row + 12.0),
+                ),
+            ));
+        }
+        ModuleKind::Granular => {
+            // Load/record buttons, waveform display, grain size/density/pitch/position knobs,
+            // scan/pan/level knobs, Freeze/Reverse switches and the randomization knob row.
+            layout.sample_load = Some(Rect::from_min_max(
+                pos2(x0, y0),
+                pos2(x0 + w * 0.56 - 3.0, y0 + 24.0),
+            ));
+            layout.sample_record = Some(Rect::from_min_max(
+                pos2(x0 + w * 0.56 + 3.0, y0),
+                pos2(x0 + w, y0 + 24.0),
+            ));
+            layout.display = Some(Rect::from_min_max(
+                pos2(x0, y0 + 54.0),
+                pos2(x0 + w, y0 + 132.0),
+            ));
+            let first_row = y0 + 178.0;
+            for (index, id) in [1u32, 2, 6, 3].into_iter().enumerate() {
+                let cx = x0 + w * [0.125, 0.375, 0.625, 0.875][index];
+                layout.knobs.push((id, knob(cx, first_row)));
+            }
+            let second_row = y0 + 248.0;
+            layout.knobs.push((4, knob(x0 + w * 0.18, second_row)));
+            layout.knobs.push((12, knob(x0 + w * 0.5, second_row)));
+            layout.knobs.push((13, knob(x0 + w * 0.82, second_row)));
+            let toggle_y = y0 + 306.0;
+            layout.toggles.push((
+                5,
+                Rect::from_min_max(
+                    pos2(x0, toggle_y),
+                    pos2(x0 + w * 0.48, toggle_y + 24.0),
+                ),
+            ));
+            layout.toggles.push((
+                7,
+                Rect::from_min_max(
+                    pos2(x0 + w * 0.52, toggle_y),
+                    pos2(x0 + w, toggle_y + 24.0),
+                ),
+            ));
+            let random_row = y0 + 388.0;
+            for (index, id) in [8u32, 9, 10, 11].into_iter().enumerate() {
+                let cx = x0 + w * [0.125, 0.375, 0.625, 0.875][index];
+                layout.knobs.push((id, knob(cx, random_row)));
+            }
+        }
     }
     layout
 }
@@ -2489,6 +2789,9 @@ fn module_toggle_label(kind: ModuleKind, id: ParamId) -> &'static str {
         (ModuleKind::Utility, 9) => tr("Bass Mono", "Basses mono"),
         (ModuleKind::Utility, 11) => tr("Audition", "Écouter"),
         (ModuleKind::Utility, 12) => "DC",
+        (ModuleKind::Sampler, 7) => "Timestretch",
+        (ModuleKind::Granular, 5) => "Freeze",
+        (ModuleKind::Granular, 7) => tr("Reverse", "Inverser"),
         _ => tr("Enable", "Activer"),
     }
 }
@@ -2502,6 +2805,8 @@ fn module_parameter_uses_dropdown(kind: ModuleKind, id: ParamId) -> bool {
             | (ModuleKind::Utility, 7)
             | (ModuleKind::StepSequencer, 1 | 3)
             | (ModuleKind::Arp, 1..=5)
+            | (ModuleKind::Oscillator, 1)
+            | (ModuleKind::Sampler, 1..=3)
     )
 }
 
@@ -5200,7 +5505,336 @@ fn paint_module_display(
             // through the dense mesh.
             draw_frame(position, true);
         }
+        ModuleKind::Oscillator => {
+            // One cycle of the selected waveform with a moving phase marker.
+            let waveform = module_plain_value(ModuleKind::Oscillator, control, 1)
+                .round()
+                .clamp(0.0, 3.0) as usize;
+            let left = display.min.x + display.width() * 0.06;
+            let right = display.max.x - display.width() * 0.06;
+            let mid = display.center().y;
+            let amplitude = display.height() * 0.36;
+            let points = 80usize;
+            let mut line = Vec::with_capacity(points + 1);
+            for point in 0..=points {
+                let phase = point as f32 / points as f32;
+                let value = oscillator_ui_waveform(waveform, phase);
+                line.push(pos2(left + (right - left) * phase, mid - value * amplitude));
+            }
+            clipped.add(Shape::line(
+                line,
+                Stroke::new((1.7 * zoom).clamp(1.0, 2.6), accent),
+            ));
+            let marker_x = left + (right - left) * control.phase().clamp(0.0, 1.0);
+            let highlight = brighten_color(accent, 46);
+            clipped.line_segment(
+                [pos2(marker_x, display.min.y + 4.0), pos2(marker_x, display.max.y - 4.0)],
+                Stroke::new((1.4 * zoom).clamp(1.0, 2.0), highlight),
+            );
+            clipped.circle_filled(
+                pos2(marker_x, mid),
+                (2.6 * zoom).clamp(1.5, 3.6),
+                highlight,
+            );
+        }
+        ModuleKind::Sampler | ModuleKind::Granular => {
+            // Stereo waveform overview (min/max envelope) with a position playhead.
+            let loaded = control.loaded_sample();
+            let sample = loaded.as_deref().filter(|sample| !sample.is_empty());
+            if let Some(sample) = sample {
+                let frames = sample.frames();
+                let left_x = display.min.x + 3.0;
+                let right_x = display.max.x - 3.0;
+                let mid = display.center().y;
+                let amplitude = display.height() * 0.42;
+                let columns = ((right_x - left_x).max(8.0).round() as usize).clamp(8, 256);
+                let wave_color =
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 190);
+                for column in 0..columns {
+                    let start = column * frames / columns;
+                    let end = (((column + 1) * frames / columns).max(start + 1)).min(frames);
+                    let step = ((end - start) / 24).max(1);
+                    let mut min_v = 0.0f32;
+                    let mut max_v = 0.0f32;
+                    let mut index = start;
+                    while index < end {
+                        let value = 0.5 * (sample.left()[index] + sample.right()[index]);
+                        min_v = min_v.min(value);
+                        max_v = max_v.max(value);
+                        index += step;
+                    }
+                    let x = left_x
+                        + (right_x - left_x) * (column as f32 + 0.5) / columns as f32;
+                    clipped.line_segment(
+                        [pos2(x, mid - max_v * amplitude), pos2(x, mid - min_v * amplitude)],
+                        Stroke::new((1.1 * zoom).clamp(0.8, 1.8), wave_color),
+                    );
+                }
+                let playhead = control.phase().clamp(0.0, 1.0);
+                let marker_x = left_x + (right_x - left_x) * playhead;
+                let highlight = brighten_color(accent, 46);
+                clipped.line_segment(
+                    [
+                        pos2(marker_x, display.min.y + 2.0),
+                        pos2(marker_x, display.max.y - 2.0),
+                    ],
+                    Stroke::new((1.5 * zoom).clamp(1.0, 2.2), highlight),
+                );
+                clipped.add(Shape::convex_polygon(
+                    vec![
+                        pos2(marker_x - 4.0 * zoom, display.min.y + 2.0),
+                        pos2(marker_x + 4.0 * zoom, display.min.y + 2.0),
+                        pos2(marker_x, display.min.y + 2.0 + 6.0 * zoom),
+                    ],
+                    highlight,
+                    Stroke::NONE,
+                ));
+            } else {
+                let message = loaded
+                    .as_deref()
+                    .filter(|sample| sample.source_name().starts_with("Missing:"))
+                    .map(|_| tr("Missing sample file", "Fichier échantillon introuvable"))
+                    .unwrap_or(tr("No sample loaded", "Aucun échantillon chargé"));
+                clipped.text(
+                    display.center(),
+                    Align2::CENTER_CENTER,
+                    message,
+                    FontId::proportional((9.5 * zoom).max(1.0)),
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 200),
+                );
+            }
+        }
         _ => {}
+    }
+}
+
+/// Waveform sample used by the Oscillator card display (matches the audio tables).
+fn oscillator_ui_waveform(waveform: usize, phase: f32) -> f32 {
+    let phase = phase - phase.floor();
+    match waveform {
+        0 => (std::f32::consts::TAU * phase).sin(),
+        1 => 1.0 - 4.0 * (phase - 0.5).abs(),
+        2 => 2.0 * phase - 1.0,
+        _ => {
+            if phase < 0.5 {
+                1.0
+            } else {
+                -1.0
+            }
+        }
+    }
+}
+
+/// Status line (sample name, duration / sample rate and recording readout) and section titles of
+/// the Sampler / Granular module cards.
+fn paint_sample_module_labels(
+    painter: &egui::Painter,
+    origin: Pos2,
+    view: CanvasView,
+    zoom: f32,
+    kind: ModuleKind,
+    control: &ModuleControl,
+    content: Rect,
+) {
+    let x0 = content.min.x;
+    let y0 = content.min.y;
+    let w = content.width();
+    let accent = module_color(kind);
+    let font = FontId::proportional((8.5 * zoom).max(1.0));
+    let status_y = y0 + 40.0;
+    let recording = control.is_recording();
+    let loaded = control.loaded_sample();
+    let sample_state = control.state().sample;
+    let (name, missing) = match loaded.as_deref() {
+        Some(sample) if !sample.is_empty() => (sample.source_name().to_string(), false),
+        Some(sample) if sample.source_name().starts_with("Missing:") => (
+            sample
+                .source_name()
+                .trim_start_matches("Missing: ")
+                .to_string(),
+            true,
+        ),
+        _ if !sample_state.trim().is_empty() => (
+            std::path::Path::new(sample_state.trim())
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| sample_state.clone()),
+            true,
+        ),
+        _ => (
+            tr("No sample loaded", "Aucun échantillon chargé").to_string(),
+            false,
+        ),
+    };
+    let name_color = if missing {
+        Color32::from_rgb(235, 98, 98)
+    } else if recording {
+        Color32::from_rgb(255, 118, 118)
+    } else {
+        accent
+    };
+    painter.text(
+        to_screen(origin, view, pos2(x0, status_y)),
+        Align2::LEFT_CENTER,
+        name,
+        font.clone(),
+        name_color,
+    );
+    let info = if recording {
+        let elapsed = control
+            .recorder()
+            .map(|recorder| {
+                recorder.frames_written() as f64 / recorder.sample_rate().max(1.0)
+            })
+            .unwrap_or(0.0);
+        format!("● REC  {elapsed:.1} s")
+    } else if let Some(sample) = loaded.as_deref().filter(|sample| !sample.is_empty()) {
+        format!(
+            "{:.2} s · {:.1} kHz",
+            sample.duration_seconds(),
+            sample.sample_rate() / 1000.0
+        )
+    } else if missing {
+        tr("Missing", "Introuvable").to_string()
+    } else {
+        String::new()
+    };
+    if !info.is_empty() {
+        painter.text(
+            to_screen(origin, view, pos2(x0 + w, status_y)),
+            Align2::RIGHT_CENTER,
+            info,
+            font.clone(),
+            if recording {
+                Color32::from_rgb(255, 118, 118)
+            } else {
+                accent
+            },
+        );
+    }
+    if kind == ModuleKind::Granular {
+        painter.text(
+            to_screen(origin, view, pos2(x0 + w * 0.5, y0 + 358.0)),
+            Align2::CENTER_CENTER,
+            tr("RANDOMIZATION", "RANDOMISATION"),
+            FontId::proportional((8.5 * zoom).max(1.0)),
+            accent,
+        );
+    }
+}
+
+/// Load / Rec buttons of the Sampler and Granular module cards. Load opens the WAV picker on a
+/// background thread; Rec toggles recording of the module audio input and saves the take to a
+/// WAV file in the recordings folder off the audio/UI threads.
+#[allow(clippy::too_many_arguments)]
+fn draw_sample_module_buttons(
+    ui: &mut Ui,
+    node: &NodeStatus,
+    control: &ModuleControl,
+    layout: &ModuleControlLayout,
+    origin: Pos2,
+    view: CanvasView,
+    pointer_over_overlay: bool,
+    state: &mut UiState,
+) {
+    let font_size = (10.0 * view.zoom).max(1.0);
+    if let Some(load_rect) = layout.sample_load {
+        let screen = rect_to_screen(origin, view, load_rect);
+        if screen.width() >= 4.0 && screen.height() >= 4.0 {
+            let response = ui.put(
+                screen,
+                egui::Button::new(
+                    egui::RichText::new(tr("Load...", "Charger...")).size(font_size),
+                ),
+            );
+            if !pointer_over_overlay
+                && response.clicked()
+                && state.sample_dialog_target.is_none()
+            {
+                state.sample_dialog_target = Some(node.id);
+                open_sample_file_dialog(&state.sample_dialog);
+            }
+            let _ = response.on_hover_text(tr(
+                "Load a WAV audio file (16/24/32-bit PCM or 32/64-bit float)",
+                "Charger un fichier audio WAV (PCM 16/24/32 bits ou flottant 32/64 bits)",
+            ));
+        }
+    }
+    if let Some(record_rect) = layout.sample_record {
+        let screen = rect_to_screen(origin, view, record_rect);
+        if screen.width() >= 4.0 && screen.height() >= 4.0 {
+            let recording = control.is_recording();
+            let label = if recording {
+                tr("Stop", "Arrêter")
+            } else {
+                tr("Rec", "Enreg.")
+            };
+            let mut button =
+                egui::Button::new(egui::RichText::new(label).size(font_size));
+            if recording {
+                button = button.fill(Color32::from_rgb(142, 36, 48));
+            }
+            let response = ui.put(screen, button);
+            if !pointer_over_overlay && response.clicked() {
+                if recording {
+                    control.set_recording(false);
+                    let Some(control_arc) = node.module.clone() else {
+                        return;
+                    };
+                    let node_id = node.id;
+                    let dir = state.recordings_dir.clone().unwrap_or_else(|| {
+                        plugin_scan::appdata_dir().join("recordings")
+                    });
+                    let stamp = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|duration| duration.as_millis())
+                        .unwrap_or(0);
+                    let path = dir.join(format!("take-{node_id}-{stamp}.wav"));
+                    let task = Arc::clone(&state.sample_record_task);
+                    spawn_sample_record_task(&task, move || {
+                        let snapshot_name = format!("take-{node_id}.wav");
+                        let sample = control_arc
+                            .recorded_snapshot(&snapshot_name)
+                            .ok_or_else(|| {
+                                tr(
+                                    "No recording buffer available",
+                                    "Aucun tampon d'enregistrement disponible",
+                                )
+                                .to_string()
+                            })?;
+                        if sample.frames() == 0 {
+                            return Err(tr(
+                                "Nothing was recorded yet",
+                                "Aucun son n'a encore été enregistré",
+                            )
+                            .to_string());
+                        }
+                        host_core::sample::write_wav_file(&path, &sample)?;
+                        Ok((node_id, path))
+                    });
+                } else if !control.start_recording() {
+                    state.local_error = Some((
+                        tr(
+                            "The recorder is not ready yet; retry in a moment",
+                            "L'enregistreur n'est pas encore prêt ; réessayez dans un instant",
+                        )
+                        .to_string(),
+                        Instant::now(),
+                    ));
+                }
+            }
+            let _ = response.on_hover_text(if recording {
+                tr(
+                    "Stop recording and load the take as the module sample",
+                    "Arrêter l'enregistrement et charger la capture comme échantillon du module",
+                )
+            } else {
+                tr(
+                    "Record the incoming audio input (up to 12 s) into a WAV file",
+                    "Enregistrer l'entrée audio (jusqu'à 12 s) dans un fichier WAV",
+                )
+            });
+        }
     }
 }
 
@@ -5750,6 +6384,17 @@ fn paint_node(
                     );
                 }
             }
+            if matches!(kind, ModuleKind::Sampler | ModuleKind::Granular) {
+                paint_sample_module_labels(
+                    &label_painter,
+                    origin,
+                    view,
+                    zoom,
+                    kind,
+                    control,
+                    content_canvas,
+                );
+            }
             if kind == ModuleKind::MidiChannelSelector {
                 let y = content_canvas.min.y + 34.0;
                 label_painter.text(
@@ -6058,6 +6703,8 @@ fn module_parameter_is_text_editable(descriptor: &ModuleParamDescriptor) -> bool
             | ModuleParamFormat::MidiNote
             | ModuleParamFormat::Channel
             | ModuleParamFormat::Multiplier
+            | ModuleParamFormat::Cents
+            | ModuleParamFormat::ScanRate
             | ModuleParamFormat::Integer
             | ModuleParamFormat::Balance
     )
@@ -6179,6 +6826,8 @@ fn parse_module_value_input(descriptor: &ModuleParamDescriptor, input: &str) -> 
         | ModuleParamFormat::Degrees
         | ModuleParamFormat::MidiNote
         | ModuleParamFormat::Multiplier
+        | ModuleParamFormat::Cents
+        | ModuleParamFormat::ScanRate
         | ModuleParamFormat::Integer
         | ModuleParamFormat::Balance => number,
         ModuleParamFormat::Channel => number - 1.0,
@@ -9831,6 +10480,19 @@ fn draw_module_controls(
         module_color(kind)
     };
 
+    if matches!(kind, ModuleKind::Sampler | ModuleKind::Granular) {
+        draw_sample_module_buttons(
+            ui,
+            node,
+            control,
+            &layout,
+            origin,
+            view,
+            pointer_over_overlay,
+            state,
+        );
+    }
+
     if kind == ModuleKind::Lfo {
         draw_lfo_controls(
             ui,
@@ -12049,6 +12711,7 @@ fn draw_canvas_inner(
             zoom: state.canvas.zoom,
         },
     });
+    poll_sample_tasks(state, shared);
     let painter = ui.painter().with_clip_rect(canvas_rect);
     painter.rect_filled(canvas_rect, 0.0, CANVAS_BG);
 
@@ -19713,6 +20376,9 @@ pub fn ui_update(
     if let Some(error) = wavetable_dialog_error {
         state.local_error = Some((error, Instant::now()));
     }
+
+    // Pick up the WAV picked for a Sampler / Granular module and save finished recordings.
+    poll_sample_tasks(state, shared);
 
     // Apply undo/redo requests captured by the low-level keyboard hook while the plugin editor
     // window had keyboard focus (REAPER consumes Ctrl+Z/Ctrl+Y before the egui window sees them).
@@ -30129,5 +30795,469 @@ mod tests {
         assert!(collapsed, "collapsed Basic folder must hide its entries");
         slot.deactivate();
         drop(slot);
+    }
+
+    #[test]
+    fn oscillator_card_renders_controls_and_cycles_fm_mode() {
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        shared.request_add_module_at(ModuleKind::Oscillator, Some((260.0, 20.0)));
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.module_kind == Some(ModuleKind::Oscillator))
+        });
+        let node = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Oscillator))
+            .expect("oscillator node")
+            .clone();
+        let control = node.module.clone().expect("oscillator control");
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        state.canvas.zoom = 0.70;
+        state.canvas.pan = Vec2::ZERO;
+        let frame = |state: &mut UiState, events: Vec<egui::Event>, time: f64| {
+            headless_canvas_frame_with_input(
+                &ctx,
+                state,
+                &shared,
+                &status,
+                events,
+                Some(time),
+                Modifiers::NONE,
+            )
+        };
+        let initial = frame(&mut state, Vec::new(), 0.0);
+        for label in [
+            "Sine",
+            "Pitch",
+            "Glide",
+            "Bend",
+            "FM Depth",
+            "Level",
+            "Pan",
+            "Phase (PM)",
+        ] {
+            assert!(
+                rendered_text_center(&initial, label).is_some(),
+                "oscillator card must show {label}"
+            );
+        }
+        let mode = rendered_text_center(&initial, "Phase (PM)").expect("PM mode button");
+        let click = |state: &mut UiState, position: Pos2, time: f64| {
+            let _ = frame(
+                state,
+                vec![
+                    egui::Event::PointerMoved(position),
+                    pointer_button_event(position, PointerButton::Primary, true),
+                ],
+                time,
+            );
+            let _ = frame(
+                state,
+                vec![
+                    egui::Event::PointerMoved(position),
+                    pointer_button_event(position, PointerButton::Primary, false),
+                ],
+                time + 0.05,
+            );
+        };
+        click(&mut state, mode, 0.10);
+        assert!(
+            wait_until(|| control.parameter(6) >= 0.5, Duration::from_secs(5)),
+            "clicking the mode button must switch PM to FM"
+        );
+        let mut switched = None;
+        for step in 0..10 {
+            let output = frame(&mut state, Vec::new(), 0.20 + step as f64 * 0.05);
+            if rendered_text_center(&output, "Frequency (FM)").is_some() {
+                switched = Some(output);
+                break;
+            }
+        }
+        assert!(
+            switched.is_some(),
+            "the mode button must display Frequency (FM) after cycling"
+        );
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn sampler_card_loads_records_and_saves_the_recorded_take() {
+        let dir = std::env::temp_dir()
+            .join("AllTogetherPluginTests")
+            .join(format!("ui-sampler-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rec_dir = dir.join("recordings");
+        std::fs::create_dir_all(&dir).unwrap();
+        let sample_path = dir.join("test-tone.wav");
+        let frames = 4_800usize;
+        let left: Vec<f32> = (0..frames)
+            .map(|index| (std::f32::consts::TAU * 440.0 * index as f32 / 48_000.0).sin() * 0.6)
+            .collect();
+        let right = left.clone();
+        let sample = host_core::sample::SampleBuffer::from_stereo(left, right, 48_000.0, "tone");
+        host_core::sample::write_wav_file(&sample_path, &sample).expect("write test sample");
+        let sample_key = sample_path.to_string_lossy().into_owned();
+
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        shared.request_add_module_at(ModuleKind::Sampler, Some((260.0, 20.0)));
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.module_kind == Some(ModuleKind::Sampler))
+        });
+        let node = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Sampler))
+            .expect("sampler node")
+            .clone();
+        let control = node.module.clone().expect("sampler control");
+        let input_id = graph
+            .nodes
+            .iter()
+            .find(|node| node.kind == NodeKind::Input)
+            .expect("input node")
+            .id;
+        let output_id = graph
+            .nodes
+            .iter()
+            .find(|node| node.kind == NodeKind::Output)
+            .expect("output node")
+            .id;
+        shared.request_connect(
+            PortRef {
+                node: input_id,
+                port: 0,
+            },
+            PortRef {
+                node: node.id,
+                port: 0,
+            },
+            PortType::Audio,
+        );
+        shared.request_connect(
+            PortRef {
+                node: node.id,
+                port: 0,
+            },
+            PortRef {
+                node: output_id,
+                port: 0,
+            },
+            PortType::Audio,
+        );
+        // Load the WAV file through the same module state path as the file dialog.
+        let mut module_state = control.state();
+        module_state.sample = sample_key.clone();
+        shared.request_set_module_state(node.id, module_state);
+        let start = Instant::now();
+        while !control
+            .loaded_sample()
+            .is_some_and(|loaded| loaded.frames() == frames)
+        {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let start = Instant::now();
+        while shared.status().graph.as_ref().map(|graph| graph.connections.len()).unwrap_or(0) < 2 {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let status = SlotStatus {
+            graph: Some(wait_for_graph(&shared, |graph| graph.connections.len() >= 2)),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState {
+            recordings_dir: Some(rec_dir.clone()),
+            ..UiState::default()
+        };
+        state.canvas.zoom = 0.72;
+        state.canvas.pan = Vec2::ZERO;
+        let frame = |state: &mut UiState, events: Vec<egui::Event>, time: f64| {
+            headless_canvas_frame_with_input(
+                &ctx,
+                state,
+                &shared,
+                &status,
+                events,
+                Some(time),
+                Modifiers::NONE,
+            )
+        };
+        let initial = frame(&mut state, Vec::new(), 0.0);
+        for label in [
+            "Load...",
+            "Rec",
+            "test-tone.wav",
+            "One-shot",
+            "Polyphonic",
+            "Forward",
+            "Pitch",
+            "Finetune",
+            "Varispeed",
+            "Root",
+            "Level",
+            "Pan",
+            "Time",
+            "Timestretch",
+        ] {
+            assert!(
+                rendered_text_center(&initial, label).is_some(),
+                "sampler card must show {label}"
+            );
+        }
+        let click = |state: &mut UiState, position: Pos2, time: f64| {
+            let _ = frame(
+                state,
+                vec![
+                    egui::Event::PointerMoved(position),
+                    pointer_button_event(position, PointerButton::Primary, true),
+                ],
+                time,
+            );
+            let _ = frame(
+                state,
+                vec![
+                    egui::Event::PointerMoved(position),
+                    pointer_button_event(position, PointerButton::Primary, false),
+                ],
+                time + 0.05,
+            );
+        };
+        let rec = rendered_text_center(&initial, "Rec").expect("Rec button");
+        click(&mut state, rec, 0.10);
+        assert!(control.is_recording(), "Rec must arm the input recorder");
+        let recording_frame = frame(&mut state, Vec::new(), 0.20);
+        assert!(
+            rendered_text_center(&recording_frame, "Stop").is_some(),
+            "the record button must read Stop while recording"
+        );
+        // Feed two blocks of DAW audio through the graph into the sampler input.
+        let host_values = [0.0f32; EXPOSED_PARAMETER_COUNT];
+        for block in 0..2 {
+            let mut left = vec![0.0f32; 64];
+            let mut right = vec![0.0f32; 64];
+            for index in 0..64 {
+                let phase = (block * 64 + index) as f32 / 48_000.0;
+                left[index] = (std::f32::consts::TAU * 330.0 * phase).sin() * 0.5;
+                right[index] = left[index];
+            }
+            let mut channels = [left.as_mut_slice(), right.as_mut_slice()];
+            slot.process_block(&mut channels, 64, &host_values);
+        }
+        let stop = rendered_text_center(&recording_frame, "Stop").expect("Stop button");
+        click(&mut state, stop, 0.30);
+        assert!(!control.is_recording(), "Stop must stop the recorder");
+        // Poll UI frames until the background task saved the WAV and the node reloaded it.
+        let start = Instant::now();
+        let mut saved_path = String::new();
+        while start.elapsed() < Duration::from_secs(10) {
+            let _ = frame(&mut state, Vec::new(), 0.50);
+            let current = control.sample_path();
+            if current != sample_key && current.ends_with(".wav") {
+                saved_path = current;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            saved_path.starts_with(&rec_dir.to_string_lossy().into_owned()),
+            "recorded take should be saved in the recordings folder: {saved_path}"
+        );
+        let saved = host_core::sample::load_wav_file(std::path::Path::new(&saved_path))
+            .expect("saved recording");
+        assert_eq!(saved.frames(), 128);
+        assert!(
+            saved.left().iter().fold(0.0f32, |peak, value| peak.max(value.abs())) > 0.2,
+            "recorded take must contain the incoming audio"
+        );
+        let start = Instant::now();
+        while !control
+            .loaded_sample()
+            .is_some_and(|loaded| loaded.frames() == 128)
+        {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let saved_name = std::path::Path::new(&saved_path)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let mut renamed = None;
+        for step in 0..10 {
+            let output = frame(&mut state, Vec::new(), 0.60 + step as f64 * 0.05);
+            if rendered_text_center(&output, &saved_name).is_some() {
+                renamed = Some(output);
+                break;
+            }
+        }
+        assert!(
+            renamed.is_some(),
+            "sampler card must display the recorded take name {saved_name}"
+        );
+        slot.deactivate();
+        drop(slot);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn granular_card_renders_randomization_controls_and_toggles_freeze_reverse() {
+        let dir = std::env::temp_dir()
+            .join("AllTogetherPluginTests")
+            .join(format!("ui-granular-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sample_path = dir.join("grains.wav");
+        let frames = 9_600usize;
+        let left: Vec<f32> = (0..frames)
+            .map(|index| (std::f32::consts::TAU * 220.0 * index as f32 / 48_000.0).sin() * 0.5)
+            .collect();
+        let right = left.clone();
+        let sample = host_core::sample::SampleBuffer::from_stereo(left, right, 48_000.0, "grains");
+        host_core::sample::write_wav_file(&sample_path, &sample).expect("write test sample");
+
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        shared.request_add_module_at(ModuleKind::Granular, Some((260.0, 20.0)));
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.module_kind == Some(ModuleKind::Granular))
+        });
+        let node = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Granular))
+            .expect("granular node")
+            .clone();
+        let control = node.module.clone().expect("granular control");
+        let mut module_state = control.state();
+        module_state.sample = sample_path.to_string_lossy().into_owned();
+        shared.request_set_module_state(node.id, module_state);
+        let start = Instant::now();
+        while !control
+            .loaded_sample()
+            .is_some_and(|loaded| loaded.frames() == frames)
+        {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let status = SlotStatus {
+            graph: Some(wait_for_graph(&shared, |graph| {
+                graph.nodes.iter().any(|node| {
+                    node.module_kind == Some(ModuleKind::Granular)
+                        && node.module.as_ref().is_some_and(|control| {
+                            control.loaded_sample().is_some_and(|loaded| loaded.frames() == frames)
+                        })
+                })
+            })),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        state.canvas.zoom = 0.65;
+        state.canvas.pan = Vec2::ZERO;
+        let frame = |state: &mut UiState, events: Vec<egui::Event>, time: f64| {
+            headless_canvas_frame_with_input(
+                &ctx,
+                state,
+                &shared,
+                &status,
+                events,
+                Some(time),
+                Modifiers::NONE,
+            )
+        };
+        let initial = frame(&mut state, Vec::new(), 0.0);
+        for label in [
+            "Load...",
+            "Rec",
+            "grains.wav",
+            "Size",
+            "Density",
+            "Pitch",
+            "Position",
+            "Scan",
+            "Level",
+            "Freeze",
+            "Reverse",
+            "RANDOMIZATION",
+            "Pos Rnd",
+            "Size Rnd",
+            "Pitch Rnd",
+            "Pan Rnd",
+        ] {
+            assert!(
+                rendered_text_center(&initial, label).is_some(),
+                "granular card must show {label}"
+            );
+        }
+        let click = |state: &mut UiState, position: Pos2, time: f64| {
+            let _ = frame(
+                state,
+                vec![
+                    egui::Event::PointerMoved(position),
+                    pointer_button_event(position, PointerButton::Primary, true),
+                ],
+                time,
+            );
+            let _ = frame(
+                state,
+                vec![
+                    egui::Event::PointerMoved(position),
+                    pointer_button_event(position, PointerButton::Primary, false),
+                ],
+                time + 0.05,
+            );
+        };
+        let freeze = rendered_text_center(&initial, "Freeze").expect("Freeze toggle");
+        click(&mut state, freeze, 0.10);
+        assert!(
+            wait_until(|| control.parameter(5) >= 0.5, Duration::from_secs(5)),
+            "clicking Freeze must enable freeze"
+        );
+        let after_freeze = frame(&mut state, Vec::new(), 0.25);
+        let reverse = rendered_text_center(&after_freeze, "Reverse").expect("Reverse toggle");
+        click(&mut state, reverse, 0.30);
+        assert!(
+            wait_until(|| control.parameter(7) >= 0.5, Duration::from_secs(5)),
+            "clicking Reverse must enable reverse playback"
+        );
+        slot.deactivate();
+        drop(slot);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

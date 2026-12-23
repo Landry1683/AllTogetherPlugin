@@ -208,6 +208,9 @@ pub struct SavedModule {
     /// Wavetable module theme color (RGB); absent = default crimson accent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme_color: Option<[u8; 3]>,
+    /// Sample file path of a Sampler / Granular module (absent/empty = no sample).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sample: String,
 }
 
 fn default_channel_mask() -> u16 {
@@ -547,6 +550,7 @@ mod tests {
                         sequencer_steps: Vec::new(),
                     wavetable: String::new(),
                     theme_color: None,
+                    sample: String::new(),
                     }),
                     output: None,
                 },

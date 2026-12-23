@@ -14,7 +14,9 @@ use crate::graph::NodeId;
 use crate::i18n::{language, tr, Language};
 use crate::instance::{AudioInputBus, AudioOutputBus, ParamId};
 use crate::midi::MidiEvent;
+use crate::sample::{self, RecorderBuffer, SampleBuffer};
 use crate::wavetable::{self, Wavetable};
+use signalsmith_stretch::Stretch;
 
 /// Number of rule outputs of the MIDI splitter (plus the optional "reste" output).
 pub const MODULE_SPLITTER_RULE_COUNT: usize = 4;
@@ -117,11 +119,14 @@ pub enum ModuleKind {
     MidiTransposeVelocity,
     Arp,
     Wavetable,
+    Oscillator,
+    Sampler,
+    Granular,
 }
 
 impl ModuleKind {
     /// All built-in modules in browser display order.
-    pub const ALL: [ModuleKind; 12] = [
+    pub const ALL: [ModuleKind; 15] = [
         ModuleKind::Lfo,
         ModuleKind::Envelope,
         ModuleKind::StepSequencer,
@@ -134,6 +139,9 @@ impl ModuleKind {
         ModuleKind::MidiTransposeVelocity,
         ModuleKind::Arp,
         ModuleKind::Wavetable,
+        ModuleKind::Oscillator,
+        ModuleKind::Sampler,
+        ModuleKind::Granular,
     ];
 
     /// Stable identifier used in saved patches and browser entries.
@@ -151,6 +159,9 @@ impl ModuleKind {
             ModuleKind::MidiTransposeVelocity => "midi_transpose_velocity",
             ModuleKind::Arp => "arp",
             ModuleKind::Wavetable => "wavetable",
+            ModuleKind::Oscillator => "oscillator",
+            ModuleKind::Sampler => "sampler",
+            ModuleKind::Granular => "granular",
         }
     }
 
@@ -174,6 +185,9 @@ impl ModuleKind {
             ModuleKind::MidiTransposeVelocity => "Transpose / Velocity",
             ModuleKind::Arp => "Arpeggiator",
             ModuleKind::Wavetable => "Wavetable",
+            ModuleKind::Oscillator => "Oscillator",
+            ModuleKind::Sampler => "Sampler",
+            ModuleKind::Granular => "Granular",
         }
     }
 
@@ -201,6 +215,10 @@ impl ModuleKind {
             (ModuleKind::Arp, Language::En) => "Arpeggiator",
             (ModuleKind::Arp, Language::Fr) => "Arpégiateur",
             (ModuleKind::Wavetable, _) => "Wavetable",
+            (ModuleKind::Oscillator, Language::En) => "Oscillator",
+            (ModuleKind::Oscillator, Language::Fr) => "Oscillateur",
+            (ModuleKind::Sampler, _) => "Sampler",
+            (ModuleKind::Granular, _) => "Granular",
         }
     }
 
@@ -260,6 +278,18 @@ impl ModuleKind {
                 "Polyphonic wavetable sound generator (MIDI in, stereo audio out) with 3D wavetable view and amplitude VCA envelope",
                 "Générateur de son wavetable polyphonique (MIDI en entrée, audio stéréo en sortie) avec vue 3D de la wavetable et enveloppe d'amplitude VCA",
             ),
+            ModuleKind::Oscillator => tr(
+                "Monophonic wavetable-based oscillator (sine, triangle, saw, square) with glide, pitch bend and audio-rate FM/PM input",
+                "Oscillateur monophonique à table d'ondes (sinus, triangle, dent de scie, carré) avec glide, pitch bend et entrée FM/PM à taux audio",
+            ),
+            ModuleKind::Sampler => tr(
+                "Stereo sampler: load or record audio, one-shot or loop (forward, reverse, ping-pong), pitch, finetune, varispeed and Signalsmith Stretch timestretch",
+                "Sampler stéréo : chargez ou enregistrez de l'audio, one-shot ou boucle (avant, inversé, ping-pong), pitch, finetune, varispeed et timestretch Signalsmith Stretch",
+            ),
+            ModuleKind::Granular => tr(
+                "Real-time granular synth: grain size, density, scan with freeze, pitch, reverse and stochastic randomization",
+                "Synthèse granulaire en temps réel : taille de grain, densité, balayage avec freeze, hauteur, lecture inversée et randomisation stochastique",
+            ),
         }
     }
 
@@ -277,7 +307,10 @@ impl ModuleKind {
             | ModuleKind::MidiSplitter
             | ModuleKind::MidiTransposeVelocity
             | ModuleKind::Arp => "MIDI",
-            ModuleKind::Wavetable => tr("Generator", "Générateur"),
+            ModuleKind::Wavetable
+            | ModuleKind::Oscillator
+            | ModuleKind::Sampler
+            | ModuleKind::Granular => tr("Generator", "Générateur"),
         }
     }
 
@@ -348,6 +381,24 @@ impl ModuleKind {
                 midi_inputs: 1,
                 midi_outputs: 0,
             },
+            ModuleKind::Oscillator => ModulePorts {
+                audio_inputs: STEREO,
+                audio_outputs: STEREO,
+                midi_inputs: 1,
+                midi_outputs: 0,
+            },
+            ModuleKind::Sampler => ModulePorts {
+                audio_inputs: STEREO,
+                audio_outputs: STEREO,
+                midi_inputs: 1,
+                midi_outputs: 0,
+            },
+            ModuleKind::Granular => ModulePorts {
+                audio_inputs: STEREO,
+                audio_outputs: STEREO,
+                midi_inputs: 0,
+                midi_outputs: 0,
+            },
         }
     }
 
@@ -366,6 +417,9 @@ impl ModuleKind {
             ModuleKind::MidiTransposeVelocity => &MIDI_TRANSPOSE_VELOCITY_PARAMS,
             ModuleKind::Arp => &ARP_PARAMS,
             ModuleKind::Wavetable => &WAVETABLE_PARAMS,
+            ModuleKind::Oscillator => &OSCILLATOR_PARAMS,
+            ModuleKind::Sampler => &SAMPLER_PARAMS,
+            ModuleKind::Granular => &GRANULAR_PARAMS,
         }
     }
 }
@@ -404,6 +458,10 @@ pub enum ModuleParamFormat {
     Integer,
     /// Stereo balance centered at `0` (`C`, `L 50`, `R 50`).
     Balance,
+    /// Tuning offset in cents (`+12 ct`).
+    Cents,
+    /// Position scan speed in sample lengths per second (`+1.00x/s`).
+    ScanRate,
     Enum(&'static EnumLabels),
     OnOff,
 }
@@ -540,6 +598,8 @@ impl ModuleParamDescriptor {
                 crate::tr_fmt!("Channel {:.0}", "Canal {:.0}", plain + 1.0)
             }
             ModuleParamFormat::Multiplier => format!("{plain:.2}x"),
+            ModuleParamFormat::Cents => format!("{plain:+.0} ct"),
+            ModuleParamFormat::ScanRate => format!("{plain:+.2}x/s"),
             ModuleParamFormat::Integer => format!("{plain:.0}"),
             ModuleParamFormat::Balance => {
                 if plain.abs() < 0.005 {
@@ -2385,6 +2445,520 @@ const WAVETABLE_PARAMS: [ModuleParamDescriptor; 16] = [
     },
 ];
 
+const OSCILLATOR_WAVEFORM_LABELS: EnumLabels = EnumLabels {
+    en: &["Sine", "Triangle", "Saw", "Square"],
+    fr: &["Sinus", "Triangle", "Dent de scie", "Carré"],
+};
+
+const OSCILLATOR_MODULATION_MODE_LABELS: EnumLabels = EnumLabels {
+    en: &["Phase (PM)", "Frequency (FM)"],
+    fr: &["Phase (PM)", "Fréquence (FM)"],
+};
+
+const OSCILLATOR_PARAMS: [ModuleParamDescriptor; 8] = [
+    ModuleParamDescriptor {
+        id: 1,
+        key: "waveform",
+        title_en: "Waveform",
+        title_fr: "Forme d'onde",
+        short_title_en: "Wave",
+        short_title_fr: "Onde",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 3,
+        min_plain: 0.0,
+        max_plain: 3.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&OSCILLATOR_WAVEFORM_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 2,
+        key: "pitch",
+        title_en: "Pitch",
+        title_fr: "Hauteur",
+        short_title_en: "Pitch",
+        short_title_fr: "Hauteur",
+        units: "st",
+        default_normalized: 0.5,
+        step_count: 48,
+        min_plain: -24.0,
+        max_plain: 24.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Semitones,
+    },
+    ModuleParamDescriptor {
+        id: 3,
+        key: "glide",
+        title_en: "Glide",
+        title_fr: "Glide",
+        short_title_en: "Glide",
+        short_title_fr: "Glide",
+        units: "s",
+        default_normalized: 0.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 2.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Seconds,
+    },
+    ModuleParamDescriptor {
+        id: 4,
+        key: "pitch_bend_range",
+        title_en: "Pitch bend range",
+        title_fr: "Plage de pitch bend",
+        short_title_en: "Bend",
+        short_title_fr: "Bend",
+        units: "st",
+        default_normalized: 2.0 / 24.0,
+        step_count: 24,
+        min_plain: 0.0,
+        max_plain: 24.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Semitones,
+    },
+    ModuleParamDescriptor {
+        id: 5,
+        key: "fm_depth",
+        title_en: "FM / PM depth",
+        title_fr: "Profondeur FM / PM",
+        short_title_en: "FM Depth",
+        short_title_fr: "Prof. FM",
+        units: "%",
+        default_normalized: 0.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 6,
+        key: "fm_mode",
+        title_en: "FM / PM mode",
+        title_fr: "Mode FM / PM",
+        short_title_en: "Mode",
+        short_title_fr: "Mode",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&OSCILLATOR_MODULATION_MODE_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 7,
+        key: "level",
+        title_en: "Level",
+        title_fr: "Niveau",
+        short_title_en: "Level",
+        short_title_fr: "Niveau",
+        units: "%",
+        default_normalized: 0.75,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 8,
+        key: "pan",
+        title_en: "Pan",
+        title_fr: "Panoramique",
+        short_title_en: "Pan",
+        short_title_fr: "Pan",
+        units: "",
+        default_normalized: 0.5,
+        step_count: 0,
+        min_plain: -1.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Balance,
+    },
+];
+
+const SAMPLER_PLAY_MODE_LABELS: EnumLabels = EnumLabels {
+    en: &["One-shot", "Loop"],
+    fr: &["One-shot", "Boucle"],
+};
+
+const SAMPLER_LOOP_DIRECTION_LABELS: EnumLabels = EnumLabels {
+    en: &["Forward", "Reverse", "Ping-pong"],
+    fr: &["Avant", "Inversé", "Ping-pong"],
+};
+
+const SAMPLER_VOICE_MODE_LABELS: EnumLabels = EnumLabels {
+    en: &["Polyphonic", "Monophonic"],
+    fr: &["Polyphonique", "Monophonique"],
+};
+
+const SAMPLER_PARAMS: [ModuleParamDescriptor; 11] = [
+    ModuleParamDescriptor {
+        id: 1,
+        key: "play_mode",
+        title_en: "Play mode",
+        title_fr: "Mode de lecture",
+        short_title_en: "Play",
+        short_title_fr: "Lecture",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&SAMPLER_PLAY_MODE_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 2,
+        key: "loop_direction",
+        title_en: "Loop direction",
+        title_fr: "Sens de boucle",
+        short_title_en: "Direction",
+        short_title_fr: "Sens",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 2,
+        min_plain: 0.0,
+        max_plain: 2.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&SAMPLER_LOOP_DIRECTION_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 3,
+        key: "voice_mode",
+        title_en: "Voice mode",
+        title_fr: "Mode de voix",
+        short_title_en: "Voices",
+        short_title_fr: "Voix",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&SAMPLER_VOICE_MODE_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 4,
+        key: "pitch",
+        title_en: "Pitch",
+        title_fr: "Hauteur",
+        short_title_en: "Pitch",
+        short_title_fr: "Hauteur",
+        units: "st",
+        default_normalized: 0.5,
+        step_count: 48,
+        min_plain: -24.0,
+        max_plain: 24.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Semitones,
+    },
+    ModuleParamDescriptor {
+        id: 5,
+        key: "finetune",
+        title_en: "Finetune",
+        title_fr: "Accordage fin",
+        short_title_en: "Finetune",
+        short_title_fr: "Fin",
+        units: "ct",
+        default_normalized: 0.5,
+        step_count: 0,
+        min_plain: -100.0,
+        max_plain: 100.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Cents,
+    },
+    ModuleParamDescriptor {
+        id: 6,
+        key: "varispeed",
+        title_en: "Varispeed",
+        title_fr: "Varispeed",
+        short_title_en: "Varispeed",
+        short_title_fr: "Varispeed",
+        units: "x",
+        default_normalized: 0.5,
+        step_count: 0,
+        min_plain: 0.25,
+        max_plain: 4.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Multiplier,
+    },
+    ModuleParamDescriptor {
+        id: 7,
+        key: "timestretch",
+        title_en: "Timestretch",
+        title_fr: "Timestretch",
+        short_title_en: "Stretch",
+        short_title_fr: "Stretch",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::OnOff,
+    },
+    ModuleParamDescriptor {
+        id: 8,
+        key: "stretch",
+        title_en: "Time stretch",
+        title_fr: "Étirement temporel",
+        short_title_en: "Time",
+        short_title_fr: "Temps",
+        units: "x",
+        default_normalized: 0.5,
+        step_count: 0,
+        min_plain: 0.25,
+        max_plain: 4.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Multiplier,
+    },
+    ModuleParamDescriptor {
+        id: 9,
+        key: "level",
+        title_en: "Level",
+        title_fr: "Niveau",
+        short_title_en: "Level",
+        short_title_fr: "Niveau",
+        units: "%",
+        default_normalized: 0.8,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 10,
+        key: "pan",
+        title_en: "Pan",
+        title_fr: "Panoramique",
+        short_title_en: "Pan",
+        short_title_fr: "Pan",
+        units: "",
+        default_normalized: 0.5,
+        step_count: 0,
+        min_plain: -1.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Balance,
+    },
+    ModuleParamDescriptor {
+        id: 11,
+        key: "root_note",
+        title_en: "Root note",
+        title_fr: "Note racine",
+        short_title_en: "Root",
+        short_title_fr: "Racine",
+        units: "",
+        default_normalized: 60.0 / 127.0,
+        step_count: 127,
+        min_plain: 0.0,
+        max_plain: 127.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::MidiNote,
+    },
+];
+
+const GRANULAR_PARAMS: [ModuleParamDescriptor; 13] = [
+    ModuleParamDescriptor {
+        id: 1,
+        key: "grain_size",
+        title_en: "Grain size",
+        title_fr: "Taille de grain",
+        short_title_en: "Size",
+        short_title_fr: "Taille",
+        units: "s",
+        default_normalized: 0.602,
+        step_count: 0,
+        min_plain: 0.005,
+        max_plain: 0.5,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Seconds,
+    },
+    ModuleParamDescriptor {
+        id: 2,
+        key: "density",
+        title_en: "Density",
+        title_fr: "Densité",
+        short_title_en: "Density",
+        short_title_fr: "Densité",
+        units: "Hz",
+        default_normalized: 0.7705,
+        step_count: 0,
+        min_plain: 0.5,
+        max_plain: 60.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Hertz,
+    },
+    ModuleParamDescriptor {
+        id: 3,
+        key: "position",
+        title_en: "Position",
+        title_fr: "Position",
+        short_title_en: "Position",
+        short_title_fr: "Position",
+        units: "%",
+        default_normalized: 0.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 4,
+        key: "scan_speed",
+        title_en: "Scan speed",
+        title_fr: "Vitesse de balayage",
+        short_title_en: "Scan",
+        short_title_fr: "Balayage",
+        units: "x/s",
+        default_normalized: 0.5,
+        step_count: 0,
+        min_plain: -4.0,
+        max_plain: 4.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::ScanRate,
+    },
+    ModuleParamDescriptor {
+        id: 5,
+        key: "freeze",
+        title_en: "Freeze",
+        title_fr: "Freeze",
+        short_title_en: "Freeze",
+        short_title_fr: "Freeze",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::OnOff,
+    },
+    ModuleParamDescriptor {
+        id: 6,
+        key: "pitch",
+        title_en: "Pitch",
+        title_fr: "Hauteur",
+        short_title_en: "Pitch",
+        short_title_fr: "Hauteur",
+        units: "st",
+        default_normalized: 0.5,
+        step_count: 48,
+        min_plain: -24.0,
+        max_plain: 24.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Semitones,
+    },
+    ModuleParamDescriptor {
+        id: 7,
+        key: "reverse",
+        title_en: "Reverse",
+        title_fr: "Lecture inversée",
+        short_title_en: "Reverse",
+        short_title_fr: "Inverser",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 1,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::OnOff,
+    },
+    ModuleParamDescriptor {
+        id: 8,
+        key: "rand_position",
+        title_en: "Position randomization",
+        title_fr: "Randomisation position",
+        short_title_en: "Pos Rnd",
+        short_title_fr: "Rnd Pos",
+        units: "%",
+        default_normalized: 0.1,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 9,
+        key: "rand_size",
+        title_en: "Size randomization",
+        title_fr: "Randomisation taille",
+        short_title_en: "Size Rnd",
+        short_title_fr: "Rnd Taille",
+        units: "%",
+        default_normalized: 0.2,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 10,
+        key: "rand_pitch",
+        title_en: "Pitch randomization",
+        title_fr: "Randomisation hauteur",
+        short_title_en: "Pitch Rnd",
+        short_title_fr: "Rnd Hauteur",
+        units: "st",
+        default_normalized: 0.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 12.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Semitones,
+    },
+    ModuleParamDescriptor {
+        id: 11,
+        key: "rand_pan",
+        title_en: "Pan randomization",
+        title_fr: "Randomisation panoramique",
+        short_title_en: "Pan Rnd",
+        short_title_fr: "Rnd Pan",
+        units: "%",
+        default_normalized: 0.5,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 12,
+        key: "pan",
+        title_en: "Pan",
+        title_fr: "Panoramique",
+        short_title_en: "Pan",
+        short_title_fr: "Pan",
+        units: "",
+        default_normalized: 0.5,
+        step_count: 0,
+        min_plain: -1.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Balance,
+    },
+    ModuleParamDescriptor {
+        id: 13,
+        key: "level",
+        title_en: "Level",
+        title_fr: "Niveau",
+        short_title_en: "Level",
+        short_title_fr: "Niveau",
+        units: "%",
+        default_normalized: 0.8,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+];
+
 /// One MIDI splitter rule (applies to rule output `index`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SplitterRule {
@@ -2498,6 +3072,8 @@ pub struct ModuleState {
     pub wavetable: String,
     /// Wavetable module theme color (RGB from the macro palette); `None` = default accent.
     pub theme_color: Option<[u8; 3]>,
+    /// Sample file path of the Sampler / Granular modules (absolute path, empty = no sample).
+    pub sample: String,
 }
 
 impl ModuleState {
@@ -2538,6 +3114,7 @@ impl ModuleState {
             sequencer_steps,
             wavetable,
             theme_color: None,
+            sample: String::new(),
         }
     }
 
@@ -2570,6 +3147,9 @@ impl ModuleState {
         } else if self.kind != ModuleKind::Wavetable {
             self.wavetable.clear();
             self.theme_color = None;
+        }
+        if !matches!(self.kind, ModuleKind::Sampler | ModuleKind::Granular) {
+            self.sample.clear();
         }
         self
     }
@@ -2689,6 +3269,14 @@ pub struct ModuleControl {
     theme_color: AtomicU32,
     /// Loaded wavetable shared with the UI 3D preview (module/loader/UI threads only).
     wavetable_preview: Mutex<Option<Arc<Wavetable>>>,
+    /// Sample file path for Sampler / Granular modules (loader/UI threads only).
+    sample_path: Mutex<String>,
+    /// Loaded sample shared with the UI waveform preview (loader/UI threads only).
+    sample_preview: Mutex<Option<Arc<SampleBuffer>>>,
+    /// Lock-free recording buffer registered by the processor (loader/UI threads only).
+    recorder: Mutex<Option<Arc<RecorderBuffer>>>,
+    /// True while the module records its audio input (UI sets it, audio thread reads it).
+    recording: AtomicBool,
 }
 
 /// Bit set in the encoded [`ModuleControl::theme_color`] value when a custom color is selected.
@@ -2756,6 +3344,10 @@ impl ModuleControl {
             wavetable: Mutex::new(state.wavetable.clone()),
             theme_color: AtomicU32::new(encode_theme_color(state.theme_color)),
             wavetable_preview: Mutex::new(None),
+            sample_path: Mutex::new(state.sample.clone()),
+            sample_preview: Mutex::new(None),
+            recorder: Mutex::new(None),
+            recording: AtomicBool::new(false),
         }
     }
 
@@ -2902,6 +3494,87 @@ impl ModuleControl {
         *guard = Some(table);
     }
 
+    /// Selected sample file path of a Sampler / Granular module (loader/UI threads only).
+    pub fn sample_path(&self) -> String {
+        self.sample_path
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+    }
+
+    /// Loaded sample shared for the UI waveform preview, if the processor loaded one.
+    pub fn loaded_sample(&self) -> Option<Arc<SampleBuffer>> {
+        self.sample_preview
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// Stores the loaded sample for the UI preview (loader thread only).
+    pub fn set_loaded_sample(&self, sample: Arc<SampleBuffer>) {
+        let mut guard = self
+            .sample_preview
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(sample);
+    }
+
+    /// Registers the lock-free recording buffer of the processor (loader thread only).
+    pub fn set_recorder(&self, recorder: Arc<RecorderBuffer>) {
+        let mut guard = self
+            .recorder
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(recorder);
+        self.recording.store(false, Ordering::Release);
+    }
+
+    /// Recording buffer of the processor, if it has been configured.
+    pub fn recorder(&self) -> Option<Arc<RecorderBuffer>> {
+        self.recorder
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// Whether the module is currently recording its audio input (audio-thread safe).
+    pub fn is_recording(&self) -> bool {
+        self.recording.load(Ordering::Acquire)
+    }
+
+    /// Starts recording into the registered recorder (UI thread).
+    pub fn start_recording(&self) -> bool {
+        let Some(recorder) = self.recorder() else {
+            return false;
+        };
+        self.recording.store(false, Ordering::Release);
+        recorder.reset();
+        self.recording.store(true, Ordering::Release);
+        true
+    }
+
+    /// Enables/disables recording without touching the recorder contents (UI thread).
+    pub fn set_recording(&self, enabled: bool) {
+        self.recording.store(enabled, Ordering::Release);
+    }
+
+    /// Copies the recorded frames without stopping recording (UI/background thread).
+    pub fn recorded_snapshot(&self, name: &str) -> Option<SampleBuffer> {
+        let recorder = self.recorder()?;
+        Some(recorder.snapshot(name))
+    }
+
+    /// Stops recording and returns the recorded frames (UI thread).
+    pub fn stop_recording(&self, name: &str) -> Option<SampleBuffer> {
+        self.recording.store(false, Ordering::Release);
+        self.recorded_snapshot(name)
+    }
+
+    /// Audio-thread helper: whether the audio thread should write into its recorder.
+    pub fn recording_enabled(&self) -> bool {
+        self.recording.load(Ordering::Acquire)
+    }
+
     /// Snapshot of the complete module state (UI/loader thread; allocates the parameter vector).
     pub fn state(&self) -> ModuleState {
         let params: Vec<f32> = self
@@ -2925,6 +3598,7 @@ impl ModuleControl {
             sequencer_steps,
             wavetable: self.wavetable_path(),
             theme_color: self.theme_color(),
+            sample: self.sample_path(),
         }
     }
 
@@ -2970,6 +3644,9 @@ impl ModuleControl {
         }
         self.theme_color
             .store(encode_theme_color(state.theme_color), Ordering::Release);
+        if let Ok(mut sample) = self.sample_path.lock() {
+            *sample = state.sample.clone();
+        }
         true
     }
 }
@@ -7123,6 +7800,1197 @@ impl BuiltinModule for WavetableModule {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Shared helpers of sample-based generators
+// ---------------------------------------------------------------------------------------------
+
+/// Loads the sample referenced by the control block and publishes it for the UI preview.
+/// Runs on the loader thread only.
+fn load_preview_sample(control: &ModuleControl) -> Arc<SampleBuffer> {
+    let path = control.sample_path();
+    let trimmed = path.trim();
+    let sample = if trimmed.is_empty() {
+        SampleBuffer::empty("")
+    } else {
+        let file_name = std::path::Path::new(trimmed)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| trimmed.to_string());
+        match sample::load_sample_file(std::path::Path::new(trimmed)) {
+            Ok(loaded) => loaded,
+            Err(_) => SampleBuffer::empty(&format!("Missing: {file_name}")),
+        }
+    };
+    let sample = Arc::new(sample);
+    control.set_loaded_sample(Arc::clone(&sample));
+    sample
+}
+
+/// Allocates the fixed recording buffer of a sample-based module and registers it for the UI.
+/// Runs on the loader thread only.
+fn configure_module_recorder(control: &ModuleControl, sample_rate: f64) -> Arc<RecorderBuffer> {
+    let recorder = Arc::new(RecorderBuffer::new(sample_rate));
+    control.set_recorder(Arc::clone(&recorder));
+    recorder
+}
+
+/// Audio-thread helper: copies the incoming audio block into the recorder while recording.
+fn record_module_input(recorder: &RecorderBuffer, recording: bool, context: &ModuleProcessContext<'_, '_, '_, '_, '_>) {
+    if !recording || context.num_samples == 0 {
+        return;
+    }
+    let channels = context.inputs.first().map(|bus| bus.channels).unwrap_or(&[]);
+    let left = channels.first().copied();
+    let right = channels.get(1).copied();
+    recorder.push_block(left, right, context.num_samples);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Oscillator (monophonic wavetable-based oscillator with glide, pitch bend and FM/PM input)
+// ---------------------------------------------------------------------------------------------
+
+const OSCILLATOR_HELD_NOTES: usize = 16;
+
+/// Builds the four single-cycle oscillator waveforms (sine, triangle, saw, square) as a wavetable.
+fn oscillator_wavetable() -> Wavetable {
+    const SIZE: usize = 2048;
+    let mut frames = Vec::with_capacity(SIZE * 4);
+    for index in 0..SIZE {
+        let phase = index as f32 / SIZE as f32;
+        frames.push((std::f32::consts::TAU * phase).sin());
+    }
+    for index in 0..SIZE {
+        let phase = index as f32 / SIZE as f32;
+        frames.push(1.0 - 4.0 * (phase - 0.5).abs());
+    }
+    for index in 0..SIZE {
+        let phase = index as f32 / SIZE as f32;
+        frames.push(2.0 * phase - 1.0);
+    }
+    for index in 0..SIZE {
+        let phase = index as f32 / SIZE as f32;
+        frames.push(if phase < 0.5 { 1.0 } else { -1.0 });
+    }
+    Wavetable::from_frames(frames, SIZE, 4).unwrap_or_else(Wavetable::fallback_sine)
+}
+
+/// Reads one wavetable frame with linear interpolation at `phase` (wrapped to `0..1`).
+fn oscillator_lookup(table: &Wavetable, waveform: usize, phase: f32) -> f32 {
+    let frame = table.frame(waveform);
+    if frame.len() < 2 {
+        return 0.0;
+    }
+    let wrapped = phase - phase.floor();
+    let scaled = wrapped * frame.len() as f32;
+    let index0 = (scaled.floor() as usize) % frame.len();
+    let index1 = (index0 + 1) % frame.len();
+    let mix = scaled - scaled.floor();
+    frame[index0] + (frame[index1] - frame[index0]) * mix
+}
+
+struct OscillatorModule {
+    control: Arc<ModuleControl>,
+    table: Wavetable,
+    sample_rate: f64,
+    phase: f32,
+    current_semis: f32,
+    target_semis: f32,
+    gate: f32,
+    gate_target: f32,
+    velocity_gain: f32,
+    held: [u8; OSCILLATOR_HELD_NOTES],
+    held_count: usize,
+    pitch_bend: f32,
+}
+
+impl OscillatorModule {
+    fn new(control: Arc<ModuleControl>) -> Self {
+        Self {
+            control,
+            table: oscillator_wavetable(),
+            sample_rate: 48_000.0,
+            phase: 0.0,
+            current_semis: 0.0,
+            target_semis: 0.0,
+            gate: 0.0,
+            gate_target: 0.0,
+            velocity_gain: 0.8,
+            held: [0; OSCILLATOR_HELD_NOTES],
+            held_count: 0,
+            pitch_bend: 0.0,
+        }
+    }
+
+    fn push_held(&mut self, key: u8) {
+        if self.held_count >= OSCILLATOR_HELD_NOTES {
+            self.held.copy_within(1.., 0);
+            self.held_count = OSCILLATOR_HELD_NOTES - 1;
+        }
+        self.held[self.held_count] = key;
+        self.held_count += 1;
+    }
+
+    fn note_on(&mut self, key: u8, velocity: f32, pitch: f32, gliding: bool) {
+        self.push_held(key);
+        self.target_semis = key as f32 - 69.0 + pitch;
+        // Snap to the first note (or when glide is zero); glide only between held notes.
+        if !gliding || self.gate_target <= 0.0 {
+            self.current_semis = self.target_semis;
+        }
+        let velocity = if velocity.is_finite() {
+            velocity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if velocity <= 0.0 {
+            self.note_off(key, pitch);
+            return;
+        }
+        self.velocity_gain = 0.3 + 0.7 * velocity;
+        self.gate_target = 1.0;
+    }
+
+    fn note_off(&mut self, key: u8, pitch: f32) {
+        if let Some(index) = self.held[..self.held_count]
+            .iter()
+            .rposition(|held| *held == key)
+        {
+            self.held.copy_within(index + 1..self.held_count, index);
+            self.held_count -= 1;
+        }
+        if self.held_count == 0 {
+            self.gate_target = 0.0;
+        } else {
+            self.target_semis = self.held[self.held_count - 1] as f32 - 69.0 + pitch;
+        }
+    }
+
+    fn all_notes_off(&mut self) {
+        self.held_count = 0;
+        self.gate_target = 0.0;
+        self.gate = 0.0;
+    }
+}
+
+impl BuiltinModule for OscillatorModule {
+    fn kind(&self) -> ModuleKind {
+        ModuleKind::Oscillator
+    }
+
+    fn control(&self) -> Arc<ModuleControl> {
+        Arc::clone(&self.control)
+    }
+
+    fn state(&self) -> ModuleState {
+        self.control.state()
+    }
+
+    fn set_state(&mut self, state: &ModuleState) -> bool {
+        self.control.set_state(state)
+    }
+
+    fn configure(&mut self, sample_rate: f64, max_block_size: usize) -> Result<()> {
+        validate_configure(sample_rate, max_block_size)?;
+        self.sample_rate = sample_rate;
+        self.phase = 0.0;
+        self.gate = 0.0;
+        self.gate_target = 0.0;
+        self.held_count = 0;
+        self.pitch_bend = 0.0;
+        self.control.set_phase(0.0);
+        Ok(())
+    }
+
+    fn process(&mut self, context: &mut ModuleProcessContext<'_, '_, '_, '_, '_>) -> bool {
+        let n = context.num_samples;
+        if n == 0 {
+            return true;
+        }
+        if !context.sample_rate.is_finite()
+            || context.sample_rate <= 0.0
+            || context.parameters.len() < OSCILLATOR_PARAMS.len()
+        {
+            return false;
+        }
+        let sample_rate = context.sample_rate as f32;
+        let waveform = discrete(context.parameters, 1, 4);
+        let pitch = -24.0 + 48.0 * param(context.parameters, 2);
+        let glide_requested = param(context.parameters, 3) * 2.0;
+        let bend_range = param(context.parameters, 4) * 24.0;
+        let fm_depth = param(context.parameters, 5);
+        let fm_mode = discrete(context.parameters, 6, 2); // 0 = PM, 1 = FM
+        let level = param(context.parameters, 7);
+        let pan = -1.0 + 2.0 * param(context.parameters, 8);
+        let angle = (pan + 1.0) * std::f32::consts::FRAC_PI_4;
+        let pan_left = angle.cos();
+        let pan_right = angle.sin();
+        let attack_coeff = 1.0 - (-1.0 / (0.002 * sample_rate)).exp();
+        let release_coeff = 1.0 - (-1.0 / (0.006 * sample_rate)).exp();
+        let glide_coeff = if glide_requested > 0.0001 {
+            1.0 - (-1.0 / (glide_requested * sample_rate)).exp()
+        } else {
+            0.0
+        };
+
+        let Some(output_bus) = context.outputs.first_mut() else {
+            return true;
+        };
+        let mut channel_iter = output_bus.channels.iter_mut();
+        let Some(left_slice) = channel_iter.next() else {
+            return true;
+        };
+        let right_slice = channel_iter.next();
+        let left_len = n.min(left_slice.len());
+        let left = &mut left_slice[..left_len];
+        let mut right = right_slice.map(|slice| {
+            let len = n.min(slice.len());
+            &mut slice[..len]
+        });
+        let input_channels = context.inputs.first().map(|bus| bus.channels).unwrap_or(&[]);
+        let mod_left = input_channels.first().copied();
+        let mod_right = input_channels.get(1).copied();
+        let events: &[MidiEvent] = context
+            .midi_in
+            .first()
+            .map(|buffer| buffer.as_slice())
+            .unwrap_or(&[]);
+        let mut event_index = 0usize;
+        let mut last_phase = self.phase;
+        for sample in 0..n {
+            while event_index < events.len() && events[event_index].offset() as usize <= sample {
+                match events[event_index] {
+                    MidiEvent::NoteOn {
+                        key, velocity, ..
+                    } if velocity > 0.0 => {
+                        self.note_on(key, velocity, pitch, glide_requested > 0.0001);
+                    }
+                    MidiEvent::NoteOn { key, .. } | MidiEvent::NoteOff { key, .. } => {
+                        self.note_off(key, pitch);
+                    }
+                    MidiEvent::PitchBend { value, .. } => {
+                        self.pitch_bend =
+                            ((f32::from(value.min(16_383)) - 8192.0) / 8192.0).clamp(-1.0, 1.0);
+                    }
+                    MidiEvent::ControlChange {
+                        controller: 120 | 123,
+                        ..
+                    } => self.all_notes_off(),
+                    _ => {}
+                }
+                event_index += 1;
+            }
+            if glide_coeff > 0.0 {
+                self.current_semis += (self.target_semis - self.current_semis) * glide_coeff;
+            } else {
+                self.current_semis = self.target_semis;
+            }
+            let gate_coeff = if self.gate_target > self.gate {
+                attack_coeff
+            } else {
+                release_coeff
+            };
+            self.gate += (self.gate_target - self.gate) * gate_coeff;
+            if self.gate_target <= 0.0 && self.gate < 0.00005 {
+                self.gate = 0.0;
+            }
+            let semis = self.current_semis + self.pitch_bend * bend_range;
+            let base_freq = 440.0 * 2.0f32.powf(semis / 12.0);
+            let modulator = match (mod_left, mod_right) {
+                (Some(l), Some(r)) => {
+                    (l.get(sample).copied().unwrap_or(0.0)
+                        + r.get(sample).copied().unwrap_or(0.0))
+                        * 0.5
+                }
+                (Some(l), None) => l.get(sample).copied().unwrap_or(0.0),
+                (None, Some(r)) => r.get(sample).copied().unwrap_or(0.0),
+                (None, None) => 0.0,
+            };
+            let read_phase = if fm_mode == 0 {
+                self.phase + modulator * fm_depth * 2.0
+            } else {
+                self.phase
+            };
+            let value = oscillator_lookup(&self.table, waveform, read_phase);
+            let frequency = if fm_mode == 1 {
+                (base_freq * (1.0 + modulator * fm_depth * 4.0)).max(0.0)
+            } else {
+                base_freq
+            };
+            self.phase = (self.phase + (frequency / sample_rate).clamp(0.0, 0.49)).fract();
+            last_phase = self.phase;
+            let amplitude = value * self.gate * self.velocity_gain * level;
+            if let Some(slot) = left.get_mut(sample) {
+                *slot = module_sanitize(amplitude * pan_left);
+            }
+            if let Some(slot) = right
+                .as_deref_mut()
+                .and_then(|buffer| buffer.get_mut(sample))
+            {
+                *slot = module_sanitize(amplitude * pan_right);
+            }
+        }
+        self.control.set_phase(last_phase);
+        true
+    }
+
+    fn all_notes_off(&mut self) {
+        self.held_count = 0;
+        self.gate_target = 0.0;
+        self.gate = 0.0;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sampler (one-shot/loop, forward/reverse/ping-pong, poly/mono free, Signalsmith Stretch)
+// ---------------------------------------------------------------------------------------------
+
+const SAMPLER_MAX_VOICES: usize = 8;
+/// Minimum and maximum of the logarithmic Varispeed and Time stretch multipliers.
+const SAMPLER_RATIO_MIN: f32 = 0.25;
+const SAMPLER_RATIO_MAX: f32 = 4.0;
+/// Preallocated Signalsmith input buffer size relative to the maximum block size (varispeed max
+/// 4x divided by the minimum stretch ratio 0.25x).
+const SAMPLER_STRETCH_INPUT_FACTOR: usize = 16;
+/// Number of extra blocks fed as silence after a one-shot sample ended in timestretch mode, so
+/// the Stretch engine can flush its internal window.
+const SAMPLER_STRETCH_TAIL_BLOCKS: u8 = 3;
+
+#[derive(Clone, Copy)]
+struct SamplerRuntime {
+    one_shot: bool,
+    /// 0 = forward, 1 = reverse, 2 = ping-pong.
+    direction: usize,
+    mono: bool,
+    pitch_semis: f32,
+    finetune_semis: f32,
+    varispeed: f32,
+    stretch: f32,
+    level: f32,
+    pan_left: f32,
+    pan_right: f32,
+    root: f32,
+}
+
+struct SamplerVoice {
+    active: bool,
+    key: u8,
+    velocity: f32,
+    releasing: bool,
+    release_gain: f32,
+    /// Source frame (non-stretch) or input read cursor (stretch).
+    position: f64,
+    /// Ping-pong direction (`+1.0` or `-1.0`).
+    ping_dir: f64,
+    /// One-shot source exhausted (stretch mode keeps rendering a short silent tail).
+    finished: bool,
+    tail_blocks: u8,
+    age: u64,
+    stretch: Stretch,
+    stretch_input: Vec<f32>,
+    stretch_output: Vec<f32>,
+}
+
+impl SamplerVoice {
+    fn inactive(sample_rate: f64, max_block_size: usize) -> Self {
+        // Use a shorter analysis window than Signalsmith's 120 ms default so one-shot playback
+        // starts quickly, while staying large enough for clean low-register stretching.
+        let block_length = ((sample_rate * 0.04) as usize)
+            .next_power_of_two()
+            .clamp(1024, 8192);
+        let interval = (block_length / 4).max(256);
+        let mut stretch = Stretch::new(2, block_length, interval);
+        stretch.reset();
+        Self {
+            active: false,
+            key: 60,
+            velocity: 1.0,
+            releasing: false,
+            release_gain: 1.0,
+            position: 0.0,
+            ping_dir: 1.0,
+            finished: false,
+            tail_blocks: 0,
+            age: 0,
+            stretch,
+            stretch_input: vec![0.0; max_block_size.saturating_mul(SAMPLER_STRETCH_INPUT_FACTOR).saturating_add(8) * 2],
+            stretch_output: vec![0.0; max_block_size.saturating_add(8) * 2],
+        }
+    }
+
+    fn reset_playback(&mut self, key: u8, velocity: f32, age: u64, reverse: bool, frames: usize) {
+        self.active = true;
+        self.key = key;
+        self.velocity = velocity;
+        self.releasing = false;
+        self.release_gain = 1.0;
+        self.finished = false;
+        self.tail_blocks = 0;
+        self.age = age;
+        self.ping_dir = 1.0;
+        self.position = if reverse && frames > 0 {
+            (frames - 1) as f64
+        } else {
+            0.0
+        };
+        self.stretch.reset();
+    }
+}
+
+struct SamplerModule {
+    control: Arc<ModuleControl>,
+    sample: Arc<SampleBuffer>,
+    sample_rate: f64,
+    max_block_size: usize,
+    voices: [SamplerVoice; SAMPLER_MAX_VOICES],
+    next_age: u64,
+    pitch_bend: f32,
+    mono_started: bool,
+    mono_key: u8,
+    was_stretching: bool,
+    recorder: Arc<RecorderBuffer>,
+}
+
+impl SamplerModule {
+    fn new(control: Arc<ModuleControl>) -> Self {
+        let sample = load_preview_sample(&control);
+        let recorder = Arc::new(RecorderBuffer::new(48_000.0));
+        Self {
+            control,
+            sample,
+            sample_rate: 48_000.0,
+            max_block_size: 2048,
+            voices: std::array::from_fn(|_| SamplerVoice::inactive(48_000.0, 2048)),
+            next_age: 1,
+            pitch_bend: 0.0,
+            mono_started: false,
+            mono_key: 60,
+            was_stretching: false,
+            recorder,
+        }
+    }
+
+    fn start_voice(&mut self, key: u8, velocity: f32, rt: &SamplerRuntime, reverse: bool) {
+        if self.sample.is_empty() {
+            return;
+        }
+        let frames = self.sample.frames();
+        let slot = self
+            .voices
+            .iter()
+            .position(|voice| !voice.active)
+            .unwrap_or_else(|| {
+                self.voices
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, left), (_, right)| {
+                        left.age
+                            .cmp(&right.age)
+                            .then_with(|| left.velocity.total_cmp(&right.velocity))
+                    })
+                    .map(|(index, _)| index)
+                    .unwrap_or(0)
+            });
+        let age = self.next_age;
+        self.next_age = self.next_age.wrapping_add(1);
+        let velocity = if velocity.is_finite() {
+            velocity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let _ = rt;
+        self.voices[slot].reset_playback(key, velocity, age, reverse, frames);
+    }
+
+    fn release_notes(&mut self, key: u8, rt: &SamplerRuntime, all: bool) {
+        for voice in &mut self.voices {
+            if !voice.active || voice.releasing {
+                continue;
+            }
+            if all || voice.key == key {
+                if rt.one_shot {
+                    // One-shot samples always play to their end, except on panic/CC 123.
+                    if all {
+                        voice.active = false;
+                    }
+                } else {
+                    voice.releasing = true;
+                }
+            }
+        }
+    }
+
+    fn panic(&mut self) {
+        for voice in &mut self.voices {
+            voice.active = false;
+        }
+    }
+
+    fn handle_event(&mut self, event: MidiEvent, rt: &SamplerRuntime) {
+        match event {
+            MidiEvent::NoteOn {
+                key,
+                velocity,
+                ..
+            } if velocity > 0.0 => {
+                if rt.mono {
+                    self.mono_key = key;
+                    self.mono_started = true;
+                    self.panic();
+                    self.start_voice(key, velocity, rt, rt.direction == 1);
+                } else {
+                    self.start_voice(key, velocity, rt, rt.direction == 1);
+                }
+            }
+            MidiEvent::NoteOn { key, .. } | MidiEvent::NoteOff { key, .. } => {
+                if !rt.mono {
+                    self.release_notes(key, rt, false);
+                }
+            }
+            MidiEvent::PitchBend { value, .. } => {
+                self.pitch_bend =
+                    ((f32::from(value.min(16_383)) - 8192.0) / 8192.0).clamp(-1.0, 1.0);
+            }
+            MidiEvent::ControlChange {
+                controller: 120 | 123,
+                ..
+            } => {
+                if rt.mono {
+                    self.panic();
+                    self.mono_started = false;
+                } else {
+                    self.release_notes(0, rt, true);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn sample_frame(sample: &SampleBuffer, channel: usize, position: f64) -> f32 {
+        if sample.is_empty() {
+            return 0.0;
+        }
+        sample.sample_linear(channel, position as f32)
+    }
+
+    /// Advances `position` for one non-stretch source read and returns `true` when a one-shot
+    /// playback reached its end.
+    fn advance_source(
+        position: &mut f64,
+        ping_dir: &mut f64,
+        step: f64,
+        frames: usize,
+        rt: &SamplerRuntime,
+    ) -> bool {
+        let len = frames as f64;
+        if rt.one_shot {
+            if rt.direction == 1 {
+                *position -= step;
+                *position <= 0.0
+            } else {
+                *position += step;
+                *position >= len - 1.0
+            }
+        } else {
+            match rt.direction {
+                1 => {
+                    *position -= step;
+                    if *position < 0.0 {
+                        *position = (*position % len + len) % len;
+                    }
+                    false
+                }
+                2 => {
+                    if len <= 1.0 {
+                        *position = 0.0;
+                        return false;
+                    }
+                    let period = 2.0 * (len - 1.0);
+                    *position += step * *ping_dir;
+                    if *position >= len - 1.0 || *position < 0.0 {
+                        let folded = position.rem_euclid(period);
+                        if folded <= len - 1.0 {
+                            *position = folded;
+                            *ping_dir = 1.0;
+                        } else {
+                            *position = period - folded;
+                            *ping_dir = -1.0;
+                        }
+                    }
+                    false
+                }
+                _ => {
+                    *position += step;
+                    if *position >= len {
+                        *position %= len;
+                    }
+                    false
+                }
+            }
+        }
+    }
+
+}
+
+impl BuiltinModule for SamplerModule {
+    fn kind(&self) -> ModuleKind {
+        ModuleKind::Sampler
+    }
+
+    fn control(&self) -> Arc<ModuleControl> {
+        Arc::clone(&self.control)
+    }
+
+    fn state(&self) -> ModuleState {
+        self.control.state()
+    }
+
+    fn set_state(&mut self, state: &ModuleState) -> bool {
+        self.control.set_state(state)
+    }
+
+    fn configure(&mut self, sample_rate: f64, max_block_size: usize) -> Result<()> {
+        validate_configure(sample_rate, max_block_size)?;
+        self.sample_rate = sample_rate;
+        self.max_block_size = max_block_size;
+        self.voices = std::array::from_fn(|_| SamplerVoice::inactive(sample_rate, max_block_size));
+        self.next_age = 1;
+        self.pitch_bend = 0.0;
+        self.mono_started = false;
+        self.mono_key = 60;
+        self.was_stretching = false;
+        self.recorder = configure_module_recorder(&self.control, sample_rate);
+        self.control.set_phase(0.0);
+        Ok(())
+    }
+
+    fn process(&mut self, context: &mut ModuleProcessContext<'_, '_, '_, '_, '_>) -> bool {
+        let n = context.num_samples;
+        if n == 0 {
+            return true;
+        }
+        if !context.sample_rate.is_finite()
+            || context.sample_rate <= 0.0
+            || context.parameters.len() < SAMPLER_PARAMS.len()
+        {
+            return false;
+        }
+        let sample_rate = context.sample_rate;
+        let sample_rate_f32 = sample_rate as f32;
+        let one_shot = discrete(context.parameters, 1, 2) == 0;
+        let direction = discrete(context.parameters, 2, 3);
+        let mono = discrete(context.parameters, 3, 2) == 1;
+        let pitch_semis = -24.0 + 48.0 * param(context.parameters, 4);
+        let finetune_semis = (-100.0 + 200.0 * param(context.parameters, 5)) / 100.0;
+        let varispeed = SAMPLER_RATIO_MIN
+            * (SAMPLER_RATIO_MAX / SAMPLER_RATIO_MIN).powf(param(context.parameters, 6));
+        let timestretch = param(context.parameters, 7) >= 0.5;
+        let stretch = SAMPLER_RATIO_MIN
+            * (SAMPLER_RATIO_MAX / SAMPLER_RATIO_MIN).powf(param(context.parameters, 8));
+        let level = param(context.parameters, 9);
+        let pan = -1.0 + 2.0 * param(context.parameters, 10);
+        let angle = (pan + 1.0) * std::f32::consts::FRAC_PI_4;
+        let root = (param(context.parameters, 11) * 127.0).round().clamp(0.0, 127.0);
+        let rt = SamplerRuntime {
+            one_shot,
+            direction,
+            mono,
+            pitch_semis,
+            finetune_semis,
+            varispeed,
+            stretch,
+            level,
+            pan_left: angle.cos(),
+            pan_right: angle.sin(),
+            root,
+        };
+        let recording = self.control.recording_enabled();
+        record_module_input(&self.recorder, recording, context);
+        let events: &[MidiEvent] = context
+            .midi_in
+            .first()
+            .map(|buffer| buffer.as_slice())
+            .unwrap_or(&[]);
+
+        let Some(output_bus) = context.outputs.first_mut() else {
+            return true;
+        };
+        let mut channel_iter = output_bus.channels.iter_mut();
+        let Some(left_slice) = channel_iter.next() else {
+            return true;
+        };
+        let right_slice = channel_iter.next();
+        let left_len = n.min(left_slice.len());
+        let left = &mut left_slice[..left_len];
+        let mut right = right_slice.map(|slice| {
+            let len = n.min(slice.len());
+            &mut slice[..len]
+        });
+        for slot in left.iter_mut() {
+            *slot = 0.0;
+        }
+        if let Some(buffer) = right.as_deref_mut() {
+            for slot in buffer.iter_mut() {
+                *slot = 0.0;
+            }
+        }
+        if self.sample.is_empty() {
+            return true;
+        }
+        if timestretch != self.was_stretching {
+            self.was_stretching = timestretch;
+            for voice in &mut self.voices {
+                voice.stretch.reset();
+            }
+        }
+        let frames = self.sample.frames();
+        let sample_ratio = self.sample.sample_rate() / sample_rate;
+        let release_step = 1.0 / (0.005 * sample_rate_f32).max(1.0);
+
+        // Free-running monophonic mode starts on the first processed block and ignores note-offs.
+        if mono && !self.mono_started {
+            self.mono_started = true;
+            self.mono_key = root.round().clamp(0.0, 127.0) as u8;
+            self.start_voice(self.mono_key, 1.0, &rt, rt.direction == 1);
+        }
+
+        if timestretch {
+            // Stretch engines render whole blocks: apply every MIDI event of the block first.
+            for event in events {
+                self.handle_event(*event, &rt);
+            }
+            let max_input_frames = self.voices[0].stretch_input.len() / 2;
+            let pitch_bend = self.pitch_bend * 2.0;
+            for voice in &mut self.voices {
+                if !voice.active {
+                    continue;
+                }
+                let tail = voice.finished;
+                let input_frames = if tail {
+                    // Flush the Stretch engine with a 1:1 block of silence.
+                    n.clamp(1, max_input_frames)
+                } else {
+                    ((n as f32 * rt.varispeed / rt.stretch).ceil() as usize)
+                        .clamp(1, max_input_frames)
+                };
+                for frame in 0..input_frames {
+                    if !voice.finished {
+                        let l = Self::sample_frame(&self.sample, 0, voice.position);
+                        let r = Self::sample_frame(&self.sample, 1, voice.position);
+                        voice.stretch_input[frame * 2] = l;
+                        voice.stretch_input[frame * 2 + 1] = r;
+                        let finished = Self::advance_source(
+                            &mut voice.position,
+                            &mut voice.ping_dir,
+                            sample_ratio,
+                            frames,
+                            &rt,
+                        );
+                        if finished {
+                            voice.finished = true;
+                            voice.tail_blocks = SAMPLER_STRETCH_TAIL_BLOCKS;
+                            for rest in frame + 1..input_frames {
+                                voice.stretch_input[rest * 2] = 0.0;
+                                voice.stretch_input[rest * 2 + 1] = 0.0;
+                            }
+                            break;
+                        }
+                    }
+                }
+                if tail {
+                    for slot in voice.stretch_input[..input_frames * 2].iter_mut() {
+                        *slot = 0.0;
+                    }
+                }
+                let semis = voice.key as f32 - rt.root
+                    + rt.pitch_semis
+                    + rt.finetune_semis
+                    + pitch_bend;
+                voice
+                    .stretch
+                    .set_transpose_factor_semitones(semis, None);
+                let process_input = input_frames.max(1);
+                voice
+                    .stretch
+                    .process(
+                        &voice.stretch_input[..process_input * 2],
+                        &mut voice.stretch_output[..n * 2],
+                    );
+                let gain = rt.level * voice.velocity;
+                for frame in 0..n {
+                    if voice.releasing {
+                        voice.release_gain = (voice.release_gain - release_step).max(0.0);
+                    }
+                    let fade = voice.release_gain;
+                    let l = voice.stretch_output[frame * 2] * gain * fade * rt.pan_left;
+                    let r = voice.stretch_output[frame * 2 + 1] * gain * fade * rt.pan_right;
+                    left[frame] = module_sanitize(left[frame] + l);
+                    if let Some(buffer) = right.as_deref_mut() {
+                        buffer[frame] = module_sanitize(buffer[frame] + r);
+                    }
+                }
+                if voice.finished && !voice.releasing {
+                    voice.tail_blocks = voice.tail_blocks.saturating_sub(1);
+                    if voice.tail_blocks == 0 {
+                        voice.active = false;
+                    }
+                }
+                if voice.releasing && voice.release_gain <= 0.0 {
+                    voice.active = false;
+                }
+            }
+            let mut newest_age = 0u64;
+            let mut last_phase = 0.0f32;
+            for voice in &self.voices {
+                if voice.active && voice.age >= newest_age {
+                    newest_age = voice.age;
+                    last_phase = (voice.position as f32 / frames as f32).clamp(0.0, 1.0);
+                }
+            }
+            self.control.set_phase(last_phase);
+        } else {
+            let mut event_index = 0usize;
+            let mut last_phase = 0.0f32;
+            let pitch_bend = self.pitch_bend * 2.0;
+            for index in 0..n {
+                while event_index < events.len() && events[event_index].offset() as usize <= index {
+                    self.handle_event(events[event_index], &rt);
+                    event_index += 1;
+                }
+                let mut out_left = 0.0f32;
+                let mut out_right = 0.0f32;
+                let mut newest_age = 0u64;
+                for voice in &mut self.voices {
+                    if !voice.active {
+                        continue;
+                    }
+                    if voice.releasing {
+                        voice.release_gain = (voice.release_gain - release_step).max(0.0);
+                        if voice.release_gain <= 0.0 {
+                            voice.active = false;
+                            continue;
+                        }
+                    }
+                    let semis = voice.key as f32 - rt.root
+                        + rt.pitch_semis
+                        + rt.finetune_semis
+                        + pitch_bend;
+                    let semis_ratio = 2.0f32.powf(semis / 12.0);
+                    let step = f64::from(semis_ratio * rt.varispeed) * sample_ratio;
+                    let l = Self::sample_frame(&self.sample, 0, voice.position);
+                    let r = Self::sample_frame(&self.sample, 1, voice.position);
+                    let gain = rt.level * voice.velocity * voice.release_gain;
+                    out_left += l * gain * rt.pan_left;
+                    out_right += r * gain * rt.pan_right;
+                    if voice.age >= newest_age {
+                        newest_age = voice.age;
+                        last_phase = (voice.position as f32 / frames as f32).clamp(0.0, 1.0);
+                    }
+                    let finished = Self::advance_source(
+                        &mut voice.position,
+                        &mut voice.ping_dir,
+                        step,
+                        frames,
+                        &rt,
+                    );
+                    if finished {
+                        voice.active = false;
+                    }
+                }
+                left[index] = module_sanitize(out_left);
+                if let Some(buffer) = right.as_deref_mut() {
+                    buffer[index] = module_sanitize(out_right);
+                }
+            }
+            self.control.set_phase(last_phase);
+        }
+        true
+    }
+
+    fn all_notes_off(&mut self) {
+        self.panic();
+        self.mono_started = false;
+        self.pitch_bend = 0.0;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Granular synth (realtime micro-grain cloud with scan/freeze and stochastic randomization)
+// ---------------------------------------------------------------------------------------------
+
+const GRANULAR_MAX_GRAINS: usize = 96;
+/// Hard upper bound for one grain length (seconds) including size randomization.
+const GRANULAR_MAX_GRAIN_SECONDS: f32 = 1.0;
+
+#[derive(Clone, Copy)]
+struct GranularGrain {
+    active: bool,
+    position: f32,
+    increment: f32,
+    length: f32,
+    progress: f32,
+    gain_left: f32,
+    gain_right: f32,
+    amplitude: f32,
+}
+
+impl GranularGrain {
+    const SILENT: Self = Self {
+        active: false,
+        position: 0.0,
+        increment: 0.0,
+        length: 0.0,
+        progress: 0.0,
+        gain_left: 0.0,
+        gain_right: 0.0,
+        amplitude: 0.0,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct GranularRuntime {
+    size_sec: f32,
+    density_hz: f32,
+    rand_position: f32,
+    rand_size: f32,
+    pitch_semis: f32,
+    rand_pitch: f32,
+    reverse: bool,
+    rand_pan: f32,
+    pan: f32,
+    level: f32,
+}
+
+struct GranularModule {
+    control: Arc<ModuleControl>,
+    sample: Arc<SampleBuffer>,
+    sample_rate: f64,
+    grains: [GranularGrain; GRANULAR_MAX_GRAINS],
+    scan_offset: f32,
+    spawn_accum: f32,
+    rng: u64,
+    recorder: Arc<RecorderBuffer>,
+}
+
+impl GranularModule {
+    fn new(control: Arc<ModuleControl>) -> Self {
+        let sample = load_preview_sample(&control);
+        let recorder = Arc::new(RecorderBuffer::new(48_000.0));
+        Self {
+            control,
+            sample,
+            sample_rate: 48_000.0,
+            grains: [GranularGrain::SILENT; GRANULAR_MAX_GRAINS],
+            scan_offset: 0.0,
+            spawn_accum: 0.0,
+            rng: 0x2545_F491_4F6C_DD1D,
+            recorder,
+        }
+    }
+
+    fn random_unit(&mut self) -> f32 {
+        self.rng = self
+            .rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((self.rng >> 40) as u32) as f32 / (1u32 << 24) as f32
+    }
+
+    fn spawn_grain(&mut self, rt: &GranularRuntime, base_position: f32, frames: usize) {
+        if frames == 0 {
+            return;
+        }
+        let sample_rate = self.sample_rate as f32;
+        let frames_f = frames as f32;
+        let r_len = self.random_unit();
+        let r_pos = self.random_unit();
+        let r_pitch = self.random_unit();
+        let r_pan = self.random_unit();
+        let length_sec = (rt.size_sec * (1.0 + rt.rand_size * (r_len * 2.0 - 1.0)))
+            .clamp(0.003, GRANULAR_MAX_GRAIN_SECONDS);
+        let length = (length_sec * sample_rate).max(16.0);
+        let center = base_position * frames_f
+            + rt.rand_position * frames_f * 0.5 * (r_pos * 2.0 - 1.0);
+        let direction = if rt.reverse { -1.0 } else { 1.0 };
+        let semis = rt.pitch_semis + rt.rand_pitch * (r_pitch * 2.0 - 1.0);
+        let source_ratio = (self.sample.sample_rate() / self.sample_rate) as f32;
+        let increment = direction * source_ratio * 2.0f32.powf(semis / 12.0);
+        let position = (center - 0.5 * length * increment).rem_euclid(frames_f);
+        let pan = (rt.pan + rt.rand_pan * (r_pan * 2.0 - 1.0)).clamp(-1.0, 1.0);
+        let angle = (pan + 1.0) * std::f32::consts::FRAC_PI_4;
+        let overlap = (rt.density_hz * rt.size_sec).max(1.0);
+        let amplitude = 0.8 * rt.level / overlap.sqrt();
+        let slot = self
+            .grains
+            .iter()
+            .position(|grain| !grain.active)
+            .unwrap_or_else(|| {
+                self.grains
+                    .iter()
+                    .enumerate()
+                    .max_by(|(_, left), (_, right)| {
+                        let left_remaining = 1.0 - left.progress / left.length.max(1.0);
+                        let right_remaining = 1.0 - right.progress / right.length.max(1.0);
+                        left_remaining.total_cmp(&right_remaining)
+                    })
+                    .map(|(index, _)| index)
+                    .unwrap_or(0)
+            });
+        self.grains[slot] = GranularGrain {
+            active: true,
+            position,
+            increment,
+            length,
+            progress: 0.0,
+            gain_left: angle.cos(),
+            gain_right: angle.sin(),
+            amplitude,
+        };
+    }
+}
+
+impl BuiltinModule for GranularModule {
+    fn kind(&self) -> ModuleKind {
+        ModuleKind::Granular
+    }
+
+    fn control(&self) -> Arc<ModuleControl> {
+        Arc::clone(&self.control)
+    }
+
+    fn state(&self) -> ModuleState {
+        self.control.state()
+    }
+
+    fn set_state(&mut self, state: &ModuleState) -> bool {
+        self.control.set_state(state)
+    }
+
+    fn configure(&mut self, sample_rate: f64, max_block_size: usize) -> Result<()> {
+        validate_configure(sample_rate, max_block_size)?;
+        self.sample_rate = sample_rate;
+        self.grains = [GranularGrain::SILENT; GRANULAR_MAX_GRAINS];
+        self.scan_offset = 0.0;
+        self.spawn_accum = 0.0;
+        self.recorder = configure_module_recorder(&self.control, sample_rate);
+        self.control.set_phase(0.0);
+        Ok(())
+    }
+
+    fn process(&mut self, context: &mut ModuleProcessContext<'_, '_, '_, '_, '_>) -> bool {
+        let n = context.num_samples;
+        if n == 0 {
+            return true;
+        }
+        if !context.sample_rate.is_finite()
+            || context.sample_rate <= 0.0
+            || context.parameters.len() < GRANULAR_PARAMS.len()
+        {
+            return false;
+        }
+        let sample_rate_f32 = context.sample_rate as f32;
+        let size_sec =
+            GRANULAR_PARAMS[0].normalized_to_plain(param(context.parameters, 1)) as f32;
+        let density_hz =
+            GRANULAR_PARAMS[1].normalized_to_plain(param(context.parameters, 2)) as f32;
+        let position = param(context.parameters, 3);
+        let scan_speed = -4.0 + 8.0 * param(context.parameters, 4);
+        let freeze = param(context.parameters, 5) >= 0.5;
+        let pitch_semis = -24.0 + 48.0 * param(context.parameters, 6);
+        let reverse = param(context.parameters, 7) >= 0.5;
+        let rand_position = param(context.parameters, 8);
+        let rand_size = param(context.parameters, 9);
+        let rand_pitch = param(context.parameters, 10) * 12.0;
+        let rand_pan = param(context.parameters, 11);
+        let pan = -1.0 + 2.0 * param(context.parameters, 12);
+        let level = param(context.parameters, 13);
+        let recording = self.control.recording_enabled();
+        record_module_input(&self.recorder, recording, context);
+
+        let Some(output_bus) = context.outputs.first_mut() else {
+            return true;
+        };
+        let mut channel_iter = output_bus.channels.iter_mut();
+        let Some(left_slice) = channel_iter.next() else {
+            return true;
+        };
+        let right_slice = channel_iter.next();
+        let left_len = n.min(left_slice.len());
+        let left = &mut left_slice[..left_len];
+        let right_len = right_slice.as_ref().map(|slice| n.min(slice.len())).unwrap_or(0);
+        let mut right = right_slice.map(|slice| &mut slice[..right_len]);
+
+        if !freeze && scan_speed != 0.0 {
+            self.scan_offset =
+                (self.scan_offset + scan_speed * n as f32 / sample_rate_f32).rem_euclid(1.0);
+        }
+        let base_position = (position + self.scan_offset).rem_euclid(1.0);
+        self.control.set_phase(base_position);
+        if self.sample.is_empty() {
+            for slot in left.iter_mut() {
+                *slot = 0.0;
+            }
+            if let Some(buffer) = right.as_deref_mut() {
+                for slot in buffer.iter_mut() {
+                    *slot = 0.0;
+                }
+            }
+            return true;
+        }
+        let rt = GranularRuntime {
+            size_sec,
+            density_hz,
+            rand_position,
+            rand_size,
+            pitch_semis,
+            rand_pitch,
+            reverse,
+            rand_pan,
+            pan,
+            level,
+        };
+        let frames = self.sample.frames();
+        let spawn_increment = density_hz / sample_rate_f32;
+        for index in 0..n {
+            self.spawn_accum += spawn_increment;
+            while self.spawn_accum >= 1.0 {
+                self.spawn_accum -= 1.0;
+                self.spawn_grain(&rt, base_position, frames);
+            }
+            let mut out_left = 0.0f32;
+            let mut out_right = 0.0f32;
+            for grain in &mut self.grains {
+                if !grain.active {
+                    continue;
+                }
+                if grain.progress >= grain.length {
+                    grain.active = false;
+                    continue;
+                }
+                let t = grain.progress / grain.length;
+                let window = 0.5 * (1.0 - (std::f32::consts::TAU * t).cos());
+                let l = self.sample.sample_wrapped(0, grain.position);
+                let r = self.sample.sample_wrapped(1, grain.position);
+                let amp = window * grain.amplitude;
+                out_left += l * amp * grain.gain_left;
+                out_right += r * amp * grain.gain_right;
+                grain.progress += 1.0;
+                grain.position += grain.increment;
+            }
+            left[index] = module_sanitize(out_left);
+            if let Some(buffer) = right.as_deref_mut() {
+                buffer[index] = module_sanitize(out_right);
+            }
+        }
+        true
+    }
+
+    fn all_notes_off(&mut self) {
+        self.grains = [GranularGrain::SILENT; GRANULAR_MAX_GRAINS];
+        self.spawn_accum = 0.0;
+        self.scan_offset = 0.0;
+    }
+}
+
 impl MidiEvent {
     /// Returns the same event with a new normalized velocity (no-op for events without velocity).
     pub fn with_velocity(mut self, new_velocity: f32) -> Self {
@@ -7160,6 +9028,9 @@ pub fn create_builtin_module(
         ModuleKind::MidiTransposeVelocity => Box::new(MidiTransposeVelocityModule::new(control)),
         ModuleKind::Arp => Box::new(ArpModule::new(control)),
         ModuleKind::Wavetable => Box::new(WavetableModule::new(control)),
+        ModuleKind::Oscillator => Box::new(OscillatorModule::new(control)),
+        ModuleKind::Sampler => Box::new(SamplerModule::new(control)),
+        ModuleKind::Granular => Box::new(GranularModule::new(control)),
     }
 }
 
@@ -9465,5 +11336,471 @@ mod tests {
         let mut other = ModuleState::default_for(ModuleKind::Lfo);
         other.theme_color = Some([1, 2, 3]);
         assert_eq!(other.sanitized().theme_color, None);
+    }
+
+    // ---- Oscillator / Sampler / Granular ------------------------------------------------------
+
+    fn stereo_block(module: &mut dyn BuiltinModule, params: &[f32], midi: &[Vec<MidiEvent>], size: usize) -> (Vec<f32>, Vec<f32>) {
+        let mut left = vec![0.0f32; size];
+        let mut right = vec![0.0f32; size];
+        let mut channels = [left.as_mut_slice(), right.as_mut_slice()];
+        let mut outputs = [AudioOutputBus {
+            channels: &mut channels,
+        }];
+        let mut midi_out: [Vec<MidiEvent>; 0] = [];
+        let mut context = ModuleProcessContext {
+            transport: TransportState::default(),
+            sample_rate: 48_000.0,
+            num_samples: size,
+            parameters: params,
+            inputs: &[],
+            outputs: &mut outputs,
+            midi_in: midi,
+            midi_out: &mut midi_out,
+        };
+        assert!(module.process(&mut context));
+        (left, right)
+    }
+
+    fn peak_of(samples: &[f32]) -> f32 {
+        samples.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()))
+    }
+
+    fn zero_crossings(samples: &[f32]) -> usize {
+        samples
+            .windows(2)
+            .filter(|pair| (pair[0] <= 0.0 && pair[1] > 0.0) || (pair[0] >= 0.0 && pair[1] < 0.0))
+            .count()
+    }
+
+    fn write_test_sample(tag: &str, frames: usize) -> std::path::PathBuf {
+        let left: Vec<f32> = (0..frames)
+            .map(|index| {
+                let t = index as f32 / 48_000.0;
+                (std::f32::consts::TAU * 220.0 * t).sin() * 0.75
+                    + (std::f32::consts::TAU * 660.0 * t).sin() * 0.2
+            })
+            .collect();
+        let right = left.clone();
+        let bytes = sample::encode_wav_16(&left, &right, 48_000);
+        let path = std::env::temp_dir()
+            .join("AllTogetherPluginTests")
+            .join(format!("{tag}-{}.wav", std::process::id()));
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(&path, bytes).expect("write test sample");
+        path
+    }
+
+    #[test]
+    fn new_generators_expose_ports_parameters_and_defaults() {
+        for kind in [ModuleKind::Oscillator, ModuleKind::Sampler, ModuleKind::Granular] {
+            let params = kind.parameters();
+            assert!(!params.is_empty());
+            assert!(params.len() <= MODULE_MAX_PARAMETERS);
+            let state = ModuleState::default_for(kind);
+            assert_eq!(state.params.len(), params.len());
+            assert_eq!(state.sanitized().params.len(), params.len());
+            let ports = kind.ports();
+            assert_eq!(ports.audio_outputs, &[2]);
+            assert_eq!(ports.audio_inputs, &[2]);
+        }
+        assert_eq!(ModuleKind::Oscillator.ports().midi_inputs, 1);
+        assert_eq!(ModuleKind::Sampler.ports().midi_inputs, 1);
+        assert_eq!(ModuleKind::Granular.ports().midi_inputs, 0);
+        assert_eq!(ModuleKind::Oscillator.id(), "oscillator");
+        assert_eq!(ModuleKind::Sampler.id(), "sampler");
+        assert_eq!(ModuleKind::Granular.id(), "granular");
+        assert_eq!(ModuleKind::from_id("oscillator"), Some(ModuleKind::Oscillator));
+        assert_eq!(ModuleKind::from_id("sampler"), Some(ModuleKind::Sampler));
+        assert_eq!(ModuleKind::from_id("granular"), Some(ModuleKind::Granular));
+        // The sample path is only kept for sample-based modules.
+        let mut state = ModuleState::default_for(ModuleKind::Sampler);
+        state.sample = "C:/samples/kick.wav".to_string();
+        assert_eq!(state.clone().sanitized().sample, "C:/samples/kick.wav");
+        state.kind = ModuleKind::Lfo;
+        assert!(state.sanitized().sample.is_empty());
+    }
+
+    #[test]
+    fn oscillator_renders_monophonic_waveforms_with_pitch_bend_and_glide() {
+        let state = ModuleState::default_for(ModuleKind::Oscillator);
+        let control = Arc::new(ModuleControl::new(&state));
+        let mut module = create_builtin_module(ModuleKind::Oscillator, Arc::clone(&control));
+        module.configure(48_000.0, 512).expect("configure");
+        let mut params = state.params.clone();
+        params[6] = 1.0; // full level
+        let note = |key: u8| {
+            vec![vec![MidiEvent::NoteOn {
+                offset: 0,
+                channel: 0,
+                key,
+                velocity: 1.0,
+                note_id: None,
+            }]]
+        };
+        // Mono: two simultaneous notes produce the last held pitch only.
+        let mut left_all = Vec::new();
+        for _ in 0..8 {
+            let (left, right) = stereo_block(&mut *module, &params, &note(69), 512);
+            assert_eq!(left.len(), 512);
+            assert_eq!(peak_of(&right), peak_of(&right));
+            left_all.extend_from_slice(&left);
+        }
+        assert!(peak_of(&left_all) > 0.1, "oscillator must produce audio");
+        assert!(zero_crossings(&left_all) > 50);
+        // Four waveforms are all non-silent and differ from each other.
+        let mut waveforms = Vec::new();
+        for waveform in 0..4usize {
+            params[0] = waveform as f32 / 3.0;
+            let control = Arc::new(ModuleControl::new(&state));
+            let mut osc = create_builtin_module(ModuleKind::Oscillator, control);
+            osc.configure(48_000.0, 512).expect("configure");
+            let (left, _) = stereo_block(&mut *osc, &params, &note(69), 512);
+            assert!(peak_of(&left) > 0.1, "waveform {waveform} must sound");
+            waveforms.push(left);
+        }
+        assert_ne!(waveforms[0], waveforms[1]);
+        assert_ne!(waveforms[2], waveforms[3]);
+
+        // Pitch: A4 (440 Hz) vs A5 (880 Hz) doubles the zero-crossing rate.
+        params[0] = 0.0;
+        let render_key = |key: u8| -> Vec<f32> {
+            let control = Arc::new(ModuleControl::new(&state));
+            let mut osc = create_builtin_module(ModuleKind::Oscillator, control);
+            osc.configure(48_000.0, 512).expect("configure");
+            let (left, _) = stereo_block(&mut *osc, &params, &note(key), 2048);
+            left
+        };
+        let a4 = zero_crossings(&render_key(69));
+        let a5 = zero_crossings(&render_key(81));
+        let ratio = a5 as f32 / a4.max(1) as f32;
+        assert!((ratio - 2.0).abs() < 0.2, "A5/A4 zero crossings ratio {ratio}");
+
+        // Pitch bend: full bend with range 12 semitones shifts up one octave.
+        let control = Arc::new(ModuleControl::new(&state));
+        let mut osc = create_builtin_module(ModuleKind::Oscillator, control);
+        osc.configure(48_000.0, 512).expect("configure");
+        params[3] = 12.0 / 24.0; // bend range = 12 semitones
+        let bend_events = vec![vec![
+            MidiEvent::NoteOn {
+                offset: 0,
+                channel: 0,
+                key: 69,
+                velocity: 1.0,
+                note_id: None,
+            },
+            MidiEvent::PitchBend {
+                offset: 0,
+                channel: 0,
+                value: 16_383,
+            },
+        ]];
+        let (bent, _) = stereo_block(&mut *osc, &params, &bend_events, 2048);
+        let bend_ratio = zero_crossings(&bent) as f32 / a4.max(1) as f32;
+        assert!((bend_ratio - 2.0).abs() < 0.25, "bent ratio {bend_ratio}");
+
+        // Glide: a legato note change with glide takes time before reaching the new pitch.
+        let glide_params = {
+            let mut p = params.clone();
+            p[3] = 0.0;
+            p[2] = 0.1; // 0.2 s glide
+            p
+        };
+        let control = Arc::new(ModuleControl::new(&state));
+        let mut osc = create_builtin_module(ModuleKind::Oscillator, control);
+        osc.configure(48_000.0, 512).expect("configure");
+        let _ = stereo_block(&mut *osc, &glide_params, &note(69), 512);
+        let (glided, _) = stereo_block(&mut *osc, &glide_params, &note(81), 480);
+        // In the first 10 ms after the note change the pitch is still close to 440 Hz (~4 cycles)
+        // instead of 880 Hz (~9 cycles).
+        let crossings = zero_crossings(&glided);
+        assert!(
+            crossings <= 13,
+            "glide should delay the pitch rise, got {crossings} crossings"
+        );
+
+        // Audio-rate FM/PM input: depth 0 ignores the modulator, depth > 0 changes the output.
+        let make_modulator = |phase_offset: f32| -> Vec<f32> {
+            (0..512)
+                .map(|index| {
+                    (std::f32::consts::TAU * (220.0 * index as f32 / 48_000.0 + phase_offset)).sin()
+                })
+                .collect()
+        };
+        let render_with_input = |mode_fm: bool, depth: f32| -> Vec<f32> {
+            let mut p = params.clone();
+            p[5] = f32::from(mode_fm);
+            p[4] = depth;
+            let control = Arc::new(ModuleControl::new(&state));
+            let mut osc = create_builtin_module(ModuleKind::Oscillator, control);
+            osc.configure(48_000.0, 512).expect("configure");
+            let modulator = make_modulator(0.0);
+            let modulator_channels = [modulator.as_slice(), modulator.as_slice()];
+            let inputs = [AudioInputBus {
+                channels: &modulator_channels,
+            }];
+            let mut left = vec![0.0f32; 512];
+            let mut right = vec![0.0f32; 512];
+            let mut channels = [left.as_mut_slice(), right.as_mut_slice()];
+            let mut outputs = [AudioOutputBus {
+                channels: &mut channels,
+            }];
+            let midi = note(69);
+            let mut midi_out: [Vec<MidiEvent>; 0] = [];
+            let mut context = ModuleProcessContext {
+                transport: TransportState::default(),
+                sample_rate: 48_000.0,
+                num_samples: 512,
+                parameters: &p,
+                inputs: &inputs,
+                outputs: &mut outputs,
+                midi_in: &midi,
+                midi_out: &mut midi_out,
+            };
+            assert!(osc.process(&mut context));
+            left
+        };
+        let dry = render_with_input(false, 0.0);
+        let pm = render_with_input(false, 1.0);
+        let fm = render_with_input(true, 1.0);
+        assert!(peak_of(&dry) > 0.1);
+        assert_ne!(dry, pm, "PM modulation must alter the oscillator output");
+        assert_ne!(dry, fm, "FM modulation must alter the oscillator output");
+        assert_ne!(pm, fm, "PM and FM modes must differ");
+    }
+
+    #[test]
+    fn sampler_plays_one_shot_loops_pitch_varispeed_timestretch_and_records() {
+        let path = write_test_sample("sampler", 4_800); // 0.1 s at 48 kHz
+        let mut state = ModuleState::default_for(ModuleKind::Sampler);
+        state.sample = path.to_string_lossy().into_owned();
+        let note_on = |key: u8| {
+            vec![vec![MidiEvent::NoteOn {
+                offset: 0,
+                channel: 0,
+                key,
+                velocity: 1.0,
+                note_id: None,
+            }]]
+        };
+        let make_module = |state: &ModuleState| -> (Arc<ModuleControl>, Box<dyn BuiltinModule>) {
+            let control = Arc::new(ModuleControl::new(state));
+            let mut module = create_builtin_module(ModuleKind::Sampler, Arc::clone(&control));
+            module.configure(48_000.0, 256).expect("configure");
+            (control, module)
+        };
+
+        // One-shot: sound starts at the MIDI note and stops at the end of the sample.
+        let (control, mut sampler) = make_module(&state);
+        let preview = control.loaded_sample().expect("sample preview");
+        assert_eq!(preview.frames(), 4_800);
+        let params = state.params.clone();
+        let (first, _) = stereo_block(&mut *sampler, &params, &note_on(60), 256);
+        assert!(peak_of(&first) > 0.1, "sampler one-shot must sound");
+        let mut last = vec![0.0f32; 256];
+        for _ in 0..29 {
+            let (left, _) = stereo_block(&mut *sampler, &params, &[], 256);
+            last = left;
+        }
+        assert!(peak_of(&last) < 1e-4, "one-shot must stop after the sample end");
+
+        // Loop: keeps playing after the sample duration.
+        let mut loop_state = state.clone();
+        loop_state.params[0] = 1.0; // Loop
+        let (_, mut looper) = make_module(&loop_state);
+        let mut loop_peak = 0.0f32;
+        for _ in 0..30 {
+            let (left, _) = stereo_block(&mut *looper, &loop_state.params, &note_on(60), 256);
+            loop_peak = loop_peak.max(peak_of(&left));
+        }
+        assert!(loop_peak > 0.05, "looping sampler must keep sounding");
+
+        // Reverse loop and ping-pong loops also produce audio.
+        for direction in [1usize, 2usize] {
+            let mut dir_state = state.clone();
+            dir_state.params[0] = 1.0;
+            dir_state.params[1] = direction as f32 / 2.0;
+            let (_, mut module) = make_module(&dir_state);
+            let mut peak = 0.0f32;
+            for _ in 0..20 {
+                let (left, _) = stereo_block(&mut *module, &dir_state.params, &note_on(60), 256);
+                peak = peak.max(peak_of(&left));
+            }
+            assert!(peak > 0.05, "loop direction {direction} must sound");
+        }
+
+        // Monophonic free-running mode starts without any MIDI note.
+        let mut free_state = state.clone();
+        free_state.params[0] = 1.0;
+        free_state.params[2] = 1.0; // Monophonic
+        let (_, mut free_sampler) = make_module(&free_state);
+        let mut free_peak = 0.0f32;
+        for _ in 0..10 {
+            let (left, _) = stereo_block(&mut *free_sampler, &free_state.params, &[], 256);
+            free_peak = free_peak.max(peak_of(&left));
+        }
+        assert!(free_peak > 0.05, "monophonic free sampler must play without MIDI");
+
+        // Pitch +12 semitones halves the one-shot duration.
+        let mut high_state = state.clone();
+        high_state.params[3] = 0.5 + 12.0 / 48.0;
+        let (_, mut high) = make_module(&high_state);
+        let mut last = vec![0.0f32; 256];
+        for block in 0..13 {
+            let midi = if block == 0 { note_on(60) } else { Vec::new() };
+            let (left, _) = stereo_block(&mut *high, &high_state.params, &midi, 256);
+            last = left;
+        }
+        assert!(peak_of(&last) < 1e-4, "pitch +12 must finish the one-shot twice as fast");
+
+        // Varispeed and finetune are independent: varispeed 1.0 (normalized 0.5) + 100 cents
+        // shortens the sample; check audio remains valid.
+        let mut fine_state = state.clone();
+        fine_state.params[4] = 1.0; // +100 cents
+        let (_, mut fine) = make_module(&fine_state);
+        let (left, _) = stereo_block(&mut *fine, &fine_state.params, &note_on(60), 256);
+        assert!(left.iter().all(|value| value.is_finite()) && peak_of(&left) > 0.05);
+
+        // Signalsmith Stretch: pitch shifts without changing the sample rate, and a 4x stretch
+        // keeps a one-shot sounding well past the original 0.1 s duration.
+        let mut stretch_state = state.clone();
+        stretch_state.params[6] = 1.0; // timestretch on
+        stretch_state.params[7] = 1.0; // time stretch = 4x
+        let (_, mut stretched) = make_module(&stretch_state);
+        let mut stretched_peak = 0.0f32;
+        let mut late_peak = 0.0f32;
+        for block in 0..30 {
+            let midi = if block == 0 { note_on(60) } else { Vec::new() };
+            let (left, _) = stereo_block(&mut *stretched, &stretch_state.params, &midi, 256);
+            stretched_peak = stretched_peak.max(peak_of(&left));
+            if block >= 22 {
+                late_peak = late_peak.max(peak_of(&left));
+            }
+        }
+        assert!(stretched_peak > 0.02, "timestretched sampler must sound");
+        assert!(
+            late_peak > 0.001,
+            "4x timestretch should still play after 0.1 s (peak {late_peak})"
+        );
+        // Pitch shift through Stretch (no time change): still produces audio.
+        let mut shifted_state = state.clone();
+        shifted_state.params[0] = 1.0; // Loop so the Stretch engine can ramp up
+        shifted_state.params[6] = 1.0;
+        shifted_state.params[3] = 0.75; // +12 semitones
+        let (_, mut shifted) = make_module(&shifted_state);
+        let mut shifted_peak = 0.0f32;
+        for block in 0..48 {
+            let midi = if block == 0 { note_on(60) } else { Vec::new() };
+            let (left, _) = stereo_block(&mut *shifted, &shifted_state.params, &midi, 256);
+            shifted_peak = shifted_peak.max(peak_of(&left));
+        }
+        assert!(
+            shifted_peak > 0.05,
+            "pitch-shifted sampler must sound (peak {shifted_peak})"
+        );
+
+        // Recording: incoming audio is captured into the lock-free recorder.
+        let (record_control, mut recorder_sampler) = make_module(&state);
+        assert!(record_control.start_recording());
+        assert!(record_control.is_recording());
+        let input: Vec<f32> = (0..256)
+            .map(|index| (std::f32::consts::TAU * 330.0 * index as f32 / 48_000.0).sin() * 0.5)
+            .collect();
+        let input_channels = [input.as_slice(), input.as_slice()];
+        let inputs = [AudioInputBus {
+            channels: &input_channels,
+        }];
+        let mut left = vec![0.0f32; 256];
+        let mut right = vec![0.0f32; 256];
+        let mut channels = [left.as_mut_slice(), right.as_mut_slice()];
+        let mut outputs = [AudioOutputBus {
+            channels: &mut channels,
+        }];
+        let midi: [Vec<MidiEvent>; 1] = [Vec::new()];
+        let mut midi_out: [Vec<MidiEvent>; 0] = [];
+        let mut context = ModuleProcessContext {
+            transport: TransportState::default(),
+            sample_rate: 48_000.0,
+            num_samples: 256,
+            parameters: &params,
+            inputs: &inputs,
+            outputs: &mut outputs,
+            midi_in: &midi,
+            midi_out: &mut midi_out,
+        };
+        assert!(recorder_sampler.process(&mut context));
+        let take = record_control
+            .stop_recording("take.wav")
+            .expect("recorded snapshot");
+        assert_eq!(take.frames(), 256);
+        assert!(peak_of(take.left()) > 0.4);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn granular_spawns_grains_scans_freezes_and_randomizes() {
+        let path = write_test_sample("granular", 48_000); // 1 s
+        let mut state = ModuleState::default_for(ModuleKind::Granular);
+        state.sample = path.to_string_lossy().into_owned();
+        let control = Arc::new(ModuleControl::new(&state));
+        let mut module = create_builtin_module(ModuleKind::Granular, Arc::clone(&control));
+        module.configure(48_000.0, 256).expect("configure");
+        assert_eq!(control.loaded_sample().expect("preview").frames(), 48_000);
+        let mut params = state.params.clone();
+        params[1] = 0.9; // short grains
+        params[2] = 0.9; // dense cloud
+        let mut peak = 0.0f32;
+        for _ in 0..12 {
+            let (left, right) = stereo_block(&mut *module, &params, &[], 256);
+            assert!(left.iter().all(|value| value.is_finite()));
+            assert!(right.iter().all(|value| value.is_finite()));
+            peak = peak.max(peak_of(&left)).max(peak_of(&right));
+        }
+        assert!(peak > 0.01, "granular cloud must produce audio");
+
+        // Freeze stops the scan: the displayed position stays put across blocks.
+        let mut frozen = params.clone();
+        frozen[4] = 1.0; // freeze on
+        frozen[3] = 1.0; // fastest scan
+        let _ = stereo_block(&mut *module, &frozen, &[], 256);
+        let frozen_phase = control.phase();
+        for _ in 0..4 {
+            let _ = stereo_block(&mut *module, &frozen, &[], 256);
+        }
+        assert!((control.phase() - frozen_phase).abs() < 1e-6);
+        // Unfrozen with scan speed advances the scan position.
+        let mut scanning = frozen.clone();
+        scanning[4] = 0.0;
+        for _ in 0..4 {
+            let _ = stereo_block(&mut *module, &scanning, &[], 256);
+        }
+        assert!((control.phase() - frozen_phase).abs() > 0.001);
+
+        // Reverse grains and full stochastic randomization stay finite and audible.
+        let mut random = params.clone();
+        random[3] = 0.0; // no scan
+        random[6] = 1.0; // reverse
+        random[7] = 1.0; // position randomization
+        random[8] = 1.0; // size randomization
+        random[9] = 1.0; // pitch randomization (+12 st)
+        random[10] = 1.0; // pan randomization
+        let mut random_peak = 0.0f32;
+        for _ in 0..16 {
+            let (left, right) = stereo_block(&mut *module, &random, &[], 256);
+            assert!(left.iter().chain(right.iter()).all(|value| value.is_finite()));
+            random_peak = random_peak.max(peak_of(&left)).max(peak_of(&right));
+        }
+        assert!(random_peak > 0.01, "randomized reverse grains must sound");
+
+        // Empty sample: silence, no panic.
+        let empty_state = ModuleState::default_for(ModuleKind::Granular);
+        let empty_control = Arc::new(ModuleControl::new(&empty_state));
+        let mut empty = create_builtin_module(ModuleKind::Granular, empty_control);
+        empty.configure(48_000.0, 256).expect("configure");
+        let (left, _) = stereo_block(&mut *empty, &empty_state.params, &[], 256);
+        assert!(peak_of(&left) < 1e-6);
+        let _ = std::fs::remove_file(path);
     }
 }

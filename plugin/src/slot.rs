@@ -1414,6 +1414,10 @@ pub struct SlotStatus {
 }
 
 /// Commands sent by the user interface / main thread to the loader thread.
+// ModuleState embeds the fixed-size step-sequencer table and wavetable/sample fields, so command
+// variants carrying it are larger than the simple commands; commands are queued off the audio
+// thread, where the extra size is irrelevant.
+#[allow(clippy::large_enum_variant)]
 pub enum LoaderCommand {
     Activate {
         sample_rate: f64,
@@ -2165,6 +2169,9 @@ pub(crate) fn module_node_size(kind: ModuleKind) -> (f32, f32) {
         ModuleKind::MidiTransposeVelocity => (300.0, 238.0),
         ModuleKind::Arp => (584.0, 236.0),
         ModuleKind::Wavetable => (360.0, 900.0),
+        ModuleKind::Oscillator => (320.0, 380.0),
+        ModuleKind::Sampler => (360.0, 450.0),
+        ModuleKind::Granular => (360.0, 520.0),
     }
 }
 
@@ -2352,6 +2359,9 @@ impl ModulePlan {
             }
             state.theme_color = saved.theme_color;
         }
+        if matches!(kind, ModuleKind::Sampler | ModuleKind::Granular) {
+            state.sample = saved.sample.clone();
+        }
         state.splitter_rest_enabled = if saved.splitter_rules.is_empty() && kind == ModuleKind::MidiSplitter {
             // Older/partial payloads without splitter fields keep the module parameter default.
             state.splitter_rest_enabled
@@ -2426,6 +2436,11 @@ impl ModulePlan {
             } else {
                 None
             },
+            sample: if matches!(self.kind, ModuleKind::Sampler | ModuleKind::Granular) {
+                state.sample
+            } else {
+                String::new()
+            },
         }
     }
 }
@@ -2466,6 +2481,9 @@ struct PlanNode {
     bypass: bool,
 }
 
+// `Module(ModulePlan)` is larger than the other variants because `ModuleState` holds the
+// step-sequencer table and module-specific fields; plan nodes live on the loader/UI side only.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 enum PlanKind {
     Input,
@@ -3262,6 +3280,8 @@ fn same_audio_structure(a: &GraphPlan, b: &GraphPlan) -> bool {
                 left.kind == right.kind
                     && (left.kind != ModuleKind::Wavetable
                         || left.state.wavetable == right.state.wavetable)
+                    && (!matches!(left.kind, ModuleKind::Sampler | ModuleKind::Granular)
+                        || left.state.sample == right.state.sample)
             }
             (PlanKind::Plugin(left), PlanKind::Plugin(right)) => {
                 left.path == right.path && left.missing == right.missing
@@ -3992,6 +4012,10 @@ impl Loader {
                 if module_plan.state == state {
                     return;
                 }
+                let sample_changed = matches!(
+                    module_plan.kind,
+                    ModuleKind::Sampler | ModuleKind::Granular
+                ) && module_plan.state.sample != state.sample;
                 let wavetable_changed = module_plan.kind == ModuleKind::Wavetable
                     && module_plan.state.wavetable != state.wavetable;
                 let backup = self.plan.clone();
@@ -4012,7 +4036,7 @@ impl Loader {
                 self.shared.update_status(|status| {
                     status.error = None;
                 });
-                if wavetable_changed && self.host_active && self.config.is_some() {
+                if (wavetable_changed || sample_changed) && self.host_active && self.config.is_some() {
                     if let Err(message) = self.rebuild(false, true) {
                         self.report_error(message);
                     }
@@ -7634,6 +7658,7 @@ mod tests {
                     sequencer_steps: Vec::new(),
                     wavetable: String::new(),
                     theme_color: None,
+                    sample: String::new(),
                 }),
                 output: None,
             }];
@@ -7675,7 +7700,8 @@ mod tests {
                 sequencer_steps: Vec::new(),
                     wavetable: String::new(),
                     theme_color: None,
-            }),
+                    sample: String::new(),
+                }),
             output: None,
         }];
         let (plan, _) = GraphPlan::from_saved_patch(&saved);
@@ -7716,7 +7742,8 @@ mod tests {
                         sequencer_steps: Vec::new(),
                     wavetable: String::new(),
                     theme_color: None,
-                    }),
+                    sample: String::new(),
+                }),
                     output: None,
                 }];
                 let (plan, _) = GraphPlan::from_saved_patch(&saved);
@@ -7765,6 +7792,7 @@ mod tests {
                     sequencer_steps: Vec::new(),
                     wavetable: String::new(),
                     theme_color: None,
+                    sample: String::new(),
                 }),
                 output: None,
             }];
@@ -11309,7 +11337,8 @@ mod tests {
                 sequencer_steps: Vec::new(),
                     wavetable: String::new(),
                     theme_color: None,
-            }),
+                    sample: String::new(),
+                }),
             output: None,
         });
         let (legacy_plan, warnings) = GraphPlan::from_saved_patch(&legacy);
@@ -11356,6 +11385,7 @@ mod tests {
                 sequencer_steps: steps.clone(),
                 wavetable: String::new(),
                 theme_color: None,
+                sample: String::new(),
             }),
             output: None,
         });
