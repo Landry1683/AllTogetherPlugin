@@ -125,6 +125,9 @@ pub struct BrowserSettings {
     /// Plugin user-interface language (English by default).
     #[serde(default)]
     pub language: Language,
+    /// Additional user folders scanned for wavetable generator presets (`.wt` and `.wav`).
+    #[serde(default)]
+    pub wavetable_folders: Vec<String>,
 }
 
 /// Normalizes a plugin name for duplicate detection (trimmed, whitespace collapsed, lowercase).
@@ -507,6 +510,8 @@ struct BrowserSettingsFile {
     panel_width: Option<f32>,
     #[serde(default)]
     language: Language,
+    #[serde(default)]
+    wavetable_folders: Vec<String>,
 }
 
 impl BrowserSettingsFile {
@@ -518,6 +523,7 @@ impl BrowserSettingsFile {
             assignments: self.assignments,
             panel_width: self.panel_width.filter(|width| width.is_finite()),
             language: self.language,
+            wavetable_folders: self.wavetable_folders,
         }
     }
 }
@@ -575,6 +581,7 @@ pub fn save_browser_settings_file(path: &Path, settings: &BrowserSettings) -> Re
         assignments: settings.assignments.clone(),
         panel_width: settings.panel_width,
         language: settings.language,
+        wavetable_folders: settings.wavetable_folders.clone(),
     })
     .map_err(|err| tr_fmt!("could not serialize settings: {err}", "sérialisation des réglages impossible : {err}"))?;
     let file_name = path
@@ -731,6 +738,11 @@ impl BrowserSettingsStore {
     /// Updates the plugin user-interface language and persists it.
     pub fn set_language(&self, language: Language) {
         self.update_settings(|settings| settings.language = language);
+    }
+
+    /// Updates the user wavetable folders scanned by the wavetable generator and persists them.
+    pub fn set_wavetable_folders(&self, folders: Vec<String>) {
+        self.update_settings(|settings| settings.wavetable_folders = folders);
     }
 }
 
@@ -1294,6 +1306,7 @@ mod tests {
             assignments: HashMap::from([("plugin-key".to_string(), "f1".to_string())]),
             panel_width: Some(280.0),
             language: Language::Fr,
+            wavetable_folders: vec!["C:\\Wavetables".to_string()],
         };
         save_browser_settings_file(&path, &settings).expect("save settings");
         let (loaded, warning) = load_browser_settings_file(&path);

@@ -583,6 +583,38 @@ fn current_module_dir() -> Option<PathBuf> {
     None
 }
 
+/// Registers the built-in `assets/wavetables` directory shipped next to the plugin bundle so the
+/// wavetable generator can always find its bundled presets when opened from a DAW.
+pub(crate) fn register_builtin_wavetable_dir() {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(mut dir) = current_module_dir() {
+        for _ in 0..5 {
+            candidates.push(dir.join("assets").join("wavetables"));
+            let Some(parent) = dir.parent().map(Path::to_path_buf) else {
+                break;
+            };
+            dir = parent;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(mut dir) = exe.parent().map(Path::to_path_buf) {
+            for _ in 0..5 {
+                candidates.push(dir.join("assets").join("wavetables"));
+                let Some(parent) = dir.parent().map(Path::to_path_buf) else {
+                    break;
+                };
+                dir = parent;
+            }
+        }
+    }
+    if let Some(root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent().and_then(Path::parent) {
+        candidates.push(root.join("assets").join("wavetables"));
+    }
+    if let Some(path) = candidates.into_iter().find(|path| path.is_dir()) {
+        host_core::wavetable::set_builtin_wavetable_dir(path);
+    }
+}
+
 /// Locates `together-plugin-scan.exe`: environment override, then next to the host plugin module
 /// (copied there by `cargo xtask bundle`), then next to the current executable, then in
 /// `%APPDATA%\AllTogetherPlugin`.

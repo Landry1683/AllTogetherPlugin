@@ -2158,6 +2158,7 @@ pub(crate) fn module_node_size(kind: ModuleKind) -> (f32, f32) {
         ModuleKind::MidiSplitter => (400.0, 360.0),
         ModuleKind::MidiTransposeVelocity => (300.0, 238.0),
         ModuleKind::Arp => (584.0, 236.0),
+        ModuleKind::Wavetable => (360.0, 550.0),
     }
 }
 
@@ -2339,6 +2340,9 @@ impl ModulePlan {
             }
         }
         state.channel_mask = saved.channel_mask;
+        if kind == ModuleKind::Wavetable && !saved.wavetable.trim().is_empty() {
+            state.wavetable = saved.wavetable.clone();
+        }
         state.splitter_rest_enabled = if saved.splitter_rules.is_empty() && kind == ModuleKind::MidiSplitter {
             // Older/partial payloads without splitter fields keep the module parameter default.
             state.splitter_rest_enabled
@@ -2402,6 +2406,11 @@ impl ModulePlan {
                 state.sequencer_steps.to_vec()
             } else {
                 Vec::new()
+            },
+            wavetable: if self.kind == ModuleKind::Wavetable {
+                state.wavetable
+            } else {
+                String::new()
             },
         }
     }
@@ -3230,7 +3239,11 @@ fn same_audio_structure(a: &GraphPlan, b: &GraphPlan) -> bool {
                 PlanKind::Output { ports: left },
                 PlanKind::Output { ports: right },
             ) => left == right,
-            (PlanKind::Module(left), PlanKind::Module(right)) => left.kind == right.kind,
+            (PlanKind::Module(left), PlanKind::Module(right)) => {
+                left.kind == right.kind
+                    && (left.kind != ModuleKind::Wavetable
+                        || left.state.wavetable == right.state.wavetable)
+            }
             (PlanKind::Plugin(left), PlanKind::Plugin(right)) => {
                 left.path == right.path && left.missing == right.missing
             }
@@ -3960,6 +3973,8 @@ impl Loader {
                 if module_plan.state == state {
                     return;
                 }
+                let wavetable_changed = module_plan.kind == ModuleKind::Wavetable
+                    && module_plan.state.wavetable != state.wavetable;
                 let backup = self.plan.clone();
                 if let Some(entry) = self.plan.nodes.iter_mut().find(|entry| entry.id == node) {
                     if let PlanKind::Module(plan) = &mut entry.kind {
@@ -3978,6 +3993,11 @@ impl Loader {
                 self.shared.update_status(|status| {
                     status.error = None;
                 });
+                if wavetable_changed && self.host_active && self.config.is_some() {
+                    if let Err(message) = self.rebuild(false, true) {
+                        self.report_error(message);
+                    }
+                }
                 self.persist_plan();
             }
             LoaderCommand::RemoveNode { node } => {
@@ -6202,6 +6222,7 @@ impl PluginSlot {
     /// Creates a slot with the default `Entrée → Sortie` graph; plugins and mixers are added to
     /// the graph through the `request_*` methods of [`SlotShared`].
     pub fn new(host_params: Arc<HostParamState>, on_hosted_edit: HostEditCallback) -> Self {
+        crate::scanner::register_builtin_wavetable_dir();
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(SlotShared {
             staging: AtomicPtr::new(null_mut()),
@@ -7564,6 +7585,7 @@ mod tests {
                     splitter_rules: Vec::new(),
                     splitter_rest_enabled: false,
                     sequencer_steps: Vec::new(),
+                    wavetable: String::new(),
                 }),
                 output: None,
             }];
@@ -7603,6 +7625,7 @@ mod tests {
                 splitter_rules: Vec::new(),
                 splitter_rest_enabled: false,
                 sequencer_steps: Vec::new(),
+                    wavetable: String::new(),
             }),
             output: None,
         }];
@@ -7642,6 +7665,7 @@ mod tests {
                         splitter_rules: Vec::new(),
                         splitter_rest_enabled: false,
                         sequencer_steps: Vec::new(),
+                    wavetable: String::new(),
                     }),
                     output: None,
                 }];
@@ -7689,6 +7713,7 @@ mod tests {
                     splitter_rules: Vec::new(),
                     splitter_rest_enabled: false,
                     sequencer_steps: Vec::new(),
+                    wavetable: String::new(),
                 }),
                 output: None,
             }];
@@ -11023,6 +11048,7 @@ mod tests {
                 splitter_rules: Vec::new(),
                 splitter_rest_enabled: false,
                 sequencer_steps: Vec::new(),
+                    wavetable: String::new(),
             }),
             output: None,
         });
@@ -11068,6 +11094,7 @@ mod tests {
                 splitter_rules: Vec::new(),
                 splitter_rest_enabled: false,
                 sequencer_steps: steps.clone(),
+                wavetable: String::new(),
             }),
             output: None,
         });
@@ -11830,6 +11857,138 @@ mod tests {
         let json = serde_json::to_string(&saved).expect("serialize");
         let decoded: SavedPatch = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(decoded, saved);
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn wavetable_generator_routes_midi_to_stereo_audio_and_exposes_all_parameters() {
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), noop_edit());
+        slot.activate(48_000.0, 64);
+        let _ = wait_graph(&slot, "default graph", |graph| graph.nodes.len() == 2);
+        slot.shared()
+            .request_add_module_at(ModuleKind::Wavetable, Some((320.0, 120.0)));
+        let graph = wait_graph(&slot, "wavetable module added", |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.module_kind == Some(ModuleKind::Wavetable))
+        });
+        let node = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Wavetable))
+            .expect("wavetable node")
+            .clone();
+        assert!(node.audio_inputs.is_empty());
+        assert_eq!(node.audio_outputs, vec![2]);
+        assert_eq!(node.midi_inputs, 1);
+        assert_eq!(node.midi_outputs, 0);
+        assert_eq!(node.parameters.len(), ModuleKind::Wavetable.parameters().len());
+        for descriptor in ModuleKind::Wavetable.parameters() {
+            assert!(node
+                .parameters
+                .iter()
+                .any(|param| param.id == descriptor.id));
+        }
+        let control = node.module.clone().expect("wavetable control");
+        assert_eq!(
+            control.wavetable_path(),
+            host_core::wavetable::DEFAULT_WAVETABLE_KEY
+        );
+        assert_eq!(
+            graph
+                .params
+                .iter()
+                .filter(|entry| entry.node_id == Some(node.id))
+                .count(),
+            ModuleKind::Wavetable.parameters().len()
+        );
+
+        slot.shared().request_disconnect(
+            PortRef { node: INPUT_NODE_ID, port: 0 },
+            PortRef { node: OUTPUT_NODE_ID, port: 0 },
+            PortType::Audio,
+        );
+        slot.shared().request_connect(
+            PortRef { node: INPUT_NODE_ID, port: 0 },
+            PortRef { node: node.id, port: 0 },
+            PortType::Midi,
+        );
+        slot.shared().request_connect(
+            PortRef { node: node.id, port: 0 },
+            PortRef { node: OUTPUT_NODE_ID, port: 0 },
+            PortType::Audio,
+        );
+        let _ = wait_graph(&slot, "wavetable wired", |graph| {
+            graph.connections.len() == 2
+        });
+
+        // Every parameter can be assigned from a matrix source (here MIDI CC 1 on WT position).
+        let cc_source = midi_cc_source_id(1);
+        slot.shared()
+            .request_add_macro_assignment(cc_source, node.id, 5);
+        let _ = wait_graph(&slot, "wavetable matrix assignment", |graph| {
+            graph.macro_assignments.iter().any(|assignment| {
+                assignment.macro_id == cc_source
+                    && assignment.node == node.id
+                    && assignment.parameter == 5
+            })
+        });
+
+        let host_values = host_values_from(&host);
+        slot.clear_midi_input();
+        slot.push_midi_input(MidiEvent::NoteOn {
+            offset: 0,
+            channel: 0,
+            key: 69,
+            velocity: 0.8,
+            note_id: None,
+        });
+        let mut peak = 0.0f32;
+        for _ in 0..6 {
+            peak = peak.max(process_peak(&mut slot, 64, 0.0, &host_values));
+        }
+        assert!(peak > 0.005, "wavetable generator produced silence: {peak}");
+
+        // Selecting another wavetable rebuilds the processor without touching the audio thread.
+        let mut new_state = control.state();
+        new_state.wavetable = "Basic/Triangle.wt".to_string();
+        control.set_state(&new_state);
+        slot.shared().request_set_module_state(node.id, new_state);
+        assert!(
+            wait_until(
+                || {
+                    slot.shared()
+                        .status()
+                        .graph
+                        .and_then(|graph| {
+                            graph
+                                .nodes
+                                .iter()
+                                .find(|entry| entry.id == node.id)
+                                .and_then(|entry| entry.module.clone())
+                        })
+                        .is_some_and(|control| {
+                            control.wavetable_path() == "Basic/Triangle.wt"
+                                && control
+                                    .loaded_wavetable()
+                                    .is_some_and(|table| table.wave_size() == 1024)
+                        })
+                },
+                Duration::from_secs(5)
+            ),
+            "wavetable selection did not reload the table"
+        );
+        let saved = slot.persisted_patch().snapshot();
+        let saved_module = saved
+            .nodes
+            .iter()
+            .find(|entry| entry.id == node.id)
+            .and_then(|entry| entry.module.as_ref())
+            .expect("saved wavetable module");
+        assert_eq!(saved_module.wavetable, "Basic/Triangle.wt");
         slot.deactivate();
         drop(slot);
     }

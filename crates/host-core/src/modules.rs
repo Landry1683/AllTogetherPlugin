@@ -7,13 +7,14 @@
 //! and MIDI events are only written into preallocated output buffers (capacity guarded).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::error::{HostError, Result};
 use crate::graph::NodeId;
 use crate::i18n::{language, tr, Language};
 use crate::instance::{AudioInputBus, AudioOutputBus, ParamId};
 use crate::midi::MidiEvent;
+use crate::wavetable::{self, Wavetable};
 
 /// Number of rule outputs of the MIDI splitter (plus the optional "reste" output).
 pub const MODULE_SPLITTER_RULE_COUNT: usize = 4;
@@ -92,11 +93,12 @@ pub enum ModuleKind {
     MidiSplitter,
     MidiTransposeVelocity,
     Arp,
+    Wavetable,
 }
 
 impl ModuleKind {
     /// All built-in modules in browser display order.
-    pub const ALL: [ModuleKind; 11] = [
+    pub const ALL: [ModuleKind; 12] = [
         ModuleKind::Lfo,
         ModuleKind::Envelope,
         ModuleKind::StepSequencer,
@@ -108,6 +110,7 @@ impl ModuleKind {
         ModuleKind::MidiSplitter,
         ModuleKind::MidiTransposeVelocity,
         ModuleKind::Arp,
+        ModuleKind::Wavetable,
     ];
 
     /// Stable identifier used in saved patches and browser entries.
@@ -124,6 +127,7 @@ impl ModuleKind {
             ModuleKind::MidiSplitter => "midi_splitter",
             ModuleKind::MidiTransposeVelocity => "midi_transpose_velocity",
             ModuleKind::Arp => "arp",
+            ModuleKind::Wavetable => "wavetable",
         }
     }
 
@@ -146,6 +150,7 @@ impl ModuleKind {
             ModuleKind::MidiSplitter => "MIDI Splitter",
             ModuleKind::MidiTransposeVelocity => "Transpose / Velocity",
             ModuleKind::Arp => "Arpeggiator",
+            ModuleKind::Wavetable => "Wavetable",
         }
     }
 
@@ -172,6 +177,7 @@ impl ModuleKind {
             (ModuleKind::MidiTransposeVelocity, Language::Fr) => "Transposeur / vélocité",
             (ModuleKind::Arp, Language::En) => "Arpeggiator",
             (ModuleKind::Arp, Language::Fr) => "Arpégiateur",
+            (ModuleKind::Wavetable, _) => "Wavetable",
         }
     }
 
@@ -227,10 +233,14 @@ impl ModuleKind {
                 "Tempo-synced MIDI arpeggiator with note/octave orders, gating and randomization",
                 "Arpégiateur MIDI synchronisé au tempo, ordres de notes/octaves, gate et randomisation",
             ),
+            ModuleKind::Wavetable => tr(
+                "Polyphonic wavetable sound generator (MIDI in, stereo audio out) with 3D wavetable view",
+                "Générateur de son wavetable polyphonique (MIDI en entrée, audio stéréo en sortie) avec vue 3D de la wavetable",
+            ),
         }
     }
 
-    /// Browser category label ("Modulator", "Audio", "MIDI").
+    /// Browser category label ("Modulator", "Audio", "MIDI", "Generator").
     pub fn category_label(self) -> &'static str {
         match self {
             ModuleKind::Lfo | ModuleKind::Envelope | ModuleKind::StepSequencer => {
@@ -244,6 +254,7 @@ impl ModuleKind {
             | ModuleKind::MidiSplitter
             | ModuleKind::MidiTransposeVelocity
             | ModuleKind::Arp => "MIDI",
+            ModuleKind::Wavetable => tr("Generator", "Générateur"),
         }
     }
 
@@ -308,6 +319,12 @@ impl ModuleKind {
                 midi_inputs: 1,
                 midi_outputs: MODULE_SPLITTER_OUTPUT_COUNT,
             },
+            ModuleKind::Wavetable => ModulePorts {
+                audio_inputs: NONE,
+                audio_outputs: STEREO,
+                midi_inputs: 1,
+                midi_outputs: 0,
+            },
         }
     }
 
@@ -325,6 +342,7 @@ impl ModuleKind {
             ModuleKind::MidiSplitter => &MIDI_SPLITTER_PARAMS,
             ModuleKind::MidiTransposeVelocity => &MIDI_TRANSPOSE_VELOCITY_PARAMS,
             ModuleKind::Arp => &ARP_PARAMS,
+            ModuleKind::Wavetable => &WAVETABLE_PARAMS,
         }
     }
 }
@@ -354,6 +372,7 @@ pub enum ModuleParamFormat {
     Seconds,
     Semitones,
     Octaves,
+    Degrees,
     MidiNote,
     Channel,
     /// Plain decimal multiplier displayed with an `x` suffix (e.g. `1.24x`).
@@ -492,6 +511,7 @@ impl ModuleParamDescriptor {
                 crate::tr_fmt!("{plain:+.0} semitones", "{plain:+.0} demi-tons")
             }
             ModuleParamFormat::Octaves => format!("{plain:+.0} oct."),
+            ModuleParamFormat::Degrees => format!("{plain:.0}°"),
             ModuleParamFormat::MidiNote => format!("Note {plain:.0}"),
             ModuleParamFormat::Channel => {
                 crate::tr_fmt!("Channel {:.0}", "Canal {:.0}", plain + 1.0)
@@ -2094,6 +2114,144 @@ const ARP_PARAMS: [ModuleParamDescriptor; 22] = [
     },
 ];
 
+const WAVETABLE_PARAMS: [ModuleParamDescriptor; 9] = [
+    ModuleParamDescriptor {
+        id: 1,
+        key: "pitch",
+        title_en: "Pitch",
+        title_fr: "Hauteur",
+        short_title_en: "Pitch",
+        short_title_fr: "Hauteur",
+        units: "st",
+        default_normalized: 0.5,
+        step_count: 48,
+        min_plain: -24.0,
+        max_plain: 24.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Semitones,
+    },
+    ModuleParamDescriptor {
+        id: 2,
+        key: "octave",
+        title_en: "Octave",
+        title_fr: "Octave",
+        short_title_en: "Octave",
+        short_title_fr: "Octave",
+        units: "oct",
+        default_normalized: 0.5,
+        step_count: 8,
+        min_plain: -4.0,
+        max_plain: 4.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Octaves,
+    },
+    ModuleParamDescriptor {
+        id: 3,
+        key: "level",
+        title_en: "Level",
+        title_fr: "Niveau",
+        short_title_en: "Level",
+        short_title_fr: "Niveau",
+        units: "%",
+        default_normalized: 1.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 4,
+        key: "pan",
+        title_en: "Pan",
+        title_fr: "Panoramique",
+        short_title_en: "Pan",
+        short_title_fr: "Pan",
+        units: "",
+        default_normalized: 0.5,
+        step_count: 0,
+        min_plain: -1.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Balance,
+    },
+    ModuleParamDescriptor {
+        id: 5,
+        key: "wavetable_position",
+        title_en: "Wavetable position",
+        title_fr: "Position wavetable",
+        short_title_en: "WT Pos",
+        short_title_fr: "Pos WT",
+        units: "%",
+        default_normalized: 0.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 6,
+        key: "unison_voices",
+        title_en: "Unison voices",
+        title_fr: "Voix unison",
+        short_title_en: "Voices",
+        short_title_fr: "Voix",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 7,
+        min_plain: 1.0,
+        max_plain: 8.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Integer,
+    },
+    ModuleParamDescriptor {
+        id: 7,
+        key: "unison_detune",
+        title_en: "Unison detune",
+        title_fr: "Désaccord unison",
+        short_title_en: "Detune",
+        short_title_fr: "Désaccord",
+        units: "%",
+        default_normalized: 0.2,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 8,
+        key: "phase",
+        title_en: "Phase",
+        title_fr: "Phase",
+        short_title_en: "Phase",
+        short_title_fr: "Phase",
+        units: "°",
+        default_normalized: 0.0,
+        step_count: 360,
+        min_plain: 0.0,
+        max_plain: 360.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Degrees,
+    },
+    ModuleParamDescriptor {
+        id: 9,
+        key: "phase_spread",
+        title_en: "Phase spread",
+        title_fr: "Dispersion de phase",
+        short_title_en: "Spread",
+        short_title_fr: "Dispersion",
+        units: "%",
+        default_normalized: 0.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+];
+
 /// One MIDI splitter rule (applies to rule output `index`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SplitterRule {
@@ -2203,6 +2361,8 @@ pub struct ModuleState {
     pub splitter_rest_enabled: bool,
     /// Programmable step values of the step sequencer (`0..=1`).
     pub sequencer_steps: [f32; MODULE_SEQUENCER_MAX_STEPS],
+    /// Wavetable key of the wavetable generator (relative built-in path or absolute user path).
+    pub wavetable: String,
 }
 
 impl ModuleState {
@@ -2229,6 +2389,11 @@ impl ModuleState {
                 0.0
             }
         });
+        let wavetable = if kind == ModuleKind::Wavetable {
+            wavetable::DEFAULT_WAVETABLE_KEY.to_string()
+        } else {
+            String::new()
+        };
         Self {
             kind,
             params,
@@ -2236,6 +2401,7 @@ impl ModuleState {
             splitter_rules: rules,
             splitter_rest_enabled: false,
             sequencer_steps,
+            wavetable,
         }
     }
 
@@ -2262,6 +2428,11 @@ impl ModuleState {
             // The exposed "Rest output enabled" parameter is the single source of truth; the
             // boolean mirrors it for the UI and older saved payloads.
             self.splitter_rest_enabled = self.params.first().copied().unwrap_or(0.0) >= 0.5;
+        }
+        if self.kind == ModuleKind::Wavetable && self.wavetable.trim().is_empty() {
+            self.wavetable = wavetable::DEFAULT_WAVETABLE_KEY.to_string();
+        } else if self.kind != ModuleKind::Wavetable {
+            self.wavetable.clear();
         }
         self
     }
@@ -2375,6 +2546,10 @@ pub struct ModuleControl {
     splitter_rules: [SplitterRuleAtomics; MODULE_SPLITTER_RULE_COUNT],
     splitter_rest_enabled: AtomicBool,
     sequencer_steps: [AtomicU32; MODULE_SEQUENCER_MAX_STEPS],
+    /// Selected wavetable key for wavetable generator modules (loader/UI threads only).
+    wavetable: Mutex<String>,
+    /// Loaded wavetable shared with the UI 3D preview (module/loader/UI threads only).
+    wavetable_preview: Mutex<Option<Arc<Wavetable>>>,
 }
 
 impl std::fmt::Debug for ModuleControl {
@@ -2416,6 +2591,8 @@ impl ModuleControl {
             splitter_rules,
             splitter_rest_enabled: AtomicBool::new(state.splitter_rest_enabled),
             sequencer_steps,
+            wavetable: Mutex::new(state.wavetable.clone()),
+            wavetable_preview: Mutex::new(None),
         }
     }
 
@@ -2537,6 +2714,31 @@ impl ModuleControl {
         true
     }
 
+    /// Selected wavetable key of a wavetable generator module (UI/loader thread only).
+    pub fn wavetable_path(&self) -> String {
+        self.wavetable
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+    }
+
+    /// Loaded wavetable shared for the UI 3D preview, if the processor has loaded one.
+    pub fn loaded_wavetable(&self) -> Option<Arc<Wavetable>> {
+        self.wavetable_preview
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// Stores the loaded wavetable for the UI preview (loader thread only).
+    pub fn set_loaded_wavetable(&self, table: Arc<Wavetable>) {
+        let mut guard = self
+            .wavetable_preview
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(table);
+    }
+
     /// Snapshot of the complete module state (UI/loader thread; allocates the parameter vector).
     pub fn state(&self) -> ModuleState {
         let params: Vec<f32> = self
@@ -2558,6 +2760,7 @@ impl ModuleControl {
             splitter_rules,
             splitter_rest_enabled,
             sequencer_steps,
+            wavetable: self.wavetable_path(),
         }
     }
 
@@ -2592,6 +2795,9 @@ impl ModuleControl {
         for (index, slot) in self.sequencer_steps.iter().enumerate() {
             let value = sanitize_normalized(state.sequencer_steps[index]);
             slot.store(value.to_bits(), Ordering::Release);
+        }
+        if let Ok(mut wavetable) = self.wavetable.lock() {
+            *wavetable = state.wavetable.clone();
         }
         true
     }
@@ -6336,6 +6542,295 @@ impl BuiltinModule for MidSideSplitterModule {
     fn all_notes_off(&mut self) {}
 }
 
+// ---------------------------------------------------------------------------------------------
+// Wavetable generator
+// ---------------------------------------------------------------------------------------------
+
+const WAVETABLE_MAX_VOICES: usize = 24;
+const WAVETABLE_UNISON_MAX: usize = 8;
+const WAVETABLE_ATTACK_SECONDS: f32 = 0.004;
+const WAVETABLE_RELEASE_SECONDS: f32 = 0.02;
+
+#[derive(Clone, Copy)]
+struct WavetableVoice {
+    active: bool,
+    releasing: bool,
+    key: u8,
+    channel: u8,
+    velocity: f32,
+    envelope: f32,
+    age: u64,
+    phases: [f32; WAVETABLE_UNISON_MAX],
+    phase_seeds: [f32; WAVETABLE_UNISON_MAX],
+}
+
+impl WavetableVoice {
+    const SILENT: Self = Self {
+        active: false,
+        releasing: false,
+        key: 0,
+        channel: 0,
+        velocity: 0.0,
+        envelope: 0.0,
+        age: 0,
+        phases: [0.0; WAVETABLE_UNISON_MAX],
+        phase_seeds: [0.0; WAVETABLE_UNISON_MAX],
+    };
+}
+
+struct WavetableModule {
+    control: Arc<ModuleControl>,
+    table: Arc<Wavetable>,
+    sample_rate: f64,
+    voices: [WavetableVoice; WAVETABLE_MAX_VOICES],
+    next_age: u64,
+    pitch_bend: [f32; 16],
+    rng: u64,
+}
+
+impl WavetableModule {
+    fn new(control: Arc<ModuleControl>) -> Self {
+        let key = control.wavetable_path();
+        let table = wavetable::resolve_wavetable_path(&key)
+            .and_then(|path| wavetable::load_wavetable(&path).ok())
+            .unwrap_or_else(Wavetable::fallback_sine);
+        let table = Arc::new(table);
+        control.set_loaded_wavetable(Arc::clone(&table));
+        Self {
+            control,
+            table,
+            sample_rate: 48_000.0,
+            voices: [WavetableVoice::SILENT; WAVETABLE_MAX_VOICES],
+            next_age: 1,
+            pitch_bend: [0.0; 16],
+            rng: 0x9E37_79B9_7F4A_7C15,
+        }
+    }
+
+    fn random_unit(&mut self) -> f32 {
+        self.rng = self
+            .rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((self.rng >> 40) as u32) as f32 / (1u32 << 24) as f32
+    }
+
+    fn start_note(&mut self, channel: u8, key: u8, velocity: f32) {
+        let velocity = if velocity.is_finite() {
+            velocity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if velocity <= 0.0 {
+            self.release_note(channel, key);
+            return;
+        }
+        let slot = self.voices.iter().position(|voice| !voice.active).unwrap_or_else(|| {
+            self.voices
+                .iter()
+                .enumerate()
+                .min_by(|(_, left), (_, right)| {
+                    left.age
+                        .cmp(&right.age)
+                        .then_with(|| left.velocity.total_cmp(&right.velocity))
+                })
+                .map(|(index, _)| index)
+                .unwrap_or(0)
+        });
+        let mut voice = WavetableVoice {
+            active: true,
+            releasing: false,
+            key,
+            channel: channel & 0x0F,
+            velocity,
+            envelope: 0.0,
+            age: self.next_age,
+            phases: [0.0; WAVETABLE_UNISON_MAX],
+            phase_seeds: [0.0; WAVETABLE_UNISON_MAX],
+        };
+        self.next_age = self.next_age.wrapping_add(1);
+        for seed in &mut voice.phase_seeds {
+            *seed = self.random_unit();
+        }
+        self.voices[slot] = voice;
+    }
+
+    fn release_note(&mut self, channel: u8, key: u8) {
+        let channel = channel & 0x0F;
+        for voice in &mut self.voices {
+            if voice.active && !voice.releasing && voice.key == key && voice.channel == channel {
+                voice.releasing = true;
+            }
+        }
+    }
+
+    fn apply_midi_event(&mut self, event: MidiEvent) {
+        match event {
+            MidiEvent::NoteOn {
+                channel,
+                key,
+                velocity,
+                ..
+            } => self.start_note(channel, key, velocity),
+            MidiEvent::NoteOff { channel, key, .. } => self.release_note(channel, key),
+            MidiEvent::PitchBend { channel, value, .. } => {
+                let slot = usize::from(channel & 0x0F);
+                let normalized = (f32::from(value.min(16_383)) - 8192.0) / 8192.0;
+                self.pitch_bend[slot] = normalized * 2.0;
+            }
+            MidiEvent::ControlChange {
+                controller: 123, ..
+            } => self.all_notes_off(),
+            _ => {}
+        }
+    }
+}
+
+impl BuiltinModule for WavetableModule {
+    fn kind(&self) -> ModuleKind {
+        ModuleKind::Wavetable
+    }
+
+    fn control(&self) -> Arc<ModuleControl> {
+        Arc::clone(&self.control)
+    }
+
+    fn state(&self) -> ModuleState {
+        self.control.state()
+    }
+
+    fn set_state(&mut self, state: &ModuleState) -> bool {
+        self.control.set_state(state)
+    }
+
+    fn configure(&mut self, sample_rate: f64, max_block_size: usize) -> Result<()> {
+        validate_configure(sample_rate, max_block_size)?;
+        self.sample_rate = sample_rate;
+        self.voices = [WavetableVoice::SILENT; WAVETABLE_MAX_VOICES];
+        self.next_age = 1;
+        self.pitch_bend = [0.0; 16];
+        self.control.set_phase(0.0);
+        Ok(())
+    }
+
+    fn process(&mut self, context: &mut ModuleProcessContext<'_, '_, '_, '_, '_>) -> bool {
+        let n = context.num_samples;
+        if n == 0 {
+            return true;
+        }
+        if !context.sample_rate.is_finite()
+            || context.sample_rate <= 0.0
+            || context.parameters.len() < WAVETABLE_PARAMS.len()
+        {
+            return false;
+        }
+        let sample_rate = context.sample_rate as f32;
+        let pitch = -24.0 + 48.0 * param(context.parameters, 1);
+        let octave = -4.0 + 8.0 * param(context.parameters, 2);
+        let level = param(context.parameters, 3);
+        let pan = -1.0 + 2.0 * param(context.parameters, 4);
+        let wt_position = param(context.parameters, 5);
+        let unison = (1.0 + 7.0 * param(context.parameters, 6))
+            .round()
+            .clamp(1.0, WAVETABLE_UNISON_MAX as f32) as usize;
+        let detune = param(context.parameters, 7);
+        let phase_offset = param(context.parameters, 8);
+        let phase_spread = param(context.parameters, 9);
+        let attack_inc = 1.0 / (WAVETABLE_ATTACK_SECONDS * sample_rate).max(1.0);
+        let release_inc = 1.0 / (WAVETABLE_RELEASE_SECONDS * sample_rate).max(1.0);
+        let unison_gain = 0.25 / (unison as f32).sqrt();
+        let spread_x = if unison > 1 { 0.5 } else { 0.0 };
+
+        let Some(output_bus) = context.outputs.first_mut() else {
+            return true;
+        };
+        let mut channel_iter = output_bus.channels.iter_mut();
+        let Some(left_slice) = channel_iter.next() else {
+            return true;
+        };
+        let right_slice = channel_iter.next();
+        let left_len = n.min(left_slice.len());
+        let left = &mut left_slice[..left_len];
+        let mut right = right_slice.map(|slice| {
+            let len = n.min(slice.len());
+            &mut slice[..len]
+        });
+
+        let events: &[MidiEvent] = context
+            .midi_in
+            .first()
+            .map(|buffer| buffer.as_slice())
+            .unwrap_or(&[]);
+        let mut event_index = 0usize;
+        for sample in 0..n {
+            while event_index < events.len() && events[event_index].offset() as usize <= sample {
+                let event = events[event_index];
+                self.apply_midi_event(event);
+                event_index += 1;
+            }
+            let mut out_left = 0.0f32;
+            let mut out_right = 0.0f32;
+            for voice in &mut self.voices {
+                if !voice.active {
+                    continue;
+                }
+                if voice.releasing {
+                    voice.envelope -= release_inc;
+                    if voice.envelope <= 0.0 {
+                        voice.envelope = 0.0;
+                        voice.active = false;
+                        continue;
+                    }
+                } else if voice.envelope < 1.0 {
+                    voice.envelope = (voice.envelope + attack_inc).min(1.0);
+                }
+                let base_semis = i32::from(voice.key) as f32 - 69.0
+                    + pitch
+                    + octave * 12.0
+                    + self.pitch_bend[usize::from(voice.channel & 0x0F)];
+                for index in 0..unison {
+                    let x = if unison > 1 {
+                        (index as f32 / (unison - 1) as f32) * 2.0 - 1.0
+                    } else {
+                        0.0
+                    };
+                    let semis = base_semis + x * detune;
+                    let freq = 440.0 * 2.0f32.powf(semis / 12.0);
+                    let phase_inc = (freq / sample_rate).clamp(0.0, 0.49);
+                    let offset = phase_offset + phase_spread * voice.phase_seeds[index];
+                    let read_phase = voice.phases[index] + offset;
+                    let table_sample = self.table.sample(read_phase, wt_position);
+                    voice.phases[index] = (voice.phases[index] + phase_inc).fract();
+                    let oscillator_pan = (pan + x * spread_x).clamp(-1.0, 1.0);
+                    let angle = (oscillator_pan + 1.0) * std::f32::consts::FRAC_PI_4;
+                    let gain = voice.envelope * voice.velocity * level * unison_gain;
+                    let amplitude = table_sample * gain;
+                    out_left += amplitude * angle.cos();
+                    out_right += amplitude * angle.sin();
+                }
+            }
+            if let Some(slot) = left.get_mut(sample) {
+                *slot = module_sanitize(out_left);
+            }
+            if let Some(slot) = right.as_deref_mut().and_then(|buffer| buffer.get_mut(sample)) {
+                *slot = module_sanitize(out_right);
+            }
+        }
+        let display_phase = self
+            .voices
+            .iter()
+            .find(|voice| voice.active)
+            .map(|voice| (voice.phases[0] + phase_offset).rem_euclid(1.0))
+            .unwrap_or(0.0);
+        self.control.set_phase(display_phase);
+        true
+    }
+
+    fn all_notes_off(&mut self) {
+        self.voices.fill(WavetableVoice::SILENT);
+    }
+}
+
 impl MidiEvent {
     /// Returns the same event with a new normalized velocity (no-op for events without velocity).
     pub fn with_velocity(mut self, new_velocity: f32) -> Self {
@@ -6372,6 +6867,7 @@ pub fn create_builtin_module(
         ModuleKind::MidiSplitter => Box::new(MidiSplitterModule::new(control)),
         ModuleKind::MidiTransposeVelocity => Box::new(MidiTransposeVelocityModule::new(control)),
         ModuleKind::Arp => Box::new(ArpModule::new(control)),
+        ModuleKind::Wavetable => Box::new(WavetableModule::new(control)),
     }
 }
 

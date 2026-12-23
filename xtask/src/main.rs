@@ -51,6 +51,68 @@ fn main() -> Result<()> {
         build_and_copy_standalone(&args)?;
         build_and_copy_scanner(&args)?;
         copy_branding_assets()?;
+        copy_wavetable_assets()?;
+    }
+    Ok(())
+}
+
+fn copy_dir_recursive(source: &Path, destination: &Path) -> Result<()> {
+    fs::create_dir_all(destination).with_context(|| {
+        format!(
+            "Could not create directory '{}'",
+            destination.display()
+        )
+    })?;
+    for entry in fs::read_dir(source)
+        .with_context(|| format!("Could not read directory '{}'", source.display()))?
+    {
+        let entry = entry.context("Could not read a directory entry")?;
+        let path = entry.path();
+        let target = destination.join(entry.file_name());
+        if path.is_dir() {
+            copy_dir_recursive(&path, &target)?;
+        } else if path.is_file() {
+            fs::copy(&path, &target).with_context(|| {
+                format!(
+                    "Could not copy '{}' to '{}'",
+                    path.display(),
+                    target.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies the bundled wavetable presets into `target/bundled/assets/wavetables` and into each
+/// VST3 bundle so the Wavetable generator finds them when installed in a DAW.
+fn copy_wavetable_assets() -> Result<()> {
+    let workspace_root = std::env::current_dir().context("Could not read current directory")?;
+    let source = workspace_root.join("assets").join("wavetables");
+    if !source.is_dir() {
+        return Ok(());
+    }
+    let bundled_dir = cargo_target_dir(&workspace_root).join("bundled");
+    let destinations = vec![
+        bundled_dir.join("assets").join("wavetables"),
+        bundled_dir
+            .join("AllTogetherPlugin.vst3")
+            .join("Contents")
+            .join(vst3_arch_dir())
+            .join("assets")
+            .join("wavetables"),
+        fx_bundle_home(&workspace_root)
+            .join("Contents")
+            .join(vst3_arch_dir())
+            .join("assets")
+            .join("wavetables"),
+    ];
+    for destination in destinations {
+        copy_dir_recursive(&source, &destination)?;
+        eprintln!(
+            "Copied wavetable presets to '{}'",
+            display_relative(&destination, &workspace_root)
+        );
     }
     Ok(())
 }

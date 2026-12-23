@@ -202,6 +202,9 @@ pub struct SavedModule {
     /// sequencer. Empty for other modules and older patches (default pattern is used).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sequencer_steps: Vec<f32>,
+    /// Wavetable key of the wavetable generator (relative built-in path or absolute user path).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub wavetable: String,
 }
 
 fn default_channel_mask() -> u16 {
@@ -539,6 +542,7 @@ mod tests {
                         splitter_rules: Vec::new(),
                         splitter_rest_enabled: false,
                         sequencer_steps: Vec::new(),
+                    wavetable: String::new(),
                     }),
                     output: None,
                 },

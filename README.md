@@ -35,6 +35,8 @@ cargo xtask bundle together-plugin --release
 - the standalone executable `AllTogetherPlugin.exe` on Windows, `AllTogetherPlugin` on Linux;
 - the scan helper `together-plugin-scan.exe` on Windows, `together-plugin-scan` on Linux, copied
   into each VST3 bundle and next to the CLAP files / the standalone executable;
+- the bundled wavetable presets in `assets/wavetables` (also copied into each VST3 bundle next to
+  its binary so the Wavetable generator finds them when installed in a DAW);
 - the application branding files: `AllTogetherPlugin.desktop`, `icons/AllTogetherPlugin-*.png`
   (16 to 256 px) and `AllTogetherPlugin.ico` (Windows multi-resolution icon). The logo shown in the
   interface top bar and help window is embedded in the plugin binary, and on Windows the icon and
@@ -178,7 +180,9 @@ in a CLAP DAW (REAPER, Bitwig, etc.).
   the panel while keeping the side rail with its `«` chevron to reopen it.
 - **Settings**: the browser's gear tab (previously "Browser Settings") centralizes all plugin
   settings: **Audio & MIDI (standalone)** output engine/device/sample rate/bit depth/buffer size and
-  MIDI ports in the standalone application (see above), **Language** (`English` by default,
+  MIDI ports in the standalone application (see above), **Wavetable folders** (additional user
+  folders scanned recursively for `.wt` and `.wav` generator presets; the bundled
+  `assets/wavetables` library is always available), **Language** (`English` by default,
   `Français`), VST3/CLAP duplicates, classification folders and list sorting. Changing the language applies immediately to the entire interface
   (labels, tooltips, dialogs, module node and parameter names, error messages) and is saved to
   `browser-settings.json` in the application data folder (`%APPDATA%\AllTogetherPlugin` on
@@ -433,13 +437,35 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
     rotary buttons and the `Velocity Fixed`, `Transpose`, `Rest` fields;
   - no lock or allocation on the audio thread (sequence, permutations and active notes live in
     fixed-size arrays).
+- **Wavetable generator** (first **Generator** module): polyphonic wavetable synth with a MIDI
+  input and a stereo audio output, arranged vertically on its card:
+  - **top storey**: `Pitch` (-24 to +24 semitones), `Octave` (-4 to +4), `Level` (0 to 100%) and
+    `Pan` (L/C/R);
+  - **middle storey**: wavetable selector with `◀` / `▶` stepping and a searchable-by-folder
+    dropdown (`Basic`, `Generated`, `Oneshot`, `Rhythmic`, `Sampled`, `Scripted`, `Waldorf` plus
+    user folders), a **3D perspective wavetable view** (stacked frames with the current frame
+    highlighted and the live wavetable position), `WT Pos` (0 to 100%, morphs between frames) and
+    a `Folders...` button that adds user wavetable folders to the Settings list; supports `.wt`
+    (`vawt` int16/float32) and `.wav` (RIFF PCM 16/24/32-bit and float 32/64-bit, mono, with
+    frame size from `smpl` / `srge` / `clm ` or inferred);
+  - **bottom storey**: `Unison` (`Voices` 1 to 8, `Detune` 0 to 100%), `Phase` (0 to 360°) and
+    `Phase spread` (0 to 100%);
+  - **audio engine**: polyphonic voices (up to 24 notes, each with up to 8 detuned unison
+    oscillators spread in stereo), linear interpolation in phase and between wavetable frames,
+    pitch bend, velocity, smooth attack/release to avoid clicks, note-off / CC 123 / all-notes-off
+    handling, no allocation, lock or log on the audio thread; selecting another wavetable rebuilds
+    the processor off the audio thread and swaps it atomically;
+  - every parameter (pitch, octave, level, pan, wavetable position, unison voices/detune, phase and
+    phase spread) is exposed to macros, LFO/envelope/step-sequencer/Audio Sidechain modulators,
+    MIDI CC, Learn / Learn MIDI CC, the matrix and the DAW generic parameters; the selected
+    wavetable key is saved with the patch.
 - **Matrix**: the "Source" column lists macros, modulators (LFO, envelopes, step sequencer, Audio
   Sidechain) and the 128 sources `MIDI CC 0` to `MIDI CC 127`; learn mode lets you arm a macro or
   modulator (selector in the parameter browser or click on a macro) then touch a target parameter,
   and switches itself off once the assignment succeeds.
 - **Collapsible module cards**: every built-in module (LFO, Envelope, Step Sequencer, Audio
   Sidechain, Filter, Utility, Mid/Side Splitter, MIDI Channel Selector, MIDI Splitter, MIDI
-  Transpose/Velocity, Arpeggiator) has a `▾`/`▸` button in its header. A collapsed card shrinks to
+  Transpose/Velocity, Arpeggiator, Wavetable) has a `▾`/`▸` button in its header. A collapsed card shrinks to
   its header and ports, hides all its controls and animated displays, and skips their painting and
   computation; expanding it moves the card to the nearest free spot if needed so cards never
   overlap. Module audio/MIDI processing and modulation are unaffected.
