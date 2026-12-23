@@ -204,10 +204,19 @@ struct GenericParam {
 
 impl GenericParam {
     fn new(index: usize, host_params: &Arc<HostParamState>) -> Self {
+        // The standalone variant restores its autosave patch before nih-plug constructs the
+        // parameters, which fills `HostParamState` with the saved values. Start the nih-plug
+        // parameter at that restored value so process() does not send a spurious 0.0 parameter
+        // change to the hosted plugins (which would mute e.g. instruments at startup).
+        let initial = host_params.value(index);
         let host_params = Arc::clone(host_params);
         let value = FloatParam::new(
             format!("P{}", index + 1),
-            0.0,
+            if initial.is_finite() {
+                initial.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
             FloatRange::Linear {
                 min: 0.0,
                 max: 1.0,
@@ -1057,6 +1066,27 @@ mod tests {
         callback(3, 0.5);
         assert_eq!(forwarded.take_mask(), 1 << 3);
         assert!((forwarded.value(3) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn generic_params_start_from_restored_host_values() {
+        let host_params = Arc::new(HostParamState::new());
+        let mut values = [0.0f32; EXPOSED_PARAMETER_COUNT];
+        values[0] = 0.5;
+        values[5] = 0.7072;
+        values[31] = 0.37;
+        let mask = (1u32 << 0) | (1u32 << 5) | (1u32 << 31);
+        host_params.restore_values_and_touched(&values, mask);
+        let param = GenericParam::new(0, &host_params);
+        assert!((param.value.value() - 0.5).abs() < 1e-6);
+        let param = GenericParam::new(5, &host_params);
+        assert!((param.value.value() - 0.7072).abs() < 1e-6);
+        let param = GenericParam::new(31, &host_params);
+        assert!((param.value.value() - 0.37).abs() < 1e-6);
+        let param = GenericParam::new(1, &host_params);
+        assert!(param.value.value().abs() < 1e-6);
+        // Constructing the nih-plug parameters must not mark additional slots as touched.
+        assert_eq!(host_params.touched_mask(), mask);
     }
 
     #[test]
