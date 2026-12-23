@@ -1509,6 +1509,10 @@ fn module_color(kind: ModuleKind) -> Color32 {
 }
 
 const MODULE_KNOB_SIZE: f32 = 34.0;
+/// Larger rotary knobs of the Wavetable bottom storey (Voices, Detune, Phase, Spread).
+const MODULE_WAVETABLE_BOTTOM_KNOB_SIZE: f32 = 48.0;
+/// Width of the Wavetable slider label column, keeping the WT Pos box close to its word.
+const WAVETABLE_SLIDER_LABEL_FRACTION: f32 = 0.17;
 const MODULE_PORT_HEADER_H: f32 = PLUGIN_HEADER_H;
 /// Compact header toggle used to collapse/expand a built-in module card.
 const MODULE_COLLAPSE_TOGGLE_W: f32 = 20.0;
@@ -1640,6 +1644,8 @@ struct ModuleControlLayout {
     wavetable_amp_analog: Option<Rect>,
     /// Vertical amplitude/VCA sliders (A, D, S, R, Vel, Gain) in the Wavetable 4th storey.
     wavetable_amp_sliders: Vec<(ParamId, Rect)>,
+    /// Editable numeric value boxes under the amplitude/VCA sliders.
+    wavetable_amp_values: Vec<(ParamId, Rect)>,
 }
 
 /// Number of 8-step pages needed for `step_count` (1..=64 steps -> 1..=8 pages).
@@ -1677,7 +1683,7 @@ fn module_knob_label_rect(knob: Rect) -> Rect {
     let width = 70.0f32.max(knob.width());
     Rect::from_min_max(
         pos2(knob.center().x - width * 0.5, knob.max.y + 1.0),
-        pos2(knob.center().x + width * 0.5, knob.max.y + 20.0),
+        pos2(knob.center().x + width * 0.5, knob.max.y + 24.0),
     )
 }
 
@@ -1724,6 +1730,7 @@ fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout
         wavetable_amp_digital: None,
         wavetable_amp_analog: None,
         wavetable_amp_sliders: Vec::new(),
+        wavetable_amp_values: Vec::new(),
     };
     match kind {
         ModuleKind::Lfo => {
@@ -2098,7 +2105,8 @@ fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout
         }
         ModuleKind::Wavetable => {
             // Vertical four-storey layout (top: Pitch/Level/Pan, middle: wavetable selector +
-            // 3D display + position, bottom: Unison/Phase, fourth: amplitude/VCA Amp EG).
+            // 3D display + position, bottom: Unison/Phase, fourth: amplitude/VCA with editable
+            // value boxes).
             let top_y = y0 + 40.0;
             for (index, id) in [1u32, 2, 3, 4].into_iter().enumerate() {
                 let cx = x0 + w * [0.15, 0.36, 0.64, 0.85][index];
@@ -2124,8 +2132,8 @@ fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout
             layout.sliders.push((
                 5,
                 Rect::from_min_max(
-                    pos2(x0, y0 + 320.0),
-                    pos2(x0 + w, y0 + 344.0),
+                    pos2(x0, y0 + 318.0),
+                    pos2(x0 + w, y0 + 346.0),
                 ),
             ));
             layout.wavetable_folders = Some(Rect::from_min_max(
@@ -2135,11 +2143,17 @@ fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout
             let bottom_y = y0 + 458.0;
             for (index, id) in [6u32, 7, 8, 9].into_iter().enumerate() {
                 let cx = x0 + w * [0.15, 0.36, 0.64, 0.85][index];
-                layout.knobs.push((id, knob(cx, bottom_y)));
+                layout.knobs.push((
+                    id,
+                    Rect::from_center_size(
+                        pos2(cx, bottom_y),
+                        Vec2::splat(MODULE_WAVETABLE_BOTTOM_KNOB_SIZE),
+                    ),
+                ));
             }
-            // Fourth storey: amplitude/VCA (Amp EG graph + D/A mode, A D S R sliders, Amp
-            // Vel/Gain sliders) matching the reference panel.
-            let amp_top = y0 + 506.0;
+            // Fourth storey: amplitude/VCA (Amplitude header + D/A mode, envelope graph,
+            // A D S R Vel Gain sliders and their editable value boxes).
+            let amp_top = y0 + 516.0;
             layout.wavetable_amp_digital = Some(Rect::from_min_max(
                 pos2(x0 + w - 52.0, amp_top),
                 pos2(x0 + w - 28.0, amp_top + 20.0),
@@ -2149,17 +2163,26 @@ fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout
                 pos2(x0 + w, amp_top + 20.0),
             ));
             layout.wavetable_amp_graph = Some(Rect::from_min_max(
-                pos2(x0 + 2.0, amp_top + 26.0),
-                pos2(x0 + w * 0.64, amp_top + 86.0),
+                pos2(x0 + 2.0, amp_top + 28.0),
+                pos2(x0 + w * 0.64, amp_top + 88.0),
             ));
-            let slider_top = amp_top + 98.0;
+            let slider_top = amp_top + 100.0;
+            let slider_bottom = slider_top + 98.0;
+            let value_top = slider_bottom + 19.0;
             for (index, id) in [10u32, 11, 12, 13, 14, 15].into_iter().enumerate() {
-                let cx = x0 + w * [0.07, 0.23, 0.39, 0.55, 0.74, 0.90][index];
+                let cx = x0 + w * [0.10, 0.26, 0.42, 0.58, 0.74, 0.90][index];
                 layout.wavetable_amp_sliders.push((
                     id,
                     Rect::from_min_max(
                         pos2(cx - 14.0, slider_top),
-                        pos2(cx + 14.0, slider_top + 98.0),
+                        pos2(cx + 14.0, slider_bottom),
+                    ),
+                ));
+                layout.wavetable_amp_values.push((
+                    id,
+                    Rect::from_min_max(
+                        pos2(cx - 25.0, value_top),
+                        pos2(cx + 25.0, value_top + 22.0),
                     ),
                 ));
             }
@@ -4140,7 +4163,7 @@ fn paint_wavetable_module_labels(
             accent,
         );
     }
-    for offset in [84.0, 388.0, 498.0] {
+    for offset in [84.0, 388.0, 512.0] {
         let y = y0 + offset;
         painter.line_segment(
             [
@@ -4156,28 +4179,43 @@ fn paint_wavetable_module_labels(
         };
         let label_rect = rect_to_screen(origin, view, module_knob_label_rect(*knob_canvas));
         let value = control.parameter(*id);
+        // Bottom storey knobs (Voices/Detune/Phase/Spread) are larger with bigger label/value
+        // text so the row reads evenly across the full card width.
+        let bottom_storey = matches!(*id, 6..=9);
+        let (label_size, value_size, label_offset, value_offset) = if bottom_storey {
+            (9.5_f32, 10.5_f32, 7.0_f32, 17.5_f32)
+        } else {
+            (8.5_f32, 8.0_f32, 6.0_f32, 15.0_f32)
+        };
         painter.text(
-            pos2(label_rect.center().x, label_rect.min.y + 6.0 * zoom),
+            pos2(
+                label_rect.center().x,
+                label_rect.min.y + label_offset * zoom,
+            ),
             Align2::CENTER_CENTER,
             descriptor.short_title(),
-            FontId::proportional((8.5 * zoom).max(1.0)),
-            TEXT_DIM,
+            FontId::proportional((label_size * zoom).max(1.0)),
+            accent,
         );
         painter.text(
-            pos2(label_rect.center().x, label_rect.min.y + 15.0 * zoom),
+            pos2(
+                label_rect.center().x,
+                label_rect.min.y + value_offset * zoom,
+            ),
             Align2::CENTER_CENTER,
             descriptor.display(value),
-            FontId::proportional((8.0 * zoom).max(1.0)),
-            TEXT_COLOR,
+            FontId::proportional((value_size * zoom).max(1.0)),
+            accent,
         );
     }
 
-    // Fourth storey: Amp EG graph, headers and slider labels, all in the Wavetable color.
+    // Fourth storey: Amplitude graph, headers and slider labels, all in the Wavetable color.
+    // "Amplitude" shares the same left edge as the WT Pos label above it.
     let amp_header_font = FontId::proportional((10.5 * zoom).max(1.0));
     painter.text(
-        to_screen(origin, view, pos2(x0 + 4.0, y0 + 516.0)),
+        to_screen(origin, view, pos2(x0, y0 + 526.0)),
         Align2::LEFT_CENTER,
-        "AMP EG",
+        "Amplitude",
         amp_header_font.clone(),
         accent,
     );
@@ -4195,7 +4233,7 @@ fn paint_wavetable_module_labels(
             to_screen(
                 origin,
                 view,
-                pos2((vel_x + gain_x) * 0.5, y0 + 592.0),
+                pos2((vel_x + gain_x) * 0.5, y0 + 602.0),
             ),
             Align2::CENTER_CENTER,
             "AMP",
@@ -6289,6 +6327,32 @@ struct ModuleSliderResult {
     double_clicked: bool,
 }
 
+#[derive(Clone, Copy)]
+struct ModuleSliderStyle {
+    label_width_fraction: f32,
+    label_color: Color32,
+    value_text_color: Color32,
+    dark_value_box: bool,
+}
+
+impl ModuleSliderStyle {
+    const DEFAULT: Self = Self {
+        label_width_fraction: 0.42,
+        label_color: TEXT_COLOR,
+        value_text_color: Color32::from_rgb(24, 24, 24),
+        dark_value_box: false,
+    };
+
+    /// Wavetable slider: crimson text on a dark crimson-bordered value box, with a narrow label
+    /// column so the box reaches close to the "WT Pos" word.
+    const WAVETABLE: Self = Self {
+        label_width_fraction: WAVETABLE_SLIDER_LABEL_FRACTION,
+        label_color: WAVETABLE_COLOR,
+        value_text_color: WAVETABLE_COLOR,
+        dark_value_box: true,
+    };
+}
+
 /// Paints and drags one horizontal "Label [value]" control row used by the LFO panel.
 #[allow(clippy::too_many_arguments)]
 fn draw_module_slider(
@@ -6304,13 +6368,14 @@ fn draw_module_slider(
     editing: bool,
     modulation: &ModuleParameterModulation,
     tooltip: &str,
+    style: ModuleSliderStyle,
 ) -> ModuleSliderResult {
     let normalized = if normalized.is_finite() {
         normalized.clamp(0.0, 1.0)
     } else {
         0.0
     };
-    let label_width = (row.width() * 0.42).max(4.0);
+    let label_width = (row.width() * style.label_width_fraction).max(4.0);
     let label_rect = Rect::from_min_max(row.min, pos2(row.min.x + label_width, row.max.y));
     let value_rect = Rect::from_min_max(pos2(label_rect.max.x + 6.0, row.min.y), row.max);
     let mut changed = None;
@@ -6359,19 +6424,34 @@ fn draw_module_slider(
         Align2::LEFT_CENTER,
         label,
         FontId::proportional(font_size),
-        TEXT_COLOR,
+        style.label_color,
     );
-    let fill = if hovered {
-        Color32::from_rgb(226, 226, 226)
+    let (fill, border) = if style.dark_value_box {
+        let fill = if hovered {
+            CARD_HOVER
+        } else {
+            Color32::from_rgb(32, 32, 35)
+        };
+        let border = if hovered {
+            bar_color
+        } else {
+            Color32::from_rgba_unmultiplied(bar_color.r(), bar_color.g(), bar_color.b(), 170)
+        };
+        (fill, border)
     } else {
-        Color32::from_rgb(207, 207, 207)
+        let fill = if hovered {
+            Color32::from_rgb(226, 226, 226)
+        } else {
+            Color32::from_rgb(207, 207, 207)
+        };
+        (fill, CARD_BG)
     };
     let radius = corner_radius(zoom, 2.5);
     painter.rect_filled(value_rect, radius, fill);
     painter.rect_stroke(
         value_rect,
         radius,
-        Stroke::new(1.0_f32, CARD_BG),
+        Stroke::new(1.0_f32, border),
         StrokeKind::Inside,
     );
     let pad_x = (4.0 * zoom).max(0.5);
@@ -6414,7 +6494,7 @@ fn draw_module_slider(
             Align2::LEFT_CENTER,
             value_text,
             FontId::proportional(font_size),
-            Color32::from_rgb(24, 24, 24),
+            style.value_text_color,
         );
     }
     paint_module_modulation_overlay(painter, value_rect, modulation, false);
@@ -6670,6 +6750,7 @@ fn draw_lfo_controls(
                     editing,
                     &modulation,
                     &tooltip,
+                    ModuleSliderStyle::DEFAULT,
                 );
                 if editing {
                     if let Some(descriptor) = descriptor {
@@ -6801,6 +6882,7 @@ fn draw_lfo_controls(
             editing,
             &modulation,
             &tooltip,
+            ModuleSliderStyle::DEFAULT,
         );
         if editing {
             if let Some(descriptor) = descriptor {
@@ -7089,6 +7171,7 @@ fn draw_sequencer_rate_controls(
                     editing,
                     &modulation,
                     &tooltip,
+                    ModuleSliderStyle::DEFAULT,
                 );
                 if editing {
                     if let Some(descriptor) = descriptor {
@@ -7498,6 +7581,7 @@ fn draw_filter_slider_control(
         editing,
         &modulation,
         &tooltip,
+        ModuleSliderStyle::DEFAULT,
     );
     if editing {
         match draw_module_value_editor(
@@ -8848,10 +8932,8 @@ fn draw_wavetable_chevron(
     };
     let chevron_color = if pressed {
         VOID_BG
-    } else if hovered {
-        WAVETABLE_COLOR
     } else if enabled {
-        TEXT_COLOR
+        WAVETABLE_COLOR
     } else {
         TEXT_DIM
     };
@@ -8996,7 +9078,11 @@ fn draw_wavetable_selector_controls(
             let response = choice_ui
                 .add_enabled_ui(!pointer_over_overlay, |ui| {
                     egui::ComboBox::from_id_salt(("together_wavetable_combo", node.id))
-                        .selected_text(egui::RichText::new(selected_text).size(label_size))
+                        .selected_text(
+                            egui::RichText::new(selected_text)
+                                .size(label_size)
+                                .color(WAVETABLE_COLOR),
+                        )
                         .width(screen.width().max(1.0))
                         .height(300.0)
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -9116,7 +9202,9 @@ fn draw_wavetable_selector_controls(
                 ui.put(
                     screen,
                     egui::Button::new(
-                        egui::RichText::new(tr("Folders...", "Dossiers...")).size(label_size),
+                        egui::RichText::new(tr("Folders...", "Dossiers..."))
+                            .size(label_size)
+                            .color(WAVETABLE_COLOR),
                     ),
                 )
             }).inner;
@@ -9391,6 +9479,124 @@ fn draw_wavetable_amplitude_controls(
             );
         }
     }
+
+    // Editable numeric value boxes under each amplitude slider: click to type a value with the
+    // keyboard, double click to restore the default.
+    for (id, rect_canvas) in &layout.wavetable_amp_values {
+        let id = *id;
+        let Some(descriptor) = module_parameter_descriptor(ModuleKind::Wavetable, id) else {
+            continue;
+        };
+        let screen = rect_to_screen(origin, view, *rect_canvas);
+        if screen.width() < 4.0 || screen.height() < 4.0 {
+            continue;
+        }
+        let current = control.parameter(id).clamp(0.0, 1.0);
+        let value_text = descriptor.display(current);
+        let modulation = module_parameter_modulation(graph, node.id, id);
+        let editing = module_value_edit_matches(state, node.id, id);
+        let interaction_id = Id::new(("together_wavetable_amp_value", node.id, id));
+        let mut clicked = false;
+        let mut double_clicked = false;
+        let mut hovered = false;
+        if !editing {
+            let response = ui.interact(
+                screen,
+                interaction_id,
+                if pointer_over_overlay {
+                    Sense::hover()
+                } else {
+                    Sense::click()
+                },
+            );
+            if !pointer_over_overlay {
+                double_clicked = response.double_clicked();
+                clicked = response.clicked() && !double_clicked;
+            }
+            hovered = response.hovered();
+            let tooltip = format!(
+                "{} : {}{}",
+                descriptor.title(),
+                value_text,
+                module_assignment_tooltip_suffix(&modulation)
+            );
+            let _ = response
+                .on_hover_cursor(egui::CursorIcon::Text)
+                .on_hover_text(tooltip);
+        }
+        {
+            let painter = ui.painter();
+            let radius = corner_radius(view.zoom, 3.0);
+            let fill = if hovered {
+                CARD_HOVER
+            } else {
+                Color32::from_rgb(32, 32, 35)
+            };
+            let border = if editing || hovered {
+                accent
+            } else {
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 170)
+            };
+            painter.rect_filled(screen, radius, fill);
+            painter.rect_stroke(
+                screen,
+                radius,
+                Stroke::new(1.0_f32, border),
+                StrokeKind::Inside,
+            );
+            if !editing {
+                painter.text(
+                    screen.center(),
+                    Align2::CENTER_CENTER,
+                    &value_text,
+                    FontId::proportional((8.5 * view.zoom).max(1.0)),
+                    accent,
+                );
+                paint_module_modulation_overlay(painter, screen, &modulation, false);
+            }
+        }
+        if hovered {
+            state.hover_value = Some(current);
+        }
+        if editing {
+            match draw_module_value_editor(ui, screen, state, node.id, id, descriptor, view.zoom) {
+                ModuleValueEditResult::Commit(value) => commit_module_parameter_edit(
+                    graph,
+                    shared,
+                    node.id,
+                    control,
+                    state,
+                    host_sync,
+                    id,
+                    value,
+                ),
+                ModuleValueEditResult::ResetDefault => commit_module_parameter_edit(
+                    graph,
+                    shared,
+                    node.id,
+                    control,
+                    state,
+                    host_sync,
+                    id,
+                    descriptor.default_normalized,
+                ),
+                ModuleValueEditResult::Cancel | ModuleValueEditResult::StillEditing => {}
+            }
+        } else if double_clicked {
+            commit_module_parameter_edit(
+                graph,
+                shared,
+                node.id,
+                control,
+                state,
+                host_sync,
+                id,
+                descriptor.default_normalized,
+            );
+        } else if clicked {
+            start_module_value_edit(state, node.id, id, value_text);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9534,6 +9740,7 @@ fn draw_module_controls(
                 editing,
                 &modulation,
                 &tooltip,
+                ModuleSliderStyle::WAVETABLE,
             );
             if editing {
                 match draw_module_value_editor(
@@ -19861,6 +20068,30 @@ mod tests {
         rendered_text_centers(output, label).into_iter().next()
     }
 
+    /// Screen rectangle of the first rendered text shape matching `label`.
+    fn rendered_text_rect(output: &egui::FullOutput, label: &str) -> Option<Rect> {
+        fn collect_shape(shape: &egui::Shape, label: &str, rects: &mut Vec<Rect>) {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == label => rects.push(
+                    text.galley
+                        .rect
+                        .translate(text.pos.to_vec2()),
+                ),
+                egui::Shape::Vec(children) => {
+                    for child in children {
+                        collect_shape(child, label, rects);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut rects = Vec::new();
+        for clipped in &output.shapes {
+            collect_shape(&clipped.shape, label, &mut rects);
+        }
+        rects.into_iter().next()
+    }
+
     fn rendered_text_centers(output: &egui::FullOutput, label: &str) -> Vec<Pos2> {
         fn collect_shape(shape: &egui::Shape, label: &str, centers: &mut Vec<Pos2>) {
             match shape {
@@ -26206,6 +26437,7 @@ mod tests {
                 .chain(layout.wavetable_amp_digital.iter())
                 .chain(layout.wavetable_amp_analog.iter())
                 .chain(layout.wavetable_amp_sliders.iter().map(|(_, rect)| rect))
+                .chain(layout.wavetable_amp_values.iter().map(|(_, rect)| rect))
             {
                 assert!(
                     rect.min.x >= content.min.x - 0.01
@@ -29043,7 +29275,7 @@ mod tests {
             "UNISON",
             "PHASE",
             "WT Pos",
-            "AMP EG",
+            "Amplitude",
             "AMP",
             "A",
             "D",
@@ -29057,6 +29289,15 @@ mod tests {
                 "wavetable generator label '{label}' was not rendered"
             );
         }
+        let wt_pos_rect = rendered_text_rect(&output, "WT Pos").expect("WT Pos label rect");
+        let amplitude_rect =
+            rendered_text_rect(&output, "Amplitude").expect("Amplitude label rect");
+        assert!(
+            (wt_pos_rect.min.x - amplitude_rect.min.x).abs() <= 0.75,
+            "WT Pos ({:?}) must be aligned with Amplitude ({:?})",
+            wt_pos_rect.min.x,
+            amplitude_rect.min.x
+        );
         let geometry = state.canvas_geometry.expect("canvas geometry");
         let node_layout = build_layouts(&state.canvas, status.graph.as_ref().expect("graph"))
             .into_iter()
@@ -29072,10 +29313,18 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![10, 11, 12, 13, 14, 15]
         );
+        assert_eq!(
+            layout
+                .wavetable_amp_values
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![10, 11, 12, 13, 14, 15]
+        );
         assert!(layout.wavetable_amp_graph.is_some());
         assert!(layout.wavetable_amp_digital.is_some());
         assert!(layout.wavetable_amp_analog.is_some());
-        // Clicking A switches the Amp EG mode to Analog.
+        // Clicking A switches the Amplitude envelope mode to Analog.
         let analog = rect_to_screen(
             geometry.origin,
             geometry.view,
@@ -29102,7 +29351,7 @@ mod tests {
         click_at_pos(&mut state, analog.center(), 0.15);
         assert!(
             control.parameter(16) < 0.5,
-            "clicking A must select the analog Amp EG mode"
+            "clicking A must select the analog Amplitude mode"
         );
         // Clicking near the top of the Attack slider raises the attack time.
         let attack_slider = rect_to_screen(
@@ -29130,6 +29379,40 @@ mod tests {
             before_attack,
             control.parameter(10)
         );
+        // Clicking the Sustain value box opens keyboard editing; typing 50 then Enter sets 50%.
+        let sustain_value = rect_to_screen(
+            geometry.origin,
+            geometry.view,
+            layout
+                .wavetable_amp_values
+                .iter()
+                .find(|(id, _)| *id == 12)
+                .expect("sustain value box")
+                .1,
+        );
+        click_at_pos(&mut state, sustain_value.center(), 1.6);
+        assert!(
+            module_value_edit_matches(&state, node.id, 12),
+            "clicking the Sustain value box must start keyboard editing"
+        );
+        let _ = frame(&mut state, Vec::new(), 1.7);
+        state
+            .text_input
+            .push(TextInputEvent::Text("50".to_string()));
+        let _ = frame(&mut state, Vec::new(), 1.8);
+        state.text_input.push(TextInputEvent::Key {
+            key: TextInputKey::Enter,
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        let _ = frame(&mut state, Vec::new(), 1.9);
+        assert!(
+            (control.parameter(12) - 0.5).abs() < 1e-4,
+            "typing 50 in the Sustain value box must set 0.5, got {}",
+            control.parameter(12)
+        );
+        assert!(!module_value_edit_matches(&state, node.id, 12));
         let next = ctx
             .read_response(Id::new(("together_wavetable_next", node.id)))
             .expect("next wavetable chevron response")
@@ -29138,17 +29421,17 @@ mod tests {
         let _ = frame(
             &mut state,
             vec![egui::Event::PointerMoved(next)],
-            1.2,
+            2.2,
         );
         let _ = frame(
             &mut state,
             vec![pointer_button_event(next, PointerButton::Primary, true)],
-            1.25,
+            2.25,
         );
         let _ = frame(
             &mut state,
             vec![pointer_button_event(next, PointerButton::Primary, false)],
-            1.3,
+            2.3,
         );
         assert!(
             wait_until(

@@ -470,18 +470,21 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
     waterfall wavetable view** on a dark backdrop: 40 thin crimson/rose wireframe curves stacked
     back-to-front (frame 1 at the bottom, largest and most opaque, later frames receding upwards,
     shrinking, shifting right and fading) with the current frame highlighted on top in bright
-    pink, a full-width `WT Pos` slider (0 to 100%, morphs between frames) and a `Folders...`
-    button that adds user wavetable folders to the Settings list; supports `.wt` (`vawt`
-    int16/float32) and `.wav` (RIFF PCM 16/24/32-bit and float 32/64-bit, mono, with frame size
-    from `smpl` / `srge` / `clm ` or inferred);
+    pink, an enlarged `WT Pos` slider (0 to 100%, morphs between frames; its left edge is widened
+    toward the label and the label shares the `Amplitude` header's left alignment) and a
+    `Folders...` button that adds user wavetable folders to the Settings list; supports `.wt`
+    (`vawt` int16/float32) and `.wav` (RIFF PCM 16/24/32-bit and float 32/64-bit, mono, with
+    frame size from `smpl` / `srge` / `clm ` or inferred);
   - **bottom storey**: `Unison` (`Voices` 1 to 16, `Detune` 0 to 100%), `Phase` (0 to 360°) and
-    `Phase spread` (0 to 100%);
-  - **fourth storey — amplitude/VCA**: `AMP EG` graph (filled envelope curve in the Wavetable
+    `Phase spread` (0 to 100%) with enlarged knobs and larger label/value text;
+  - **fourth storey — Amplitude/VCA**: `Amplitude` graph (filled envelope curve in the Wavetable
     color) with `D`/`A` envelope mode buttons (Digital = linear segments, Analog = exponential
     segments) and vertical sliders `A`, `D`, `S`, `R` (Attack, Decay, Release 1 ms to 10 s
     logarithmic, Sustain 0 to 100%), plus the `AMP` group with `Vel` (velocity sensitivity 0 to
-    100%) and `Gain` (-60 to +12 dB). The whole Wavetable card now uses the same crimson/rose
-    accent as its wireframe;
+    100%) and `Gain` (-60 to +12 dB); each slider has an editable value box underneath (click to
+    type a value with the keyboard, Enter commits, Escape cancels, double click resets). All texts
+    and sliders of the Wavetable card (including the preset selector, `WT Pos` and `Folders...`)
+    use the same crimson/rose accent as its wireframe;
   - **audio engine**: polyphonic voices (up to 24 notes, each with up to 16 detuned unison
     oscillators spread in stereo), per-voice VCA ADSR envelope (Attack -> Decay -> Sustain ->
     Release from the current level when the key is released, with Digital/Analog modes), velocity
