@@ -114,9 +114,11 @@ in a CLAP DAW (REAPER, Bitwig, etc.).
       clamped to the driver's supported range, for example 480 for the Steinberg built-in ASIO
       driver or 960 for the Generic Low Latency ASIO driver);
     - the **MIDI inputs** and **MIDI outputs** ports (Windows winmm and Linux ALSA ports through
-      midir), shown as checkboxes: **several devices can be enabled at once**. All enabled inputs
-      are merged live into the same MIDI stream/control-change state, and outgoing MIDI is sent to
-      every enabled output. Older single-device settings files are migrated automatically.
+      midir), chosen from compact dropdown lists like the output device; each list contains
+      checkboxes so **several devices can be enabled at once** (the popup stays open while toggling
+      them). All enabled inputs are merged live into the same MIDI stream/control-change state, and
+      outgoing MIDI is sent to every enabled output. Older single-device settings files are migrated
+      automatically.
     Changes are applied with **Apply** without restarting the application (the audio stream is
     rebuilt after the plugin has been reinitialized for the new sample rate); **Refresh devices**
     re-enumerates output and MIDI devices and **Defaults** restores the default configuration. If
@@ -159,8 +161,9 @@ in a CLAP DAW (REAPER, Bitwig, etc.).
 
 ## Interface
 
-- **Macro strip**: blue `Matrix`/`Matrice` button and yellow `Learn`/`Apprendre` button on the
-  left, `Add a macro`/`Ajouter une macro`, red `Panic MIDI` and
+- **Macro strip**: blue `Matrix`/`Matrice`, yellow `Learn`/`Apprendre` and green
+  `Learn MIDI CC`/`Apprendre MIDI CC` buttons on the left,
+  `Add a macro`/`Ajouter une macro`, red `Panic MIDI` and
   `Capture Thumbnail`/`Capture Miniature` buttons on the right, with a margin at the edges; macro
   buttons (Macro 1, Macro 2…) are centered in the available width and scroll horizontally if
   needed. The button strip automatically switches to a compact size when the center column is
@@ -298,6 +301,12 @@ in a CLAP DAW (REAPER, Bitwig, etc.).
   interface): all automatable parameters exposed by the plugin are recognized, not just the first
   32. Learn mode is one-shot: after a successful assignment it switches itself off automatically,
   while keeping the last armed source for the next Learn activation.
+- **Learn MIDI CC** (green button next to `Learn`, also in the Matrix toolbar) creates an assignment
+  from the **last MIDI CC touched** (the one shown in the footer) to the next parameter touched or
+  clicked in the parameter browser — including a parameter from the `Recent Touched` list. Like
+  Learn it is one-shot: the green button switches itself off as soon as the `Recent Touched`
+  parameter is assigned. If no CC has been received yet, it asks to touch a MIDI CC first. The two
+  Learn modes are mutually exclusive.
 - A **parameter browser** on the right (collapsible to a narrow bar, adjustable width) lists the
   automatable parameters exposed by the **node selected in the graph** (click a node in the canvas
   to change the list; MIDI CC, hidden, read-only, bypass or non-automatable parameters are

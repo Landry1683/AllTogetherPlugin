@@ -219,6 +219,7 @@ const MIN_CENTER_WIDTH: f32 = 360.0;
 const MACRO_ADD_BUTTON_ID: &str = "together_macro_add";
 const MACRO_MATRIX_BUTTON_ID: &str = "together_macro_matrix_button";
 const MACRO_LEARN_BUTTON_ID: &str = "together_macro_learn_button";
+const MACRO_LEARN_MIDI_CC_BUTTON_ID: &str = "together_macro_learn_midi_cc_button";
 const MACRO_CAPTURE_BUTTON_ID: &str = "together_macro_capture_button";
 const MACRO_PANIC_BUTTON_ID: &str = "together_macro_panic_button";
 /// Red fill of the "Panic MIDI" button in the macro strip (hover uses a brighter variant).
@@ -658,6 +659,9 @@ pub struct UiState {
     /// Last target sent to the loader while learn mode is armed (avoids duplicate commands while
     /// the loader rebuild is in flight).
     learn_last_sent: Option<(MacroId, NodeId, ParamId)>,
+    /// Green "Learn MIDI CC" mode: the next parameter touch assigns the last touched MIDI CC.
+    learn_midi_cc_mode: bool,
+    learn_midi_cc_last_sent: Option<(MacroId, NodeId, ParamId)>,
     /// Signature of the macro pool layout (ids and pool slots) at the last graph generation, used
     /// to resynchronize the DAW macro parameters after reorders/restores.
     macro_pool_signature: Vec<(MacroId, Option<usize>)>,
@@ -831,6 +835,8 @@ impl Default for UiState {
             learn_macro: None,
             learn_status: None,
             learn_last_sent: None,
+            learn_midi_cc_mode: false,
+            learn_midi_cc_last_sent: None,
             macro_pool_signature: Vec::new(),
             hosted_edit_log: Arc::new(HostedEditLog::new()),
             show_param_browser: true,
@@ -5313,14 +5319,7 @@ fn commit_module_parameter_edit(
     }
     shared.request_set_module_parameter(node_id, id, value);
     record_touched_parameter(state, node_id, id);
-    if state.learn_mode {
-        if let Some(source_id) = state
-            .learn_macro
-            .filter(|source| find_source_view(graph, *source).is_some())
-        {
-            learn_assignment(state, shared, graph, source_id, node_id, id);
-        }
-    }
+    learn_touch_parameter(state, shared, graph, node_id, id);
 }
 
 /// Whether a module parameter can be edited as a typed numeric value.
@@ -8398,14 +8397,7 @@ fn draw_module_controls(
             }
             shared.request_set_module_parameter(node.id, *id, value);
             record_touched_parameter(state, node.id, *id);
-            if state.learn_mode {
-                if let Some(source_id) = state
-                    .learn_macro
-                    .filter(|source| find_source_view(graph, *source).is_some())
-                {
-                    learn_assignment(state, shared, graph, source_id, node.id, *id);
-                }
-            }
+            learn_touch_parameter(state, shared, graph, node.id, *id);
         }
         let title = module_parameter_descriptor(kind, *id)
             .map(|descriptor| descriptor.title())
@@ -8492,14 +8484,7 @@ fn draw_module_controls(
             }
             shared.request_set_module_parameter(node.id, *id, value);
             record_touched_parameter(state, node.id, *id);
-            if state.learn_mode {
-                if let Some(source_id) = state
-                    .learn_macro
-                    .filter(|source| find_source_view(graph, *source).is_some())
-                {
-                    learn_assignment(state, shared, graph, source_id, node.id, *id);
-                }
-            }
+            learn_touch_parameter(state, shared, graph, node.id, *id);
             continue;
         }
         let text = descriptor.display(current);
@@ -8531,14 +8516,7 @@ fn draw_module_controls(
             }
             shared.request_set_module_parameter(node.id, *id, value);
             record_touched_parameter(state, node.id, *id);
-            if state.learn_mode {
-                if let Some(source_id) = state
-                    .learn_macro
-                    .filter(|source| find_source_view(graph, *source).is_some())
-                {
-                    learn_assignment(state, shared, graph, source_id, node.id, *id);
-                }
-            }
+            learn_touch_parameter(state, shared, graph, node.id, *id);
         }
         let tooltip = format!(
             "{}{}",
@@ -11436,6 +11414,94 @@ fn is_last_touched(state: &UiState, node_id: NodeId, parameter: ParamId) -> bool
     state.recent_touched.first() == Some(&(node_id, parameter))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LearnKind {
+    /// Standard Learn: source is the armed macro/modulator (`learn_macro`).
+    Source,
+    /// MIDI CC Learn: source is the last touched MIDI CC.
+    MidiCc,
+}
+
+/// Message shown while the green Learn MIDI CC button is armed.
+fn learn_midi_cc_armed_message(graph: Option<&GraphInfo>) -> String {
+    if let Some(cc) = graph.and_then(|graph| graph.midi_cc.last_touched()) {
+        tr_fmt!(
+            "Learn MIDI CC (CC {}): click a parameter",
+            "Apprentissage MIDI CC (CC {}) : cliquez un paramètre",
+            cc.controller
+        )
+    } else {
+        tr(
+            "Learn MIDI CC: touch a MIDI CC then click a parameter",
+            "Apprentissage MIDI CC : touchez un MIDI CC puis cliquez un paramètre",
+        )
+        .to_string()
+    }
+}
+
+fn learn_source_assignment(
+    state: &mut UiState,
+    shared: &Arc<SlotShared>,
+    graph: &GraphInfo,
+    source_id: MacroId,
+    node_id: NodeId,
+    parameter: ParamId,
+    kind: LearnKind,
+) {
+    let Some(source) = find_source_view(graph, source_id) else {
+        return;
+    };
+    let Some((node, param)) = find_macro_param(graph, node_id, parameter) else {
+        return;
+    };
+    let label = format!("{} → {} / {}", source.name, node.name, param.title);
+    if graph.macro_assignments.iter().any(|assignment| {
+        assignment.macro_id == source_id
+            && assignment.node == node_id
+            && assignment.parameter == parameter
+    }) {
+        state.learn_status = Some((tr("Already assigned: ", "Déjà assigné : ").to_string() + &label, Instant::now()));
+        return;
+    }
+    let count = macro_assignment_count(graph, source_id);
+    if count >= MAX_ASSIGNMENTS_PER_MACRO {
+        state.learn_status = Some((
+            tr_fmt!(
+                "\"{}\" is full ({MAX_ASSIGNMENTS_PER_MACRO} assignments maximum) — choose another source.", "« {} » est pleine ({MAX_ASSIGNMENTS_PER_MACRO} assignations maximum) — choisissez une autre source.",
+                source.name
+            ),
+            Instant::now(),
+        ));
+        return;
+    }
+    let target = (source_id, node_id, parameter);
+    let last_sent = match kind {
+        LearnKind::Source => state.learn_last_sent,
+        LearnKind::MidiCc => state.learn_midi_cc_last_sent,
+    };
+    if last_sent == Some(target) {
+        return;
+    }
+    match kind {
+        LearnKind::Source => state.learn_last_sent = Some(target),
+        LearnKind::MidiCc => state.learn_midi_cc_last_sent = Some(target),
+    }
+    shared.request_add_macro_assignment(source_id, node_id, parameter);
+    // Both learn modes are one-shot: a successful assignment immediately disarms the button. The
+    // armed macro/modulator is kept so re-enabling Learn later reuses the same source.
+    match kind {
+        LearnKind::Source => {
+            state.learn_mode = false;
+            state.learn_last_sent = None;
+        }
+        LearnKind::MidiCc => {
+            state.learn_midi_cc_mode = false;
+            state.learn_midi_cc_last_sent = None;
+        }
+    }
+    state.learn_status = Some((tr("Learned: ", "Appris : ").to_string() + &label, Instant::now()));
+}
+
 /// Creates an assignment from learn mode when a parameter of a hosted plugin is touched.
 /// Sends the loader command at most once per target while the rebuild is in flight.
 fn learn_assignment(
@@ -11449,43 +11515,71 @@ fn learn_assignment(
     if !state.learn_mode {
         return;
     }
-    let Some(source) = find_source_view(graph, macro_id) else {
-        return;
-    };
-    let Some((node, param)) = find_macro_param(graph, node_id, parameter) else {
-        return;
-    };
-    let label = format!("{} → {} / {}", source.name, node.name, param.title);
-    if graph.macro_assignments.iter().any(|assignment| {
-        assignment.macro_id == macro_id
-            && assignment.node == node_id
-            && assignment.parameter == parameter
-    }) {
-        state.learn_status = Some((tr("Already assigned: ", "Déjà assigné : ").to_string() + &label, Instant::now()));
+    learn_source_assignment(
+        state,
+        shared,
+        graph,
+        macro_id,
+        node_id,
+        parameter,
+        LearnKind::Source,
+    );
+}
+
+/// Creates an assignment from the green Learn MIDI CC mode: the touched parameter is assigned to
+/// the last MIDI CC received from the DAW (shown in the footer). One-shot like Learn.
+fn learn_midi_cc_assignment(
+    state: &mut UiState,
+    shared: &Arc<SlotShared>,
+    graph: &GraphInfo,
+    node_id: NodeId,
+    parameter: ParamId,
+) {
+    if !state.learn_midi_cc_mode {
         return;
     }
-    let count = macro_assignment_count(graph, macro_id);
-    if count >= MAX_ASSIGNMENTS_PER_MACRO {
+    let Some(cc) = graph.midi_cc.last_touched() else {
         state.learn_status = Some((
-            tr_fmt!(
-                "\"{}\" is full ({MAX_ASSIGNMENTS_PER_MACRO} assignments maximum) — choose another source.", "« {} » est pleine ({MAX_ASSIGNMENTS_PER_MACRO} assignations maximum) — choisissez une autre source.",
-                source.name
-            ),
+            tr(
+                "Learn MIDI CC: touch a MIDI CC first",
+                "Apprentissage MIDI CC : touchez d'abord un MIDI CC",
+            )
+            .to_string(),
             Instant::now(),
         ));
         return;
+    };
+    let source_id = midi_cc_source_id(cc.controller);
+    learn_source_assignment(
+        state,
+        shared,
+        graph,
+        source_id,
+        node_id,
+        parameter,
+        LearnKind::MidiCc,
+    );
+}
+
+/// Routes a parameter touch to whichever learn mode is armed (standard Learn or Learn MIDI CC).
+fn learn_touch_parameter(
+    state: &mut UiState,
+    shared: &Arc<SlotShared>,
+    graph: &GraphInfo,
+    node_id: NodeId,
+    parameter: ParamId,
+) {
+    if state.learn_mode {
+        if let Some(source_id) = state
+            .learn_macro
+            .filter(|source| find_source_view(graph, *source).is_some())
+        {
+            learn_assignment(state, shared, graph, source_id, node_id, parameter);
+        }
     }
-    let target = (macro_id, node_id, parameter);
-    if state.learn_last_sent == Some(target) {
-        return;
+    if state.learn_midi_cc_mode {
+        learn_midi_cc_assignment(state, shared, graph, node_id, parameter);
     }
-    state.learn_last_sent = Some(target);
-    shared.request_add_macro_assignment(macro_id, node_id, parameter);
-    // Learn is one-shot: a successful assignment immediately disarms the mode. The armed source
-    // is kept so re-enabling Learn later reuses the same macro/modulator.
-    state.learn_mode = false;
-    state.learn_last_sent = None;
-    state.learn_status = Some((tr("Learned: ", "Appris : ").to_string() + &label, Instant::now()));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -11653,9 +11747,17 @@ fn browser_learn_assign(
     node_id: NodeId,
     param_id: ParamId,
 ) {
+    if state.learn_midi_cc_mode {
+        learn_midi_cc_assignment(state, shared, graph, node_id, param_id);
+        return;
+    }
     if !state.learn_mode {
         state.learn_status = Some((
-            tr("Enable Learn then click a macro to assign this parameter.", "Activez L puis cliquez une macro pour assigner ce paramètre.").to_string(),
+            tr(
+                "Enable Learn (or Learn MIDI CC) then click a parameter to assign it.",
+                "Activez Apprendre (ou Apprendre MIDI CC) puis cliquez un paramètre pour l'assigner.",
+            )
+            .to_string(),
             Instant::now(),
         ));
         return;
@@ -11818,6 +11920,13 @@ fn draw_param_browser_panel(
                 .color(TEXT_DIM),
         );
     });
+    if state.learn_midi_cc_mode {
+        panel.label(
+            egui::RichText::new(learn_midi_cc_armed_message(Some(graph)))
+                .small()
+                .color(MIDI_CC_COLOR),
+        );
+    }
     if state.learn_mode {
         let sources = modulation_sources(graph);
         let armed_view = state.learn_macro.and_then(|id| find_source_view(graph, id));
@@ -12101,12 +12210,19 @@ fn draw_param_browser_panel(
                                 painter.circle_filled(center, 4.0, definition.color);
                             }
                         }
-                        let active = state.learn_mode && state.learn_macro.is_some();
+                        let midi_cc_learn_active = state.learn_midi_cc_mode;
+                        let active = (state.learn_mode && state.learn_macro.is_some())
+                            || midi_cc_learn_active;
+                        let active_color = if midi_cc_learn_active {
+                            MIDI_CC_COLOR
+                        } else {
+                            ACCENT
+                        };
                         let add_fill = if active {
                             if add_response.hovered() {
-                                ACCENT
+                                active_color
                             } else {
-                                ACCENT_SOFT
+                                brighten_color(active_color, 28)
                             }
                         } else if add_response.hovered() {
                             CARD_HOVER
@@ -12129,7 +12245,7 @@ fn draw_param_browser_panel(
                             browser_learn_assign(state, shared, graph, node.id, param.id);
                         }
                         if row_response.clicked() {
-                            if state.learn_mode {
+                            if state.learn_mode || state.learn_midi_cc_mode {
                                 browser_learn_assign(state, shared, graph, node.id, param.id);
                             } else {
                                 state.param_browser_selected = Some((node.id, param.id));
@@ -12156,7 +12272,12 @@ fn draw_param_browser_panel(
                             ));
                         }
                         row_response.on_hover_text(tooltip);
-                        add_response.on_hover_text(if active {
+                        add_response.on_hover_text(if midi_cc_learn_active {
+                            tr(
+                                "Assign this parameter to the last touched MIDI CC",
+                                "Assigner ce paramètre au dernier MIDI CC touché",
+                            )
+                        } else if active {
                             tr("Assign this parameter to the armed macro", "Assigner ce paramètre à la macro armée")
                         } else {
                             tr("Enable Learn, click a macro, then click + to assign", "Activez L, cliquez une macro, puis cliquez + pour assigner")
@@ -12200,18 +12321,21 @@ fn draw_macro_strip(
         .map(|graph| graph.macros.clone())
         .unwrap_or_default();
 
-    // Control row: Matrix (blue) and Learn (yellow) on the left; Add a macro, Panic MIDI (red)
-    // and Capture Thumbnail on the right, with edge padding so nothing sticks to the strip
-    // borders. A compact font/padding variant kicks in when the center column is narrow.
+    // Control row: Matrix (blue), Learn (yellow) and Learn MIDI CC (green) on the left; Add a
+    // macro, Panic MIDI (red) and Capture Thumbnail on the right, with edge padding so nothing
+    // sticks to the strip borders. A compact font/padding variant kicks in when the center
+    // column is narrow.
     let gap = 5.0;
     let matrix_label = tr("Matrix", "Matrice");
     let learn_label = tr("Learn", "Apprendre");
+    let learn_midi_cc_label = tr("Learn MIDI CC", "Apprendre MIDI CC");
     let add_label = tr("Add a macro", "Ajouter une macro");
     let panic_label = tr("Panic MIDI", "Panic MIDI");
     let capture_label = tr("Capture Thumbnail", "Capture Miniature");
     let labels = [
         matrix_label,
         learn_label,
+        learn_midi_cc_label,
         add_label,
         panic_label,
         capture_label,
@@ -12245,10 +12369,12 @@ fn draw_macro_strip(
     };
     let matrix_width = button_style.width(ui, matrix_label);
     let learn_width = button_style.width(ui, learn_label);
+    let learn_midi_cc_width = button_style.width(ui, learn_midi_cc_label);
     let add_width = button_style.width(ui, add_label);
     let panic_width = button_style.width(ui, panic_label);
     let capture_width = button_style.width(ui, capture_label);
-    let left_controls_width = matrix_width + gap + learn_width;
+    let left_controls_width =
+        matrix_width + gap + learn_width + gap + learn_midi_cc_width;
     let right_controls_width = add_width + gap + panic_width + gap + capture_width;
     let left_controls_rect = Rect::from_min_max(
         controls_rect.min,
@@ -12309,6 +12435,8 @@ fn draw_macro_strip(
         state.learn_mode = !state.learn_mode;
         state.learn_last_sent = None;
         if state.learn_mode {
+            state.learn_midi_cc_mode = false;
+            state.learn_midi_cc_last_sent = None;
             let still_exists = state.learn_macro.is_some_and(|id| {
                 status
                     .graph
@@ -12326,7 +12454,37 @@ fn draw_macro_strip(
                 tr("Learn: click a macro then touch a parameter", "Apprentissage : cliquez une macro puis touchez un paramètre").to_string(),
                 Instant::now(),
             ));
-        } else {
+        } else if !state.learn_midi_cc_mode {
+            state.learn_status = None;
+        }
+    }
+    let learn_midi_cc_active = state.learn_midi_cc_mode;
+    if macro_text_button(
+        &mut left_controls_ui,
+        MACRO_LEARN_MIDI_CC_BUTTON_ID,
+        learn_midi_cc_label,
+        &button_style,
+        MIDI_CC_COLOR,
+        brighten_color(MIDI_CC_COLOR, 28),
+        VOID_BG,
+        learn_midi_cc_active,
+        tr(
+            "Learn MIDI CC: touch a MIDI CC then click a parameter to assign it",
+            "Apprendre MIDI CC : touchez un MIDI CC puis cliquez un paramètre pour l'assigner",
+        ),
+    )
+    .clicked()
+    {
+        state.learn_midi_cc_mode = !state.learn_midi_cc_mode;
+        state.learn_midi_cc_last_sent = None;
+        if state.learn_midi_cc_mode {
+            state.learn_mode = false;
+            state.learn_last_sent = None;
+            state.learn_status = Some((
+                learn_midi_cc_armed_message(status.graph.as_ref()),
+                Instant::now(),
+            ));
+        } else if !state.learn_mode {
             state.learn_status = None;
         }
     }
@@ -12814,6 +12972,7 @@ enum MacroMatrixAction {
     Update(MacroAssignment),
     Remove(MacroAssignmentId),
     ToggleLearn,
+    ToggleLearnMidiCc,
 }
 
 /// Picks the `(MIDI CC source, target node, UNSET_TARGET_PARAMETER)` for the matrix
@@ -13050,6 +13209,25 @@ fn draw_macro_matrix(
         .clicked()
         {
             actions.push(MacroMatrixAction::ToggleLearn);
+        }
+        let learn_midi_cc_active = state.learn_midi_cc_mode;
+        if macro_text_button(
+            ui,
+            "together_macro_matrix_learn_midi_cc",
+            tr("Learn MIDI CC", "Apprendre MIDI CC"),
+            &button_style,
+            MIDI_CC_COLOR,
+            brighten_color(MIDI_CC_COLOR, 28),
+            VOID_BG,
+            learn_midi_cc_active,
+            tr(
+                "Touch a MIDI CC then click a parameter to assign it",
+                "Touchez un MIDI CC puis cliquez un paramètre pour l'assigner",
+            ),
+        )
+        .clicked()
+        {
+            actions.push(MacroMatrixAction::ToggleLearnMidiCc);
         }
     });
     matrix_ui.separator();
@@ -13451,6 +13629,8 @@ fn draw_macro_matrix(
                 state.learn_mode = !state.learn_mode;
                 state.learn_last_sent = None;
                 if state.learn_mode {
+                    state.learn_midi_cc_mode = false;
+                    state.learn_midi_cc_last_sent = None;
                     let still_exists = state
                         .learn_macro
                         .is_some_and(|id| find_source_view(graph, id).is_some());
@@ -13461,7 +13641,21 @@ fn draw_macro_matrix(
                         tr("Learn: click a macro then touch a parameter", "Apprentissage : cliquez une macro puis touchez un paramètre").to_string(),
                         Instant::now(),
                     ));
-                } else {
+                } else if !state.learn_midi_cc_mode {
+                    state.learn_status = None;
+                }
+            }
+            MacroMatrixAction::ToggleLearnMidiCc => {
+                state.learn_midi_cc_mode = !state.learn_midi_cc_mode;
+                state.learn_midi_cc_last_sent = None;
+                if state.learn_midi_cc_mode {
+                    state.learn_mode = false;
+                    state.learn_last_sent = None;
+                    state.learn_status = Some((
+                        learn_midi_cc_armed_message(Some(graph)),
+                        Instant::now(),
+                    ));
+                } else if !state.learn_mode {
                     state.learn_status = None;
                 }
             }
@@ -15851,77 +16045,109 @@ fn draw_standalone_audio_settings(ui: &mut Ui, state: &mut UiState) {
         );
     });
 
-    // MIDI ports: every checked input/output device is opened simultaneously.
-    ui.horizontal_wrapped(|ui| {
+    // MIDI ports: compact dropdowns like the output device, with checkboxes inside so several
+    // input/output devices can be enabled and opened simultaneously.
+    ui.horizontal(|ui| {
         ui.label(tr("MIDI inputs", "Entrées MIDI"));
-        if snapshot.midi_inputs.is_empty() && draft.midi_inputs.is_empty() {
-            ui.label(
-                egui::RichText::new(tr("None detected", "Aucune détectée"))
-                    .small()
-                    .color(TEXT_DIM),
-            );
-        }
-        for name in &snapshot.midi_inputs {
-            let mut selected = draft.midi_inputs.contains(name);
-            if ui.checkbox(&mut selected, name).changed() {
-                if selected {
-                    draft.midi_inputs.push(name.clone());
-                } else {
-                    draft.midi_inputs.retain(|entry| entry != name);
+        let none_label = tr("None", "Aucune");
+        let selected_text = match draft.midi_inputs.len() {
+            0 => none_label.to_string(),
+            1 => draft.midi_inputs[0].clone(),
+            count => tr_fmt!("{} selected", "{} sélectionnés", count),
+        };
+        egui::ComboBox::from_id_salt("standalone_midi_inputs")
+            .width(240.0)
+            .selected_text(selected_text)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show_ui(ui, |ui| {
+                if snapshot.midi_inputs.is_empty() {
+                    ui.label(
+                        egui::RichText::new(tr(
+                            "No MIDI input detected",
+                            "Aucune entrée MIDI détectée",
+                        ))
+                        .small()
+                        .color(TEXT_DIM),
+                    );
                 }
-                draft.midi_inputs =
-                    standalone_control::normalize_port_list(std::mem::take(&mut draft.midi_inputs));
-            }
-        }
-        let unavailable: Vec<String> = draft
-            .midi_inputs
-            .iter()
-            .filter(|name| !snapshot.midi_inputs.contains(name))
-            .cloned()
-            .collect();
-        for name in unavailable {
-            let mut selected = true;
-            let label = tr_fmt!("{} (unavailable)", "{} (indisponible)", name);
-            if ui.checkbox(&mut selected, label).changed() {
-                draft.midi_inputs.retain(|entry| entry != &name);
-            }
-        }
+                for name in &snapshot.midi_inputs {
+                    let mut selected = draft.midi_inputs.contains(name);
+                    if ui.checkbox(&mut selected, name).changed() {
+                        if selected {
+                            draft.midi_inputs.push(name.clone());
+                        } else {
+                            draft.midi_inputs.retain(|entry| entry != name);
+                        }
+                        draft.midi_inputs = standalone_control::normalize_port_list(
+                            std::mem::take(&mut draft.midi_inputs),
+                        );
+                    }
+                }
+                let unavailable: Vec<String> = draft
+                    .midi_inputs
+                    .iter()
+                    .filter(|name| !snapshot.midi_inputs.contains(name))
+                    .cloned()
+                    .collect();
+                for name in unavailable {
+                    let mut selected = true;
+                    let label = tr_fmt!("{} (unavailable)", "{} (indisponible)", name);
+                    if ui.checkbox(&mut selected, label).changed() {
+                        draft.midi_inputs.retain(|entry| entry != &name);
+                    }
+                }
+            });
     });
-    ui.horizontal_wrapped(|ui| {
+    ui.horizontal(|ui| {
         ui.label(tr("MIDI outputs", "Sorties MIDI"));
-        if snapshot.midi_outputs.is_empty() && draft.midi_outputs.is_empty() {
-            ui.label(
-                egui::RichText::new(tr("None detected", "Aucune détectée"))
-                    .small()
-                    .color(TEXT_DIM),
-            );
-        }
-        for name in &snapshot.midi_outputs {
-            let mut selected = draft.midi_outputs.contains(name);
-            if ui.checkbox(&mut selected, name).changed() {
-                if selected {
-                    draft.midi_outputs.push(name.clone());
-                } else {
-                    draft.midi_outputs.retain(|entry| entry != name);
+        let none_label = tr("None", "Aucune");
+        let selected_text = match draft.midi_outputs.len() {
+            0 => none_label.to_string(),
+            1 => draft.midi_outputs[0].clone(),
+            count => tr_fmt!("{} selected", "{} sélectionnés", count),
+        };
+        egui::ComboBox::from_id_salt("standalone_midi_outputs")
+            .width(240.0)
+            .selected_text(selected_text)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show_ui(ui, |ui| {
+                if snapshot.midi_outputs.is_empty() {
+                    ui.label(
+                        egui::RichText::new(tr(
+                            "No MIDI output detected",
+                            "Aucune sortie MIDI détectée",
+                        ))
+                        .small()
+                        .color(TEXT_DIM),
+                    );
                 }
-                draft.midi_outputs = standalone_control::normalize_port_list(std::mem::take(
-                    &mut draft.midi_outputs,
-                ));
-            }
-        }
-        let unavailable: Vec<String> = draft
-            .midi_outputs
-            .iter()
-            .filter(|name| !snapshot.midi_outputs.contains(name))
-            .cloned()
-            .collect();
-        for name in unavailable {
-            let mut selected = true;
-            let label = tr_fmt!("{} (unavailable)", "{} (indisponible)", name);
-            if ui.checkbox(&mut selected, label).changed() {
-                draft.midi_outputs.retain(|entry| entry != &name);
-            }
-        }
+                for name in &snapshot.midi_outputs {
+                    let mut selected = draft.midi_outputs.contains(name);
+                    if ui.checkbox(&mut selected, name).changed() {
+                        if selected {
+                            draft.midi_outputs.push(name.clone());
+                        } else {
+                            draft.midi_outputs.retain(|entry| entry != name);
+                        }
+                        draft.midi_outputs = standalone_control::normalize_port_list(
+                            std::mem::take(&mut draft.midi_outputs),
+                        );
+                    }
+                }
+                let unavailable: Vec<String> = draft
+                    .midi_outputs
+                    .iter()
+                    .filter(|name| !snapshot.midi_outputs.contains(name))
+                    .cloned()
+                    .collect();
+                for name in unavailable {
+                    let mut selected = true;
+                    let label = tr_fmt!("{} (unavailable)", "{} (indisponible)", name);
+                    if ui.checkbox(&mut selected, label).changed() {
+                        draft.midi_outputs.retain(|entry| entry != &name);
+                    }
+                }
+            });
     });
 
     // Apply / refresh / defaults.
@@ -17217,12 +17443,10 @@ pub fn ui_update(
                 record_touched_parameter(state, node_id, parameter);
             }
         }
-        if state.learn_mode {
-            if let Some(macro_id) = state.learn_macro {
-                for &(node_id, parameter) in &hosted_edits {
-                    if find_macro_param(graph, node_id, parameter).is_some() {
-                        learn_assignment(state, shared, graph, macro_id, node_id, parameter);
-                    }
+        if state.learn_mode || state.learn_midi_cc_mode {
+            for &(node_id, parameter) in &hosted_edits {
+                if find_macro_param(graph, node_id, parameter).is_some() {
+                    learn_touch_parameter(state, shared, graph, node_id, parameter);
                 }
             }
         }
@@ -21927,6 +22151,107 @@ mod tests {
     }
 
     #[test]
+    fn learn_midi_cc_button_assigns_recent_touched_parameter_and_disarms() {
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        shared.request_add_module_at(ModuleKind::Utility, Some((320.0, 200.0)));
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.kind == NodeKind::Module)
+        });
+        let module_node = graph
+            .nodes
+            .iter()
+            .find(|node| node.kind == NodeKind::Module)
+            .expect("Utility module")
+            .clone();
+        let module_param = module_node
+            .parameters
+            .first()
+            .expect("module parameter")
+            .id;
+        // The last MIDI CC touched is the modulation wheel (CC 1) or CC 74 chosen below.
+        graph.midi_cc.store_event(0, 74, 100);
+        let params = test_ui_params(&slot, &host);
+        let pending = Arc::new(PendingHostEdits::new());
+        let ctx = egui::Context::default();
+        let mut state = UiState {
+            // Start with standard Learn active to verify the green button takes over exclusively.
+            learn_mode: true,
+            recent_touched: vec![(module_node.id, module_param)],
+            canvas: CanvasState {
+                selected_node: Some(module_node.id),
+                ..CanvasState::default()
+            },
+            ..UiState::default()
+        };
+        headless_ui_frame(&ctx, &mut state, &shared, &params, &host, &pending, Vec::new(), 0.0);
+        headless_ui_frame(&ctx, &mut state, &shared, &params, &host, &pending, Vec::new(), 0.05);
+        let button_rect = ctx
+            .read_response(Id::new(MACRO_LEARN_MIDI_CC_BUTTON_ID))
+            .expect("green Learn MIDI CC button")
+            .rect;
+        click_at(
+            &ctx,
+            &mut state,
+            &shared,
+            &params,
+            &host,
+            &pending,
+            button_rect.center(),
+            0.10,
+        );
+        assert!(state.learn_midi_cc_mode, "green Learn MIDI CC must arm");
+        assert!(!state.learn_mode, "standard Learn must be disarmed");
+
+        // Clicking a Recent Touched parameter assigns the last touched MIDI CC and disarms.
+        headless_ui_frame(&ctx, &mut state, &shared, &params, &host, &pending, Vec::new(), 0.20);
+        let row_rect = ctx
+            .read_response(Id::new(("together_param_row", module_node.id, module_param)))
+            .expect("Recent Touched parameter row")
+            .rect;
+        click_at(
+            &ctx,
+            &mut state,
+            &shared,
+            &params,
+            &host,
+            &pending,
+            row_rect.center(),
+            0.25,
+        );
+        let expected_source = midi_cc_source_id(74);
+        let graph = wait_for_graph(&shared, |graph| {
+            graph.macro_assignments.iter().any(|assignment| {
+                assignment.macro_id == expected_source
+                    && assignment.node == module_node.id
+                    && assignment.parameter == module_param
+            })
+        });
+        assert!(graph
+            .macro_assignments
+            .iter()
+            .any(|assignment| assignment.macro_id == expected_source
+                && assignment.node == module_node.id
+                && assignment.parameter == module_param));
+        assert!(
+            !state.learn_midi_cc_mode,
+            "Learn MIDI CC must switch off after assigning a Recent Touched parameter"
+        );
+        assert!(state
+            .learn_status
+            .as_ref()
+            .is_some_and(|(message, _)| message.contains("Learned")));
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
     fn recent_touched_parameters_are_first_highlighted_and_track_hosted_edits() {
         let mut state = UiState::default();
         for parameter in 1..=(RECENT_TOUCHED_LIMIT as ParamId + 2) {
@@ -22067,11 +22392,13 @@ mod tests {
         };
         let matrix = rect_of(MACRO_MATRIX_BUTTON_ID);
         let learn = rect_of(MACRO_LEARN_BUTTON_ID);
+        let learn_midi_cc = rect_of(MACRO_LEARN_MIDI_CC_BUTTON_ID);
         let add = rect_of(MACRO_ADD_BUTTON_ID);
         let panic = rect_of(MACRO_PANIC_BUTTON_ID);
         let capture = rect_of(MACRO_CAPTURE_BUTTON_ID);
         assert!(matrix.max.x < learn.min.x);
-        assert!(learn.max.x < add.min.x);
+        assert!(learn.max.x < learn_midi_cc.min.x);
+        assert!(learn_midi_cc.max.x < add.min.x);
         assert!(add.max.x < panic.min.x);
         assert!(panic.max.x < capture.min.x);
         assert!(
@@ -22082,6 +22409,7 @@ mod tests {
         for (name, rect) in [
             ("matrix", matrix),
             ("learn", learn),
+            ("learn_midi_cc", learn_midi_cc),
             ("add", add),
             ("panic", panic),
             ("capture", capture),
@@ -22094,10 +22422,11 @@ mod tests {
         assert!(
             matrix.width() > 30.0
                 && learn.width() > 30.0
+                && learn_midi_cc.width() > 50.0
                 && add.width() > 60.0
                 && panic.width() > 50.0
                 && capture.width() > 60.0,
-            "text buttons should fit their labels: matrix={matrix:?} learn={learn:?} add={add:?} panic={panic:?} capture={capture:?}"
+            "text buttons should fit their labels: matrix={matrix:?} learn={learn:?} learn_midi_cc={learn_midi_cc:?} add={add:?} panic={panic:?} capture={capture:?}"
         );
         // Macro titles are visible under each knob, below the control row.
         let first_name = ctx
@@ -24960,6 +25289,7 @@ mod tests {
         for id in [
             MACRO_MATRIX_BUTTON_ID,
             MACRO_LEARN_BUTTON_ID,
+            MACRO_LEARN_MIDI_CC_BUTTON_ID,
             MACRO_ADD_BUTTON_ID,
             MACRO_PANIC_BUTTON_ID,
             MACRO_CAPTURE_BUTTON_ID,
