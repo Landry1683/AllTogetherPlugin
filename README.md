@@ -463,11 +463,14 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
   CC 1 — modulation wheel — by default).
   Dropping on a new source/node pair creates a draft assignment and opens the same dialog as
   right-clicking a modulation cable, where the target parameter and settings are chosen; rows
-  sharing a source and target node are merged on one cable. **Right-clicking a cable** opens the
-  same fields as the Matrix row (source, target node, target parameter, minimum, maximum, curve,
-  current value, enabled, delete). Source and target node are displayed there but **locked**
-  (change them in the Matrix); the parameter and its settings remain editable, and when several
-  parameters are assigned on that cable a `◀ Page X / N ▶` pager lets you cycle through them.
+  sharing a source and target node are merged on one cable, and **all MIDI CC assignments
+  targeting the same node share its single green MIDI CC cable**. **Right-clicking a cable** opens
+  the same fields as the Matrix row (source, target node, target parameter, minimum, maximum,
+  curve, current value, enabled, delete). Source and target node are displayed there but
+  **locked** (change them in the Matrix); the parameter and its settings remain editable, and when
+  several parameters are assigned on that cable — including several different MIDI CCs assigned
+  to the same node — a `◀ Page X / N ▶` pager lets you cycle through them, showing each page's
+  own source (for example `MIDI CC 74` then `MIDI CC 1`).
 - **Editing module values**:
   - a **single click** on a rotary button, a value or an `Amount`/`Phase`/`Frequency` row opens a
     keyboard input field (the displayed value is selected; `Enter` or a click elsewhere confirms,

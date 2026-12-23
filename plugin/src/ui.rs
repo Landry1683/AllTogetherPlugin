@@ -2714,9 +2714,44 @@ fn modulation_source_anchor(
     Some((anchor, true))
 }
 
-/// Builds the purple modulation cables representing Matrix assignments in the graph. Rows that
-/// share a source and a target node are grouped on one cable; draft rows without a target
-/// parameter and rows whose source/target no longer resolves are omitted.
+/// Canonical graph-cable identity for a Matrix assignment. Every MIDI CC source leaves the same
+/// green connector on the Input node, so all MIDI CC assignments targeting a node share one green
+/// cable (and are paged together when it is right-clicked).
+fn modulation_cable_key(assignment: &MacroAssignment) -> ModulationCableKey {
+    ModulationCableKey {
+        source: if is_midi_cc_source_id(assignment.macro_id) {
+            midi_cc_source_id(MIDI_CC_CONNECTOR_CONTROLLER)
+        } else {
+            assignment.macro_id
+        },
+        node: assignment.node,
+    }
+}
+
+/// Matrix rows edited from the graph cable `key`: macro/modulator cables group rows sharing a
+/// source and target node, while a node's green MIDI CC cable groups every MIDI CC row targeting
+/// that node so its context menu can page through all of them.
+fn modulation_cable_rows(graph: &GraphInfo, key: ModulationCableKey) -> Vec<MacroAssignment> {
+    let midi_cc_cable = is_midi_cc_source_id(key.source);
+    graph
+        .macro_assignments
+        .iter()
+        .filter(|assignment| {
+            assignment.node == key.node
+                && if midi_cc_cable {
+                    is_midi_cc_source_id(assignment.macro_id)
+                } else {
+                    assignment.macro_id == key.source
+                }
+        })
+        .cloned()
+        .collect()
+}
+
+/// Builds the purple/green modulation cables representing Matrix assignments in the graph. Rows
+/// that share a source and a target node are grouped on one cable (all MIDI CC rows targeting a
+/// node share the green Input cable); draft rows without a target parameter and rows whose
+/// source/target no longer resolves are omitted.
 fn build_modulation_cables(
     canvas: &CanvasState,
     graph: &GraphInfo,
@@ -2737,10 +2772,7 @@ fn build_modulation_cables(
         if find_source_view(graph, assignment.macro_id).is_none() {
             continue;
         }
-        let key = ModulationCableKey {
-            source: assignment.macro_id,
-            node: assignment.node,
-        };
+        let key = modulation_cable_key(assignment);
         if !seen.insert(key) {
             continue;
         }
@@ -9460,17 +9492,20 @@ fn show_context_menu(
     // must not be mistaken for an outside click that closes the whole context menu.
     let popup_was_open = ctx.memory(|memory| memory.any_popup_open());
     let modulation_rows: Vec<MacroAssignment> = match menu.target {
-        MenuTarget::ModulationCable(key) => graph
-            .macro_assignments
-            .iter()
-            .filter(|assignment| {
-                assignment.macro_id == key.source && assignment.node == key.node
-            })
-            .cloned()
-            .collect(),
+        MenuTarget::ModulationCable(key) => modulation_cable_rows(graph, key),
         _ => Vec::new(),
     };
     if !modulation_rows.is_empty() {
+        if menu.modulation_new {
+            // Show the freshly created draft row even when other assignments are already grouped
+            // on this cable (for example several MIDI CCs driving the same node).
+            if let Some(index) = modulation_rows
+                .iter()
+                .position(|assignment| assignment.parameter == UNSET_TARGET_PARAMETER)
+            {
+                menu.modulation_page = index;
+            }
+        }
         menu.modulation_new = false;
     }
     if matches!(menu.target, MenuTarget::ModulationCable(_))
@@ -9749,24 +9784,19 @@ fn show_context_menu(
                     }
                     MenuTarget::ModulationCable(key) => {
                         ui.set_min_width(340.0);
-                        let source_view = find_source_view(graph, key.source);
-                        let source_name = source_view
-                            .as_ref()
-                            .map(|source| source.name.clone())
-                            .unwrap_or_else(|| {
-                                tr("Missing source", "Source manquante").to_string()
-                            });
-                        let source_color = source_view
-                            .as_ref()
-                            .map(|source| source.color)
-                            .unwrap_or(ERROR_COLOR);
+                        let midi_cc_cable = is_midi_cc_source_id(key.source);
+                        let (cable_title, cable_color) = if midi_cc_cable {
+                            (tr("MIDI CC cable", "Câble MIDI CC"), MIDI_CC_COLOR)
+                        } else {
+                            (
+                                tr("Modulation cable", "Câble de modulation"),
+                                modulation_connector_color(),
+                            )
+                        };
                         ui.label(
-                            egui::RichText::new(tr(
-                                "Modulation cable",
-                                "Câble de modulation",
-                            ))
-                            .strong()
-                            .color(modulation_connector_color()),
+                            egui::RichText::new(cable_title)
+                                .strong()
+                                .color(cable_color),
                         );
                         let target_node = find_node(graph, key.node);
                         let target_node_name = target_node
@@ -9826,6 +9856,19 @@ fn show_context_menu(
                         let Some(assignment) = modulation_rows.get(page) else {
                             return;
                         };
+                        // The source is resolved per page: a green MIDI CC cable groups rows whose
+                        // controller numbers can differ from page to page.
+                        let source_view = find_source_view(graph, assignment.macro_id);
+                        let source_name = source_view
+                            .as_ref()
+                            .map(|source| source.name.clone())
+                            .unwrap_or_else(|| {
+                                tr("Missing source", "Source manquante").to_string()
+                            });
+                        let source_color = source_view
+                            .as_ref()
+                            .map(|source| source.color)
+                            .unwrap_or(ERROR_COLOR);
                         let mut edited = assignment.clone();
                         let mut changed = false;
                         let mut remove = false;
@@ -20335,7 +20378,14 @@ mod tests {
             &layouts,
         );
         assert_eq!(cables.len(), 1);
-        assert_eq!(cables[0].key.source, cc_source);
+        assert_eq!(
+            cables[0].key,
+            ModulationCableKey {
+                source: midi_cc_source_id(MIDI_CC_CONNECTOR_CONTROLLER),
+                node: 3,
+            },
+            "the green Input cable uses its canonical connector key"
+        );
         assert_eq!(cables[0].from, input_connector_screen);
         let [r, g, b, a] = modulation_cable_color_for_source(cc_source).to_srgba_unmultiplied();
         assert_eq!((r, g, b), (MIDI_CC_COLOR.r(), MIDI_CC_COLOR.g(), MIDI_CC_COLOR.b()));
@@ -20365,6 +20415,154 @@ mod tests {
             ),
             "the green Input connector must be hit-testable as a MIDI CC source"
         );
+        drop(slot);
+    }
+
+    #[test]
+    fn right_clicking_a_midi_cc_cable_pages_through_all_cc_assignments_of_its_node() {
+        let host_params = Arc::new(HostParamState::new());
+        let slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        let shared = Arc::clone(slot.shared());
+        let mut graph = graph_with_parameters(
+            |node| {
+                if node == 3 {
+                    vec![param_info(10, "Cutoff"), param_info(11, "Resonance")]
+                } else {
+                    Vec::new()
+                }
+            },
+            &[("Synth", 3)],
+            Vec::new(),
+            vec![
+                MacroAssignment {
+                    id: 1,
+                    macro_id: midi_cc_source_id(74),
+                    node: 3,
+                    parameter: 10,
+                    min: 0.0,
+                    max: 1.0,
+                    curve: MacroCurve::Linear,
+                    enabled: true,
+                },
+                MacroAssignment {
+                    id: 2,
+                    macro_id: midi_cc_source_id(1),
+                    node: 3,
+                    parameter: 11,
+                    min: 0.0,
+                    max: 1.0,
+                    curve: MacroCurve::Linear,
+                    enabled: true,
+                },
+            ],
+        );
+        let mut input_node = graph.nodes[0].clone();
+        input_node.id = 1;
+        input_node.name = "Input".to_string();
+        input_node.kind = NodeKind::Input;
+        input_node.audio_inputs = Vec::new();
+        input_node.audio_outputs = vec![2];
+        input_node.midi_inputs = 0;
+        input_node.midi_outputs = 1;
+        input_node.parameters = Arc::new(Vec::new());
+        input_node.position = (40.0, 100.0);
+        graph.nodes.insert(0, input_node);
+        if let Some(synth) = graph.nodes.iter_mut().find(|node| node.id == 3) {
+            synth.position = (460.0, 120.0);
+        }
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let run = |state: &mut UiState, events: Vec<egui::Event>, time: f64| {
+            headless_canvas_frame_with_input(
+                &ctx,
+                state,
+                &shared,
+                &status,
+                events,
+                Some(time),
+                Modifiers::NONE,
+            )
+        };
+        let _ = run(&mut state, Vec::new(), 0.0);
+        let geometry = state.canvas_geometry.expect("canvas geometry");
+        let graph = status.graph.as_ref().expect("graph");
+        let layouts = build_layouts(&state.canvas, graph);
+        let cables = build_modulation_cables(
+            &state.canvas,
+            graph,
+            geometry.rect,
+            geometry.origin,
+            geometry.view,
+            &layouts,
+        );
+        assert_eq!(
+            cables.len(),
+            1,
+            "both MIDI CC assignments targeting the same node must share one green cable"
+        );
+        let cable = cables[0];
+        assert!(is_midi_cc_source_id(cable.key.source));
+        assert_eq!(cable.key.node, 3);
+        let midpoint = cubic_bezier(cable.from, cable.c1, cable.c2, cable.to, 0.5);
+        let _ = run(
+            &mut state,
+            vec![
+                egui::Event::PointerMoved(midpoint),
+                pointer_button_event(midpoint, PointerButton::Secondary, true),
+            ],
+            0.1,
+        );
+        let _ = run(
+            &mut state,
+            vec![pointer_button_event(
+                midpoint,
+                PointerButton::Secondary,
+                false,
+            )],
+            0.15,
+        );
+        assert!(matches!(
+            state.canvas.menu.map(|menu| menu.target),
+            Some(MenuTarget::ModulationCable(key)) if key == cable.key
+        ));
+        let page_one = run(&mut state, Vec::new(), 0.2);
+        assert!(rendered_text_center(&page_one, "MIDI CC cable").is_some());
+        assert!(rendered_text_center(&page_one, "Page 1 / 2").is_some());
+        assert!(rendered_text_center(&page_one, "MIDI CC 74").is_some());
+        assert!(rendered_text_center(&page_one, "Cutoff").is_some());
+        assert!(rendered_text_center(&page_one, "MIDI CC 1").is_none());
+
+        let next = rendered_text_center(&page_one, "▶")
+            .expect("multiple MIDI CC assignments on one node expose a next-page button");
+        let _ = run(
+            &mut state,
+            vec![
+                egui::Event::PointerMoved(next),
+                pointer_button_event(next, PointerButton::Primary, true),
+            ],
+            0.25,
+        );
+        let _ = run(
+            &mut state,
+            vec![pointer_button_event(next, PointerButton::Primary, false)],
+            0.3,
+        );
+        assert_eq!(
+            state.canvas.menu.map(|menu| menu.modulation_page),
+            Some(1)
+        );
+        let page_two = run(&mut state, Vec::new(), 0.35);
+        assert!(rendered_text_center(&page_two, "Page 2 / 2").is_some());
+        assert!(rendered_text_center(&page_two, "MIDI CC 1").is_some());
+        assert!(rendered_text_center(&page_two, "Resonance").is_some());
+        assert!(rendered_text_center(&page_two, "Cutoff").is_none());
         drop(slot);
     }
 
