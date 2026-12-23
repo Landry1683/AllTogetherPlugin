@@ -19,8 +19,9 @@ main-plugin = []
 fx-plugin = []
 
 [dependencies]
-# The `vst3` feature of nih-plug pulls in the GPLv3 `vst3-sys` bindings.
-nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683", features = ["assert_process_allocs"] }
+# The `vst3` feature of nih-plug pulls in the GPLv3 `vst3-sys` bindings. Local vendored copy
+# (ISC) whose standalone backend is extended for runtime audio/MIDI settings (vendor/nih-plug).
+nih_plug = { path = "../vendor/nih-plug", features = ["assert_process_allocs"] }
 # Local patched copy of egui-baseview using the wgpu renderer (Direct3D 12 / Vulkan on Windows,
 # Vulkan on Linux) instead of OpenGL: GPU textures/buffers live in VRAM and presentation is
 # vsync-paced. MIT license, see vendor/egui-baseview/LICENSE. Enabling `windows_keyboard_workaround`
@@ -37,6 +38,8 @@ raw-window-handle = "0.5"
 host-core = { path = "../crates/host-core", features = ["vst3", "clap"] }
 # Out-of-process plugin scanner coordination and JSON cache (no nih-plug dependency).
 plugin-scan = { path = "../crates/plugin-scan" }
+# Shared audio/MIDI settings for the standalone Settings tab (absent controller in VST3/CLAP).
+standalone-control = { path = "../crates/standalone-control" }
 # Native file dialogs for the "Charger un plugin" button (MIT).
 rfd = "0.18.0"
 # Decoding cached plugin UI thumbnails in the node canvas (MIT OR Apache-2.0).

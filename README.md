@@ -12,7 +12,10 @@ interfaces, and saving everything with the DAW project or in a standalone sessio
 
 Prerequisites: stable Rust and a C toolchain with the platform audio/GUI development libraries.
 
-- **Windows** (`x86_64-pc-windows-msvc`): Visual Studio Build Tools.
+- **Windows** (`x86_64-pc-windows-msvc`): Visual Studio Build Tools. The standalone ASIO support
+  compiles the Steinberg ASIO SDK (downloaded automatically to `%TEMP%\asio_sdk` on first build, or
+  set `CPAL_ASIO_DIR` to a local copy); pre-generated bindings are checked in under
+  `vendor/asio-sys/prebuilt`, so LLVM/libclang is not required.
 - **Linux** (Ubuntu 24.04 packages):
   `build-essential pkg-config libasound2-dev libjack-jackd2-dev libx11-dev libx11-xcb-dev libxcb1-dev libxext-dev libxfixes-dev libxcursor-dev libxrandr-dev libxi-dev libxinerama-dev libxss-dev libxkbcommon-dev libgl1-mesa-dev libegl1-mesa-dev libwayland-dev`.
 
@@ -89,29 +92,46 @@ in a CLAP DAW (REAPER, Bitwig, etc.).
   variant or format cannot be reopened directly in the other (distinct VST3/CLAP IDs): use
   presets/JSON export to transfer a patch.
 - **Standalone version (`AllTogetherPlugin.exe` on Windows, `AllTogetherPlugin` on Linux)**: same
-  interface and same graph engine as the plugin, without a DAW, through nih-plug's *standalone*
-  wrapper (WASAPI/CPAL audio, ALSA/JACK/CPAL audio on Linux, midir MIDI, baseview window). The
-  complete session (graph, modules, macros, hosted plugin states) is automatically saved on exit to
+  interface and same graph engine as the plugin, without a DAW, through the vendored nih-plug
+  *standalone* wrapper (CPAL audio, midir MIDI, baseview window). The complete session (graph,
+  modules, macros, hosted plugin states) is automatically saved on exit to
   `%APPDATA%\AllTogetherPlugin\standalone-autosave.json` on Windows or
   `$XDG_CONFIG_HOME/AllTogetherPlugin/standalone-autosave.json` (`~/.config/AllTogetherPlugin/...`)
   on Linux, and restored on the next launch; the interface's presets/JSON export remain available.
   Settings and the scan cache are shared with the plugin.
+  - **Audio & MIDI settings (Settings tab)**: the browser's gear tab contains an
+    **Audio & MIDI (standalone)** section, only shown in the standalone application. It selects:
+    - the **output engine**: `WASAPI` or `ASIO` on Windows, `ALSA` on Linux;
+    - the **output device** for that engine (system default or a specific WASAPI endpoint / ASIO
+      driver such as ASIO4ALL, FL Studio ASIO, the interface's native ASIO driver);
+    - the **sample rate** (44100, 48000, 88200, 96000, 176400 or 192000 Hz);
+    - the **bit depth**: 16-bit, 24-bit or 32-bit float. WASAPI uses shared mode with Windows'
+      format conversion; ASIO uses the driver's native sample type and applies the selected
+      resolution to the output samples;
+    - the **buffer size** in samples (64 to 2048, with the latency in ms displayed; the value is
+      clamped to the ASIO driver's supported range, for example 480 for the Steinberg built-in ASIO
+      driver or 960 for the Generic Low Latency ASIO driver);
+    - the **MIDI input** and **MIDI output** ports (Windows winmm and Linux ALSA ports through
+      midir), chosen from the devices currently present.
+    Changes are applied with **Apply** without restarting the application (the audio stream is
+    rebuilt after the plugin has been reinitialized for the new sample rate); **Refresh devices**
+    re-enumerates output and MIDI devices and **Defaults** restores the default configuration. If
+    a configuration cannot be opened (unsupported sample rate, driver busy, driver error), the error is shown
+    in red and the previous working configuration is restored; MIDI connection problems are shown
+    as an amber notice. The settings are saved in
+    `%APPDATA%\AllTogetherPlugin\standalone-audio-settings.json` on Windows or
+    `$XDG_CONFIG_HOME/AllTogetherPlugin/standalone-audio-settings.json` on Linux and loaded on the
+    next launch.
   - **Launching**: double-click `AllTogetherPlugin.exe`, or run the executable from the command
-    line. `--help` lists the options: `--backend auto|wasapi|alsa|jack|dummy` (Windows offers
-    `wasapi`; Linux offers `alsa`), `--output-device`, `--input-device`, `--midi-input`,
-    `--midi-output`, `--sample-rate` (48000 by default), `--period-size`, `--dpi-scale`, `--tempo`
-    (120 by default), `--timesig-num`, `--timesig-denom`.
-  - **Devices**: on Windows, by default the system audio output is opened in shared WASAPI mode and
-    no audio input is connected (to avoid feedback); on Linux `--backend auto` chooses an available
-    backend (JACK, ALSA or the dummy fallback). Use `--input-device` to process an audio input and
-    `--midi-input` to play a hosted instrument. `--output-device` and `--midi-output` select the
-    output devices. The DAW sidechain does not exist in standalone mode (the CPAL backend does not
-    support auxiliary inputs).
-  - **WASAPI period (Windows only)**: nih-plug's CPAL backend crashes if Windows delivers a block
-    larger than the requested period (for example 512). On Windows the executable therefore uses a
-    safe period by default — 2048 samples at 48 kHz, increased with the requested sample rate — and
-    raises `--period-size` values that are too small with a warning instead of letting the audio
-    thread crash. Linux keeps nih-plug's normal backend arguments.
+    line. `--help` lists the options: `--backend auto|wasapi|asio|alsa|jack|dummy` (Windows offers
+    `wasapi` and `asio`; Linux offers `alsa`), `--output-device`, `--midi-input`, `--midi-output`,
+    `--sample-rate` (48000 by default), `--period-size`, `--dpi-scale`, `--tempo` (120 by default),
+    `--timesig-num`, `--timesig-denom`. Command line audio/MIDI options act as first-launch
+    defaults; an explicit `--backend wasapi|asio|alsa` overrides the persisted engine for that
+    launch. On Linux `--backend jack` or `--backend dummy` still select the JACK/dummy backends.
+  - **Limitations**: audio input devices are not connected in the standalone application (only the
+    synthesised graph output is played; sidechain inputs from a hardware input are not available).
+    The DAW sidechain does not exist in standalone mode.
 
 ## Formats and folders
 
@@ -150,8 +170,9 @@ in a CLAP DAW (REAPER, Bitwig, etc.).
   it, in addition to the `Paramètres` button in the footer. Clicking `Paramètres` collapses/expands
   the panel while keeping the side rail with its `«` chevron to reopen it.
 - **Settings**: the browser's gear tab (previously "Browser Settings") centralizes all plugin
-  settings: **Language** (`English` by default, `Français`), VST3/CLAP duplicates, classification
-  folders and list sorting. Changing the language applies immediately to the entire interface
+  settings: **Audio & MIDI (standalone)** output engine/device/sample rate/bit depth/buffer size and
+  MIDI ports in the standalone application (see above), **Language** (`English` by default,
+  `Français`), VST3/CLAP duplicates, classification folders and list sorting. Changing the language applies immediately to the entire interface
   (labels, tooltips, dialogs, module node and parameter names, error messages) and is saved to
   `browser-settings.json` in the application data folder (`%APPDATA%\AllTogetherPlugin` on
   Windows, `$XDG_CONFIG_HOME/AllTogetherPlugin` or `~/.config/AllTogetherPlugin` on Linux) with

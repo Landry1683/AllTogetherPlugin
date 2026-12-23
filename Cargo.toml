@@ -4,13 +4,19 @@ members = [
     "crates/host-core",
     "crates/host-cli",
     "crates/plugin-scan",
+    "crates/standalone-control",
     "plugin",
     "standalone",
     "xtask",
 ]
 # Local patched third-party crates are path dependencies, not workspace members (they must keep
 # their own feature sets instead of being built with `--workspace`'s default features).
-exclude = ["vendor/egui-baseview", "vendor/gpu-allocator"]
+exclude = [
+    "vendor/egui-baseview",
+    "vendor/gpu-allocator",
+    "vendor/nih-plug",
+    "vendor/asio-sys",
+]
 
 [workspace.package]
 version = "1.0.1"
@@ -31,3 +37,6 @@ strip = "none"
 # causing type mismatches. Pin the local copy to `windows 0.58` (no API change).
 [patch.crates-io]
 gpu-allocator = { path = "vendor/gpu-allocator" }
+# Local copy of asio-sys 0.4.0 accepting the current Steinberg SDK 2.3.5 header layout
+# (`host/pc/asiolist.h` include relative to the SDK root).
+asio-sys = { path = "vendor/asio-sys" }

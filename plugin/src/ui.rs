@@ -39,6 +39,9 @@ use host_core::modules::{
 };
 use host_core::ParamId;
 use nih_plug::prelude::ParamSetter;
+use standalone_control::{
+    AudioEngine, BitDepth, StandaloneAudioSettings, StandaloneSnapshot, BUFFER_SIZES, SAMPLE_RATES,
+};
 use crate::egui_editor::ResizableWindow;
 
 use crate::patch::SavedPatch;
@@ -582,6 +585,11 @@ pub struct UiState {
     settings_loaded: bool,
     settings_error: Option<String>,
     duplicate_policy: DuplicatePolicy,
+    /// Standalone audio/MIDI settings being edited in the Settings tab (only used when the
+    /// standalone backend registered a controller).
+    standalone_draft: Option<StandaloneAudioSettings>,
+    /// Last snapshot received from the standalone audio/MIDI controller.
+    standalone_snapshot: Option<StandaloneSnapshot>,
     /// Active plugin user-interface language (persisted in the plugin settings file).
     language: Language,
     /// Requests a loader snapshot refresh so localized node/parameter labels apply immediately.
@@ -762,6 +770,8 @@ impl Default for UiState {
             settings_loaded: true,
             settings_error: None,
             duplicate_policy: DuplicatePolicy::default(),
+            standalone_draft: None,
+            standalone_snapshot: None,
             language: Language::En,
             language_needs_refresh: false,
             scanner_revision: 0,
@@ -15495,6 +15505,321 @@ fn draw_browser_panel(
     draw_browser_details(ui, footer_rect, snapshot, state.browser_hovered_entry);
 }
 
+/// Standalone audio/MIDI settings (output engine, device, sample rate, bit depth, buffer size and
+/// MIDI ports). Hidden in VST3/CLAP builds where no standalone controller is registered.
+fn draw_standalone_audio_settings(ui: &mut Ui, state: &mut UiState) {
+    let Some(controller) = standalone_control::controller() else {
+        state.standalone_draft = None;
+        state.standalone_snapshot = None;
+        return;
+    };
+    let snapshot = controller.snapshot();
+    let previous = state.standalone_snapshot.replace(snapshot.clone());
+    if state.standalone_draft.is_none() {
+        state.standalone_draft = Some(snapshot.requested.clone());
+    } else if let Some(previous) = previous {
+        if previous.revision != snapshot.revision
+            && state.standalone_draft.as_ref() == Some(&previous.requested)
+        {
+            state.standalone_draft = Some(snapshot.requested.clone());
+        }
+    }
+    let Some(draft) = state.standalone_draft.as_mut() else {
+        return;
+    };
+
+    ui.strong(tr("Audio & MIDI (standalone)", "Audio et MIDI (standalone)"));
+    ui.label(
+        egui::RichText::new(tr(
+            "Output engine, device, sample rate, bit depth and MIDI ports of the standalone app.",
+            "Moteur de sortie, périphérique, fréquence d'échantillonnage, résolution et ports MIDI de l'application standalone.",
+        ))
+        .small()
+        .color(TEXT_DIM),
+    );
+
+    // Output engine.
+    let mut engine = draft.engine;
+    let mut engine_changed = false;
+    ui.horizontal(|ui| {
+        ui.label(tr("Output engine", "Moteur de sortie"));
+        egui::ComboBox::from_id_salt("standalone_output_engine")
+            .selected_text(engine.label())
+            .show_ui(ui, |ui| {
+                for &option in AudioEngine::available() {
+                    if ui
+                        .selectable_value(&mut engine, option, option.label())
+                        .changed()
+                    {
+                        engine_changed = true;
+                    }
+                }
+            });
+    });
+    if engine_changed {
+        draft.engine = engine;
+        draft.output_device = None;
+    }
+
+    // Output device for the selected engine.
+    ui.horizontal(|ui| {
+        ui.label(tr("Output device", "Périphérique de sortie"));
+        let default_label = tr("Default", "Par défaut");
+        let selected_text = draft
+            .output_device
+            .clone()
+            .unwrap_or_else(|| default_label.to_string());
+        egui::ComboBox::from_id_salt("standalone_output_device")
+            .width(240.0)
+            .selected_text(selected_text)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(draft.output_device.is_none(), default_label)
+                    .clicked()
+                {
+                    draft.output_device = None;
+                }
+                let devices = snapshot.devices_for(draft.engine);
+                for name in devices {
+                    let selected = draft.output_device.as_deref() == Some(name.as_str());
+                    if ui.selectable_label(selected, name).clicked() {
+                        draft.output_device = Some(name.clone());
+                    }
+                }
+                if let Some(current) = &draft.output_device {
+                    if !devices.contains(current) {
+                        let label = tr_fmt!(
+                            "{} (unavailable)",
+                            "{} (indisponible)",
+                            current
+                        );
+                        let _ = ui.selectable_label(true, label);
+                    }
+                }
+            });
+    });
+    if let Some(error) = snapshot.device_error_for(draft.engine) {
+        ui.label(
+            egui::RichText::new(format!("{}: {error}", draft.engine.label()))
+                .small()
+                .color(ERROR_COLOR),
+        );
+    }
+
+    // Sample rate.
+    ui.horizontal(|ui| {
+        ui.label(tr("Sample rate", "Fréquence d'échantillonnage"));
+        let mut rate = draft.sample_rate;
+        egui::ComboBox::from_id_salt("standalone_sample_rate")
+            .selected_text(format!("{rate} Hz"))
+            .show_ui(ui, |ui| {
+                for &option in SAMPLE_RATES {
+                    ui.selectable_value(&mut rate, option, format!("{option} Hz"));
+                }
+                if !SAMPLE_RATES.contains(&rate) {
+                    let current = rate;
+                    ui.selectable_value(&mut rate, current, format!("{current} Hz"));
+                }
+            });
+        draft.sample_rate = rate.max(1);
+    });
+
+    // Bit depth.
+    ui.horizontal(|ui| {
+        ui.label(tr("Bits", "Résolution (bits)"));
+        let mut bits = draft.bit_depth;
+        egui::ComboBox::from_id_salt("standalone_bit_depth")
+            .selected_text(bits.label())
+            .show_ui(ui, |ui| {
+                for option in BitDepth::ALL {
+                    ui.selectable_value(&mut bits, option, option.label());
+                }
+            });
+        draft.bit_depth = bits;
+    });
+    if draft.engine == AudioEngine::Asio {
+        ui.label(
+            egui::RichText::new(tr(
+                "ASIO uses the driver's native format; Bits sets the resolution sent to the driver.",
+                "ASIO utilise le format natif du pilote ; Bits règle la résolution envoyée au pilote.",
+            ))
+            .small()
+            .color(TEXT_DIM),
+        );
+    }
+
+    // Buffer size.
+    ui.horizontal(|ui| {
+        ui.label(tr("Buffer size", "Taille du buffer"));
+        let mut buffer_size = draft.buffer_size;
+        egui::ComboBox::from_id_salt("standalone_buffer_size")
+            .selected_text(format!("{buffer_size} samples"))
+            .show_ui(ui, |ui| {
+                for &option in BUFFER_SIZES {
+                    ui.selectable_value(
+                        &mut buffer_size,
+                        option,
+                        format!("{option} samples"),
+                    );
+                }
+                if !BUFFER_SIZES.contains(&buffer_size) {
+                    let current = buffer_size;
+                    ui.selectable_value(
+                        &mut buffer_size,
+                        current,
+                        format!("{current} samples"),
+                    );
+                }
+            });
+        draft.buffer_size = buffer_size.max(1);
+        let latency_ms =
+            draft.buffer_size as f32 / draft.sample_rate.max(1) as f32 * 1_000.0;
+        ui.label(
+            egui::RichText::new(format!("({latency_ms:.1} ms)"))
+                .small()
+                .color(TEXT_DIM),
+        );
+    });
+
+    // MIDI ports.
+    ui.horizontal(|ui| {
+        ui.label(tr("MIDI input", "Entrée MIDI"));
+        let none_label = tr("None", "Aucune");
+        let selected_text = draft
+            .midi_input
+            .clone()
+            .unwrap_or_else(|| none_label.to_string());
+        egui::ComboBox::from_id_salt("standalone_midi_input")
+            .width(240.0)
+            .selected_text(selected_text)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(draft.midi_input.is_none(), none_label)
+                    .clicked()
+                {
+                    draft.midi_input = None;
+                }
+                for name in &snapshot.midi_inputs {
+                    let selected = draft.midi_input.as_deref() == Some(name.as_str());
+                    if ui.selectable_label(selected, name).clicked() {
+                        draft.midi_input = Some(name.clone());
+                    }
+                }
+                if let Some(current) = &draft.midi_input {
+                    if !snapshot.midi_inputs.contains(current) {
+                        let label = tr_fmt!(
+                            "{} (unavailable)",
+                            "{} (indisponible)",
+                            current
+                        );
+                        let _ = ui.selectable_label(true, label);
+                    }
+                }
+            });
+    });
+    ui.horizontal(|ui| {
+        ui.label(tr("MIDI output", "Sortie MIDI"));
+        let none_label = tr("None", "Aucune");
+        let selected_text = draft
+            .midi_output
+            .clone()
+            .unwrap_or_else(|| none_label.to_string());
+        egui::ComboBox::from_id_salt("standalone_midi_output")
+            .width(240.0)
+            .selected_text(selected_text)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(draft.midi_output.is_none(), none_label)
+                    .clicked()
+                {
+                    draft.midi_output = None;
+                }
+                for name in &snapshot.midi_outputs {
+                    let selected = draft.midi_output.as_deref() == Some(name.as_str());
+                    if ui.selectable_label(selected, name).clicked() {
+                        draft.midi_output = Some(name.clone());
+                    }
+                }
+                if let Some(current) = &draft.midi_output {
+                    if !snapshot.midi_outputs.contains(current) {
+                        let label = tr_fmt!(
+                            "{} (unavailable)",
+                            "{} (indisponible)",
+                            current
+                        );
+                        let _ = ui.selectable_label(true, label);
+                    }
+                }
+            });
+    });
+
+    // Apply / refresh / defaults.
+    ui.horizontal(|ui| {
+        let can_apply = draft != &snapshot.requested || !snapshot.running;
+        let apply = ui.add_enabled(
+            !snapshot.pending && can_apply,
+            egui::Button::new(tr("Apply", "Appliquer")),
+        );
+        if apply.clicked() {
+            controller.apply(draft.clone());
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        }
+        if ui
+            .button(tr("Refresh devices", "Actualiser les périphériques"))
+            .clicked()
+        {
+            controller.refresh_devices();
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+        if ui.button(tr("Defaults", "Par défaut")).clicked() {
+            *draft = StandaloneAudioSettings::default();
+        }
+        if snapshot.pending {
+            ui.spinner();
+            ui.label(tr("Applying...", "Application..."));
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+    });
+
+    if let Some(error) = &snapshot.error {
+        ui.label(
+            egui::RichText::new(error)
+                .small()
+                .color(ERROR_COLOR),
+        );
+    }
+    if let Some(notice) = &snapshot.notice {
+        ui.label(
+            egui::RichText::new(notice)
+                .small()
+                .color(Color32::from_rgb(255, 176, 0)),
+        );
+    }
+    ui.label(
+        egui::RichText::new(tr_fmt!(
+            "Active: {}",
+            "Actif : {}",
+            snapshot.active_summary()
+        ))
+        .small()
+        .color(TEXT_DIM),
+    );
+    ui.label(
+        egui::RichText::new(format!(
+            "{} ({})",
+            tr(
+                "Saved in standalone-audio-settings.json",
+                "Enregistré dans standalone-audio-settings.json"
+            ),
+            standalone_control::settings_file_path().display()
+        ))
+        .small()
+        .color(TEXT_DIM),
+    )
+    .on_hover_text(standalone_control::settings_file_path().display().to_string());
+    ui.separator();
+}
+
 /// Plugin settings tab: language, duplicate policy, organizer folders and grouping mode.
 fn draw_browser_settings_view(ui: &mut Ui, state: &mut UiState) {
     if state.settings_store.is_some() && !state.settings_loaded {
@@ -15506,6 +15831,7 @@ fn draw_browser_settings_view(ui: &mut Ui, state: &mut UiState) {
         });
         return;
     }
+    draw_standalone_audio_settings(ui, state);
     ui.strong(tr("Language", "Langue"));
     ui.label(
         egui::RichText::new(tr(

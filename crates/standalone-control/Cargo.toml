@@ -1,0 +1,14 @@
+[package]
+name = "standalone-control"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared audio/MIDI settings and runtime control for the AllTogetherPlugin standalone app"
+
+[lib]
+name = "standalone_control"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
