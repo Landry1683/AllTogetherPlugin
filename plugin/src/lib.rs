@@ -369,6 +369,7 @@ struct GuiContextCaptureHandle {
     gui_context: GuiContextSlot,
     on_close: EditorCloseCallback,
     shortcut_hook: Option<shortcuts::EditorShortcutHook>,
+    editor_ui_thread_installed: bool,
 }
 
 impl Drop for GuiContextCaptureHandle {
@@ -381,7 +382,9 @@ impl Drop for GuiContextCaptureHandle {
         }
         // Closing the host plugin's editor must also close every hosted plugin's floating window.
         (self.on_close)();
-        host_core::uninstall_editor_ui_thread();
+        if self.editor_ui_thread_installed {
+            host_core::uninstall_editor_ui_thread();
+        }
     }
 }
 
@@ -399,9 +402,17 @@ impl Editor for GuiContextCaptureEditor {
             ParentWindowHandle::Win32Hwnd(hwnd) => hwnd as isize,
             _ => 0,
         };
-        // This callback runs on the DAW UI thread: register it so hosted editor top-level frames
-        // are created on the same thread (keeps REAPER's UI thread active for audio).
-        host_core::install_editor_ui_thread();
+        // In a DAW, this callback runs on the DAW UI thread: register it so hosted editor
+        // top-level frames are created on the same thread (keeps REAPER's UI thread active for
+        // audio). The standalone wrapper's baseview message loop only pumps the main window, so
+        // those frames would never receive WM_SHOWWINDOW/WM_PAINT/resize/close messages; in the
+        // standalone the hosted editor window is created directly on the loader host thread
+        // instead (its top-level window is owned by the standalone main window).
+        let standalone = context.plugin_api() == PluginApi::Standalone;
+        let editor_ui_thread_installed = !standalone;
+        if editor_ui_thread_installed {
+            host_core::install_editor_ui_thread();
+        }
         // Snapshot every baseview window in this process before spawning: some hosts (Ableton
         // Live, etc.) do not expose the editor as a direct/descendant child of the HWND passed to
         // `attached`/`set_parent`, so a parent-only `EnumChildWindows` can miss it.
@@ -431,6 +442,7 @@ impl Editor for GuiContextCaptureEditor {
             gui_context: Arc::clone(&self.gui_context),
             on_close: Arc::clone(&self.on_close),
             shortcut_hook,
+            editor_ui_thread_installed,
         })
     }
 
