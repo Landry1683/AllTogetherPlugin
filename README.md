@@ -399,7 +399,15 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
   displays an outline/ring in the source color, one dot per source, a marker for the current
   modulated value on rotary buttons and a moving fill/marker inside horizontal value rows; the
   Filter response display also animates with the modulated cutoff/resonance/character settings; the
-  tooltip shows the source(s) ("Assigned to: …").
+  tooltip shows the source(s) ("Assigned to: …"). Every Matrix assignment is also drawn in the
+  graph as a **purple modulation cable** using macro palette **Color 5** (`#9b5cff`) at **40 %
+  opacity**. Modulation cables arrive on a purple connector on the **left side** of plugin/module
+  nodes (modulator module sources leave from a matching connector on their right side, macros from
+  the macro knob, and MIDI CC sources from the canvas edge). Rows sharing a source and target node
+  are merged on one cable: **right-clicking the cable** opens the same editable fields as the
+  Matrix row (source, target node, target parameter, minimum, maximum, curve, current value,
+  enabled, delete), and when several parameters are assigned on that cable a `◀ Page X / N ▶`
+  pager lets you cycle through them.
 - **Editing module values**:
   - a **single click** on a rotary button, a value or an `Amount`/`Phase`/`Frequency` row opens a
     keyboard input field (the displayed value is selected; `Enter` or a click elsewhere confirms,

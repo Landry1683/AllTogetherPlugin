@@ -67,6 +67,22 @@ const SEQUENCER_COLOR: Color32 = Color32::from_rgb(255, 59, 157);
 const MID_SIDE_COLOR: Color32 = Color32::from_rgb(124, 204, 240);
 /// Source color of incoming MIDI CC rows in the matrix and assignment overlays.
 const MIDI_CC_COLOR: Color32 = Color32::from_rgb(112, 224, 164);
+/// Matrix assignments are drawn in the graph as Color 5 (electric purple) cables at 40% opacity.
+const MODULATION_CABLE_RGB: [u8; 3] = MACRO_COLOR_PALETTE[4];
+const MODULATION_CABLE_ALPHA: u8 = 102;
+
+fn modulation_cable_color() -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        MODULATION_CABLE_RGB[0],
+        MODULATION_CABLE_RGB[1],
+        MODULATION_CABLE_RGB[2],
+        MODULATION_CABLE_ALPHA,
+    )
+}
+
+fn modulation_connector_color() -> Color32 {
+    macro_color(MODULATION_CABLE_RGB)
+}
 
 const LANE_COLORS: [Color32; 8] = [
     ACCENT,
@@ -758,6 +774,10 @@ struct CanvasState {
     module_collapsed: HashSet<NodeId>,
     /// Current visible 8-step page of each Step Sequencer node (UI-only state).
     sequencer_pages: HashMap<NodeId, usize>,
+    /// Screen-space anchoring of the macro strip so matrix modulation cables can start at the
+    /// matching macro knob and be visible across the strip/canvas boundary.
+    macro_strip_rect: Option<Rect>,
+    macro_knob_anchors: HashMap<MacroId, Pos2>,
     drag: Drag,
     /// Displayed positions (canvas coordinates), including the live position while dragging.
     positions: HashMap<NodeId, Pos2>,
@@ -781,6 +801,8 @@ impl Default for CanvasState {
             hidden_outputs: HashSet::new(),
             module_collapsed: HashSet::new(),
             sequencer_pages: HashMap::new(),
+            macro_strip_rect: None,
+            macro_knob_anchors: HashMap::new(),
             drag: Drag::None,
             positions: HashMap::new(),
             known_status_positions: HashMap::new(),
@@ -859,6 +881,26 @@ struct NodeLayout {
     collapse_toggle: Option<Rect>,
 }
 
+/// Identifies one modulation cable: every matrix row sharing a source and target node is grouped
+/// on the same cable, and right-clicking it pages through those parameter assignments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ModulationCableKey {
+    source: MacroId,
+    node: NodeId,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ModulationCableLayout {
+    key: ModulationCableKey,
+    /// Graph node of the source when the source is a modulator module (LFO, envelope, ...).
+    source_node: Option<NodeId>,
+    /// Cubic Bézier control points in screen coordinates.
+    from: Pos2,
+    c1: Pos2,
+    c2: Pos2,
+    to: Pos2,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Hit {
     Port(PortOrigin),
@@ -871,6 +913,7 @@ enum Hit {
     ModuleWidget { node: NodeId },
     Node(NodeId),
     Cable(Connection),
+    ModulationCable(ModulationCableKey),
     Canvas,
 }
 
@@ -879,6 +922,7 @@ enum MenuTarget {
     Canvas,
     Node(NodeId),
     Connection(Connection),
+    ModulationCable(ModulationCableKey),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -886,6 +930,8 @@ struct CanvasMenu {
     screen_pos: Pos2,
     canvas_pos: (f32, f32),
     target: MenuTarget,
+    /// Current page when editing multiple assignments grouped on one modulation cable.
+    modulation_page: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2473,6 +2519,92 @@ fn build_layouts(canvas: &CanvasState, graph: &GraphInfo) -> Vec<NodeLayout> {
         .collect()
 }
 
+/// Builds the purple modulation cables representing Matrix assignments in the graph. Rows that
+/// share a source and a target node are grouped on one cable; draft rows without a target
+/// parameter and rows whose source/target no longer resolves are omitted.
+fn build_modulation_cables(
+    canvas: &CanvasState,
+    graph: &GraphInfo,
+    canvas_rect: Rect,
+    origin: Pos2,
+    view: CanvasView,
+    layouts: &[NodeLayout],
+) -> Vec<ModulationCableLayout> {
+    let mut cables = Vec::new();
+    let mut seen: HashSet<ModulationCableKey> = HashSet::new();
+    for assignment in &graph.macro_assignments {
+        if assignment.parameter == UNSET_TARGET_PARAMETER {
+            continue;
+        }
+        if find_macro_param(graph, assignment.node, assignment.parameter).is_none() {
+            continue;
+        }
+        if find_source_view(graph, assignment.macro_id).is_none() {
+            continue;
+        }
+        let key = ModulationCableKey {
+            source: assignment.macro_id,
+            node: assignment.node,
+        };
+        if !seen.insert(key) {
+            continue;
+        }
+        let Some(target_layout) = layouts.iter().find(|layout| layout.id == assignment.node) else {
+            continue;
+        };
+        let to = to_screen(
+            origin,
+            view,
+            modulation_target_connector_center(target_layout.rect),
+        );
+        let (from, source_node, from_vertical) =
+            if let Some(source_node) = modulator_source_node(assignment.macro_id) {
+                let Some(source_layout) = layouts.iter().find(|layout| layout.id == source_node)
+                else {
+                    continue;
+                };
+                let from = to_screen(
+                    origin,
+                    view,
+                    modulation_source_connector_center(source_layout.rect),
+                );
+                (from, Some(source_node), false)
+            } else if let Some(controller) = midi_cc_source_controller(assignment.macro_id) {
+                // Incoming MIDI CC sources have no graph node: anchor them along the left edge.
+                let y = (canvas_rect.min.y + 24.0 + (controller as f32 % 12.0) * 14.0)
+                    .min(canvas_rect.max.y - 12.0);
+                (pos2(canvas_rect.min.x + 6.0, y), None, false)
+            } else {
+                let anchor = canvas
+                    .macro_knob_anchors
+                    .get(&assignment.macro_id)
+                    .copied()
+                    .unwrap_or_else(|| {
+                        let index = graph
+                            .macros
+                            .iter()
+                            .position(|definition| definition.id == assignment.macro_id)
+                            .unwrap_or(0);
+                        pos2(
+                            canvas_rect.min.x + 32.0 + index as f32 * 34.0,
+                            canvas_rect.min.y + 6.0,
+                        )
+                    });
+                (anchor, None, true)
+            };
+        let (c1, c2) = modulation_cable_controls(from, to, view.zoom, from_vertical);
+        cables.push(ModulationCableLayout {
+            key,
+            source_node,
+            from,
+            c1,
+            c2,
+            to,
+        });
+    }
+    cables
+}
+
 fn layout_rect(layouts: &[NodeLayout], node: NodeId) -> Option<Rect> {
     layouts
         .iter()
@@ -2675,14 +2807,26 @@ fn cable_controls(from: Pos2, to: Pos2, zoom: f32) -> (Pos2, Pos2) {
     (from + vec2(0.0, dy), to - vec2(0.0, dy))
 }
 
-fn paint_cable(painter: &egui::Painter, from: Pos2, to: Pos2, color: Color32, width: f32, zoom: f32) {
-    let (c1, c2) = cable_controls(from, to, zoom);
+fn paint_cubic_cable(
+    painter: &egui::Painter,
+    p0: Pos2,
+    p1: Pos2,
+    p2: Pos2,
+    p3: Pos2,
+    color: Color32,
+    width: f32,
+) {
     let mut points = Vec::with_capacity(25);
     for step in 0..=24 {
         let t = step as f32 / 24.0;
-        points.push(cubic_bezier(from, c1, c2, to, t));
+        points.push(cubic_bezier(p0, p1, p2, p3, t));
     }
     painter.add(Shape::line(points, Stroke::new(width, color)));
+}
+
+fn paint_cable(painter: &egui::Painter, from: Pos2, to: Pos2, color: Color32, width: f32, zoom: f32) {
+    let (c1, c2) = cable_controls(from, to, zoom);
+    paint_cubic_cable(painter, from, c1, c2, to, color, width);
 }
 
 fn distance_to_segment(point: Pos2, a: Pos2, b: Pos2) -> f32 {
@@ -2695,17 +2839,56 @@ fn distance_to_segment(point: Pos2, a: Pos2, b: Pos2) -> f32 {
     point.distance(a + ab * t)
 }
 
-fn distance_to_cable(point: Pos2, from: Pos2, to: Pos2, zoom: f32) -> f32 {
-    let (c1, c2) = cable_controls(from, to, zoom);
-    let mut previous = from;
+fn distance_to_cubic_cable(point: Pos2, p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2) -> f32 {
+    let mut previous = p0;
     let mut minimum = f32::MAX;
     for step in 1..=24 {
         let t = step as f32 / 24.0;
-        let current = cubic_bezier(from, c1, c2, to, t);
+        let current = cubic_bezier(p0, p1, p2, p3, t);
         minimum = minimum.min(distance_to_segment(point, previous, current));
         previous = current;
     }
     minimum
+}
+
+fn distance_to_cable(point: Pos2, from: Pos2, to: Pos2, zoom: f32) -> f32 {
+    let (c1, c2) = cable_controls(from, to, zoom);
+    distance_to_cubic_cable(point, from, c1, c2, to)
+}
+
+/// Modulation cables always approach their target node horizontally from the left; cables whose
+/// source is a macro knob also leave the knob vertically downwards.
+fn modulation_cable_controls(
+    from: Pos2,
+    to: Pos2,
+    zoom: f32,
+    from_vertical: bool,
+) -> (Pos2, Pos2) {
+    let min = 36.0 * zoom.clamp(0.5, 1.5);
+    let dx = ((to.x - from.x).abs() * 0.5).max(min);
+    let c2 = pos2(to.x - dx, to.y);
+    let c1 = if from_vertical {
+        let raw = (to.y - from.y) * 0.5;
+        let dy = if raw.abs() < min {
+            min * if to.y >= from.y { 1.0 } else { -1.0 }
+        } else {
+            raw
+        };
+        pos2(from.x, from.y + dy)
+    } else {
+        pos2(from.x + dx, from.y)
+    };
+    (c1, c2)
+}
+
+/// Left-side modulation input connector of a node (canvas coordinates).
+fn modulation_target_connector_center(rect: Rect) -> Pos2 {
+    pos2(rect.min.x, rect.center().y)
+}
+
+/// Right-side modulation output connector of a modulator module node (canvas coordinates).
+fn modulation_source_connector_center(rect: Rect) -> Pos2 {
+    pos2(rect.max.x, rect.center().y)
 }
 
 fn zoom_about(canvas: &mut CanvasState, origin: Pos2, pointer: Pos2, factor: f32) {
@@ -3017,6 +3200,7 @@ fn hit_port(
     })
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn hit_test(
     pointer: Pos2,
     origin: Pos2,
@@ -3024,6 +3208,26 @@ fn hit_test(
     layouts: &[NodeLayout],
     ports: &[PortLayout],
     connections: &[Connection],
+) -> Hit {
+    hit_test_with_modulation(
+        pointer,
+        origin,
+        view,
+        layouts,
+        ports,
+        connections,
+        &[],
+    )
+}
+
+fn hit_test_with_modulation(
+    pointer: Pos2,
+    origin: Pos2,
+    view: CanvasView,
+    layouts: &[NodeLayout],
+    ports: &[PortLayout],
+    connections: &[Connection],
+    modulation_cables: &[ModulationCableLayout],
 ) -> Hit {
     if let Some(port) = hit_port(pointer, origin, view, ports) {
         return Hit::Port(PortOrigin {
@@ -3034,7 +3238,9 @@ fn hit_test(
         });
     }
     // Cables are painted above the node cards: test them before node bodies so hovering a cable
-    // crossing a node highlights the cable.
+    // crossing a node highlights the cable. When an audio/MIDI cable and a modulation cable
+    // overlap, the closest one wins.
+    let mut best_cable: Option<(f32, Hit)> = None;
     for connection in connections {
         let (Some(from), Some(to)) = (
             find_port_center(
@@ -3056,9 +3262,20 @@ fn hit_test(
         };
         let from_screen = to_screen(origin, view, from);
         let to_screen_pos = to_screen(origin, view, to);
-        if distance_to_cable(pointer, from_screen, to_screen_pos, view.zoom) <= 6.0 {
-            return Hit::Cable(*connection);
+        let distance = distance_to_cable(pointer, from_screen, to_screen_pos, view.zoom);
+        if distance <= 6.0 && best_cable.is_none_or(|(best, _)| distance < best) {
+            best_cable = Some((distance, Hit::Cable(*connection)));
         }
+    }
+    for cable in modulation_cables {
+        let distance =
+            distance_to_cubic_cable(pointer, cable.from, cable.c1, cable.c2, cable.to);
+        if distance <= 7.0 && best_cable.is_none_or(|(best, _)| distance < best) {
+            best_cable = Some((distance, Hit::ModulationCable(cable.key)));
+        }
+    }
+    if let Some((_, hit)) = best_cable {
+        return hit;
     }
     for layout in layouts.iter().rev() {
         let rect_screen = rect_to_screen(origin, view, layout.rect);
@@ -4579,6 +4796,81 @@ fn paint_node(
 
 fn to_scene_footer(content: Rect) -> Pos2 {
     pos2(content.center().x, content.max.y - 8.0)
+}
+
+fn paint_modulation_connector(
+    painter: &egui::Painter,
+    center: Pos2,
+    zoom: f32,
+    highlighted: bool,
+) {
+    let size = (10.0 * zoom).clamp(7.0, 15.0) * if highlighted { 1.2 } else { 1.0 };
+    let rect = Rect::from_center_size(center, Vec2::splat(size));
+    painter.rect_filled(rect, 2.0, modulation_connector_color());
+    painter.rect_stroke(
+        rect,
+        2.0,
+        Stroke::new(
+            if highlighted { 2.0f32 } else { 1.0f32 },
+            if highlighted { Color32::WHITE } else { VOID_BG },
+        ),
+        StrokeKind::Inside,
+    );
+}
+
+/// Draws the purple modulation input connector on the left side of every targetable node
+/// (plugin or module exposing parameters) and source connector on the right side of modulator
+/// module sources. Cables terminate on these connectors.
+#[allow(clippy::too_many_arguments)]
+fn paint_modulation_connectors(
+    painter: &egui::Painter,
+    origin: Pos2,
+    view: CanvasView,
+    layouts: &[NodeLayout],
+    graph: &GraphInfo,
+    cables: &[ModulationCableLayout],
+    hovered: Option<ModulationCableKey>,
+    active: Option<ModulationCableKey>,
+) {
+    for layout in layouts {
+        let Some(node) = graph.nodes.iter().find(|node| node.id == layout.id) else {
+            continue;
+        };
+        if !matches!(node.kind, NodeKind::Plugin | NodeKind::Module)
+            || node.parameters.is_empty()
+        {
+            continue;
+        }
+        let center = to_screen(
+            origin,
+            view,
+            modulation_target_connector_center(layout.rect),
+        );
+        let highlighted = cables.iter().any(|cable| {
+            cable.key.node == layout.id
+                && (hovered == Some(cable.key) || active == Some(cable.key))
+        });
+        paint_modulation_connector(painter, center, view.zoom, highlighted);
+    }
+    let mut seen_sources: HashSet<NodeId> = HashSet::new();
+    for cable in cables {
+        let Some(source_node) = cable.source_node else {
+            continue;
+        };
+        if !seen_sources.insert(source_node) {
+            continue;
+        }
+        let Some(layout) = layouts.iter().find(|layout| layout.id == source_node) else {
+            continue;
+        };
+        let center = to_screen(
+            origin,
+            view,
+            modulation_source_connector_center(layout.rect),
+        );
+        let highlighted = hovered == Some(cable.key) || active == Some(cable.key);
+        paint_modulation_connector(painter, center, view.zoom, highlighted);
+    }
 }
 
 fn paint_ports(
@@ -8388,13 +8680,23 @@ fn handle_canvas_input(
             zoom: canvas.zoom,
         };
         let ports: Vec<PortLayout> = layouts.iter().flat_map(|l| l.ports.iter().cloned()).collect();
+        let modulation_cables =
+            build_modulation_cables(canvas, graph, canvas_rect, origin, view, layouts);
 
         // Double-click on a plugin node opens the real plugin window (interactive drags are
         // cancelled first so the node does not stay in a half-dragged state).
         let mut handled_press = false;
         if primary_double_clicked && !over_overlay {
             if let Some(pointer) = pointer_screen.filter(|p| canvas_rect.contains(*p)) {
-                if let Hit::Node(node_id) = hit_test(pointer, origin, view, layouts, &ports, &graph.connections) {
+                if let Hit::Node(node_id) = hit_test_with_modulation(
+                    pointer,
+                    origin,
+                    view,
+                    layouts,
+                    &ports,
+                    &graph.connections,
+                    &modulation_cables,
+                ) {
                     if !matches!(canvas.drag, Drag::None) {
                         cancel_drag(canvas, graph);
                     }
@@ -8430,7 +8732,15 @@ fn handle_canvas_input(
                 canvas.menu_rect = None;
                 *local_error = None;
                 *editor_error = None;
-                match hit_test(pointer, origin, view, layouts, &ports, &graph.connections) {
+                match hit_test_with_modulation(
+                    pointer,
+                    origin,
+                    view,
+                    layouts,
+                    &ports,
+                    &graph.connections,
+                    &modulation_cables,
+                ) {
                     Hit::Port(origin) => {
                         canvas.drag = Drag::Cable { origin };
                     }
@@ -8508,6 +8818,11 @@ fn handle_canvas_input(
                         canvas.selected_node = None;
                         canvas.drag = Drag::None;
                     }
+                    Hit::ModulationCable(_) => {
+                        canvas.selected_connection = None;
+                        canvas.selected_node = None;
+                        canvas.drag = Drag::None;
+                    }
                     Hit::Canvas => {
                         canvas.selected_node = None;
                         canvas.selected_connection = None;
@@ -8520,9 +8835,15 @@ fn handle_canvas_input(
         // Hover feedback for the faders and ports (knob hover comes from the knob widget).
         if let Some(pointer) = pointer_screen.filter(|p| canvas_rect.contains(*p)) {
             if !over_overlay && !primary_pressed && !primary_released {
-                if let Hit::MixerFader { node, lane } =
-                    hit_test(pointer, origin, view, layouts, &ports, &graph.connections)
-                {
+                if let Hit::MixerFader { node, lane } = hit_test_with_modulation(
+                    pointer,
+                    origin,
+                    view,
+                    layouts,
+                    &ports,
+                    &graph.connections,
+                    &modulation_cables,
+                ) {
                     if let Some(settings) = mixer_lane_settings(graph, node, lane) {
                         *hover_value = Some((settings.gain / FADER_MAX_GAIN).clamp(0.0, 1.0));
                     }
@@ -8670,7 +8991,15 @@ fn handle_canvas_input(
                     cancel_drag(canvas, graph);
                     canvas.drag = Drag::None;
                 }
-                let hit = hit_test(pointer, origin, view, layouts, &ports, &graph.connections);
+                let hit = hit_test_with_modulation(
+                    pointer,
+                    origin,
+                    view,
+                    layouts,
+                    &ports,
+                    &graph.connections,
+                    &modulation_cables,
+                );
                 let target = match hit {
                     Hit::Node(id)
                     | Hit::OutputToggle { node: id }
@@ -8687,6 +9016,7 @@ fn handle_canvas_input(
                         MenuTarget::Node(origin.node)
                     }
                     Hit::Cable(connection) => MenuTarget::Connection(connection),
+                    Hit::ModulationCable(key) => MenuTarget::ModulationCable(key),
                     _ => MenuTarget::Canvas,
                 };
                 let canvas_pos = screen_to_canvas(origin, view, pointer);
@@ -8694,6 +9024,7 @@ fn handle_canvas_input(
                     screen_pos: pointer,
                     canvas_pos: (canvas_pos.x, canvas_pos.y),
                     target,
+                    modulation_page: 0,
                 });
                 canvas.menu_fresh = true;
             }
@@ -8775,11 +9106,32 @@ fn show_context_menu(
     editor_error: &mut Option<String>,
     capture_error: &mut Option<String>,
 ) {
-    let Some(menu) = canvas.menu else {
+    let Some(mut menu) = canvas.menu else {
         canvas.menu_rect = None;
         return;
     };
+    // A ComboBox popup opened from the menu lives in its own egui layer: clicking an item there
+    // must not be mistaken for an outside click that closes the whole context menu.
+    let popup_was_open = ctx.memory(|memory| memory.any_popup_open());
+    let modulation_rows: Vec<MacroAssignment> = match menu.target {
+        MenuTarget::ModulationCable(key) => graph
+            .macro_assignments
+            .iter()
+            .filter(|assignment| {
+                assignment.macro_id == key.source && assignment.node == key.node
+            })
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    };
+    if matches!(menu.target, MenuTarget::ModulationCable(_)) && modulation_rows.is_empty() {
+        canvas.menu = None;
+        canvas.menu_rect = None;
+        return;
+    }
     let mut action: Option<MenuAction> = None;
+    let mut modulation_update: Option<MacroAssignment> = None;
+    let mut modulation_remove: Option<MacroAssignmentId> = None;
     let area = egui::Area::new(Id::new("together_canvas_context_menu"))
         .order(egui::Order::Foreground)
         .fixed_pos(menu.screen_pos)
@@ -9043,12 +9395,419 @@ fn show_context_menu(
                             action = Some(MenuAction::RemoveConnection(connection));
                         }
                     }
+                    MenuTarget::ModulationCable(key) => {
+                        ui.set_min_width(340.0);
+                        let source_view = find_source_view(graph, key.source);
+                        let source_name = source_view
+                            .as_ref()
+                            .map(|source| source.name.clone())
+                            .unwrap_or_else(|| {
+                                tr("Missing source", "Source manquante").to_string()
+                            });
+                        let source_color = source_view
+                            .as_ref()
+                            .map(|source| source.color)
+                            .unwrap_or(ERROR_COLOR);
+                        ui.label(
+                            egui::RichText::new(tr_fmt!(
+                                "Modulation cable — {}",
+                                "Câble de modulation — {}",
+                                source_name
+                            ))
+                            .strong()
+                            .color(source_color),
+                        );
+                        let target_node_name = find_node(graph, key.node)
+                            .map(|node| node.name.clone())
+                            .unwrap_or_else(|| {
+                                tr("Missing target node", "Nœud cible manquant").to_string()
+                            });
+                        ui.small(tr_fmt!(
+                            "Target: {}",
+                            "Cible : {}",
+                            target_node_name
+                        ));
+                        let total = modulation_rows.len();
+                        let mut page = menu.modulation_page.min(total.saturating_sub(1));
+                        if total > 1 {
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(page > 0, egui::Button::new("◀"))
+                                    .on_hover_text(tr(
+                                        "Previous assigned parameter",
+                                        "Paramètre assigné précédent",
+                                    ))
+                                    .clicked()
+                                {
+                                    page -= 1;
+                                }
+                                ui.label(tr_fmt!(
+                                    "Page {} / {}",
+                                    "Page {} / {}",
+                                    page + 1,
+                                    total
+                                ));
+                                if ui
+                                    .add_enabled(
+                                        page + 1 < total,
+                                        egui::Button::new("▶"),
+                                    )
+                                    .on_hover_text(tr(
+                                        "Next assigned parameter",
+                                        "Paramètre assigné suivant",
+                                    ))
+                                    .clicked()
+                                {
+                                    page += 1;
+                                }
+                            });
+                        }
+                        menu.modulation_page = page;
+                        ui.separator();
+                        let Some(assignment) = modulation_rows.get(page) else {
+                            return;
+                        };
+                        let mut edited = assignment.clone();
+                        let mut changed = false;
+                        let mut remove = false;
+                        let sources = modulation_sources(graph);
+                        let cc_sources = all_midi_cc_sources(graph);
+                        let source_counts: HashMap<MacroId, usize> = sources
+                            .iter()
+                            .chain(cc_sources.iter())
+                            .map(|source| (source.id, macro_assignment_count(graph, source.id)))
+                            .collect();
+                        let target = find_macro_param(
+                            graph,
+                            assignment.node,
+                            assignment.parameter,
+                        );
+                        let target_valid = target.is_some();
+                        let target_unset =
+                            assignment.parameter == UNSET_TARGET_PARAMETER;
+                        let selected_node = find_node(graph, assignment.node);
+                        egui::Grid::new((
+                            "together_modulation_menu_grid",
+                            assignment.id,
+                        ))
+                        .num_columns(2)
+                        .spacing([10.0, 6.0])
+                        .show(ui, |ui| {
+                            // Source dropdown (macros, modulators and MIDI CCs).
+                            ui.label(tr("Source", "Source"));
+                            let macro_text = match find_source_view(graph, edited.macro_id) {
+                                Some(definition) => egui::RichText::new(&definition.name)
+                                    .color(definition.color),
+                                None => egui::RichText::new(tr(
+                                    "missing source",
+                                    "source manquante",
+                                ))
+                                .color(ERROR_COLOR),
+                            };
+                            egui::ComboBox::from_id_salt((
+                                "together_modulation_menu_source",
+                                assignment.id,
+                            ))
+                            .selected_text(macro_text)
+                            .width(170.0)
+                            .height(320.0)
+                            .show_ui(ui, |ui| {
+                                for (candidate_index, candidate) in sources
+                                    .iter()
+                                    .chain(cc_sources.iter())
+                                    .enumerate()
+                                {
+                                    if candidate_index == sources.len() {
+                                        ui.separator();
+                                        ui.label(
+                                            egui::RichText::new(tr(
+                                                "MIDI CC (incoming DAW MIDI)",
+                                                "MIDI CC (MIDI entrant du DAW)",
+                                            ))
+                                            .small()
+                                            .color(TEXT_DIM),
+                                        );
+                                    }
+                                    let is_current = candidate.id == edited.macro_id;
+                                    let count = source_counts
+                                        .get(&candidate.id)
+                                        .copied()
+                                        .unwrap_or(0);
+                                    let full =
+                                        count >= MAX_ASSIGNMENTS_PER_MACRO && !is_current;
+                                    let kind_label = if candidate.midi_cc {
+                                        "MIDI CC"
+                                    } else if candidate.modulator {
+                                        "modulateur"
+                                    } else {
+                                        "macro"
+                                    };
+                                    let label = if full {
+                                        tr_fmt!(
+                                            "{} · {} ({}/{}, full)",
+                                            "{} · {} ({}/{}, complet)",
+                                            candidate.name,
+                                            kind_label,
+                                            count,
+                                            MAX_ASSIGNMENTS_PER_MACRO
+                                        )
+                                    } else {
+                                        format!(
+                                            "{} · {} ({}/{})",
+                                            candidate.name,
+                                            kind_label,
+                                            count,
+                                            MAX_ASSIGNMENTS_PER_MACRO
+                                        )
+                                    };
+                                    let text = egui::RichText::new(label)
+                                        .color(candidate.color);
+                                    let response = ui
+                                        .add_enabled_ui(!full, |ui| {
+                                            ui.selectable_label(is_current, text)
+                                        })
+                                        .inner;
+                                    if response.clicked() && !is_current {
+                                        edited.macro_id = candidate.id;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                            ui.end_row();
+
+                            // Target node dropdown.
+                            ui.label(tr("Target node", "Nœud cible"));
+                            let node_text = match selected_node {
+                                Some(node) => {
+                                    egui::RichText::new(&node.name).color(TEXT_COLOR)
+                                }
+                                None => egui::RichText::new(tr(
+                                    "missing target node",
+                                    "nœud cible manquant",
+                                ))
+                                .color(ERROR_COLOR),
+                            };
+                            egui::ComboBox::from_id_salt((
+                                "together_modulation_menu_node",
+                                assignment.id,
+                            ))
+                            .selected_text(node_text)
+                            .width(170.0)
+                            .show_ui(ui, |ui| {
+                                for node in &graph.nodes {
+                                    if !matches!(
+                                        node.kind,
+                                        NodeKind::Plugin | NodeKind::Module
+                                    ) || node.parameters.is_empty()
+                                    {
+                                        continue;
+                                    }
+                                    let selected = node.id == edited.node;
+                                    if ui
+                                        .selectable_label(selected, &node.name)
+                                        .clicked()
+                                        && !selected
+                                    {
+                                        edited.node = node.id;
+                                        edited.parameter = UNSET_TARGET_PARAMETER;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                            ui.end_row();
+
+                            // Target parameter dropdown (same behavior as the Matrix).
+                            ui.label(tr("Target parameter", "Paramètre cible"));
+                            let param_text = if target_unset {
+                                egui::RichText::new(tr(
+                                    "Choose parameter…",
+                                    "Choisir un paramètre…",
+                                ))
+                                .color(TEXT_DIM)
+                            } else {
+                                match target {
+                                    Some((_, param)) => {
+                                        egui::RichText::new(&param.title)
+                                            .color(TEXT_COLOR)
+                                    }
+                                    None => egui::RichText::new(tr(
+                                        "missing target",
+                                        "cible manquante",
+                                    ))
+                                    .color(ERROR_COLOR),
+                                }
+                            };
+                            egui::ComboBox::from_id_salt((
+                                "together_modulation_menu_param",
+                                assignment.id,
+                            ))
+                            .selected_text(param_text)
+                            .width(170.0)
+                            .height(280.0)
+                            .show_ui(ui, |ui| {
+                                if let Some(node) = find_node(graph, edited.node) {
+                                    if let Some(picked) = macro_param_options_ui(
+                                        ui,
+                                        &node.parameters,
+                                        edited.parameter,
+                                        assignment.id,
+                                    ) {
+                                        edited.parameter = picked;
+                                        changed = true;
+                                    }
+                                } else {
+                                    ui.label(
+                                        egui::RichText::new(tr(
+                                            "Target node not found",
+                                            "Nœud cible introuvable",
+                                        ))
+                                        .small()
+                                        .color(TEXT_DIM),
+                                    );
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label("Minimum");
+                            let mut min_pct = edited.min * 100.0;
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut min_pct)
+                                        .range(0.0..=100.0)
+                                        .speed(1.0)
+                                        .fixed_decimals(0)
+                                        .suffix(" %"),
+                                )
+                                .changed()
+                            {
+                                let value = (min_pct / 100.0).clamp(0.0, 1.0);
+                                if (edited.min - value).abs() > 1e-4 {
+                                    edited.min = value;
+                                    changed = true;
+                                }
+                            }
+                            ui.end_row();
+
+                            ui.label("Maximum");
+                            let mut max_pct = edited.max * 100.0;
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut max_pct)
+                                        .range(0.0..=100.0)
+                                        .speed(1.0)
+                                        .fixed_decimals(0)
+                                        .suffix(" %"),
+                                )
+                                .changed()
+                            {
+                                let value = (max_pct / 100.0).clamp(0.0, 1.0);
+                                if (edited.max - value).abs() > 1e-4 {
+                                    edited.max = value;
+                                    changed = true;
+                                }
+                            }
+                            ui.end_row();
+
+                            ui.label(tr("Curve", "Courbe"));
+                            egui::ComboBox::from_id_salt((
+                                "together_modulation_menu_curve",
+                                assignment.id,
+                            ))
+                            .selected_text(curve_label(edited.curve))
+                            .width(110.0)
+                            .show_ui(ui, |ui| {
+                                for curve in [MacroCurve::Linear, MacroCurve::Inverted] {
+                                    if ui
+                                        .selectable_label(
+                                            edited.curve == curve,
+                                            curve_label(curve),
+                                        )
+                                        .clicked()
+                                        && edited.curve != curve
+                                    {
+                                        edited.curve = curve;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label(tr("Current value", "Valeur actuelle"));
+                            let shared_target = target_valid
+                                && graph
+                                    .macro_assignments
+                                    .iter()
+                                    .filter(|entry| {
+                                        entry.enabled
+                                            && entry.node == assignment.node
+                                            && entry.parameter == assignment.parameter
+                                    })
+                                    .count()
+                                    > 1;
+                            let current_text = if !target_valid {
+                                "—".to_string()
+                            } else {
+                                match source_view
+                                    .as_ref()
+                                    .map(|source| source.value)
+                                    .and_then(|value| assignment.contribution(value))
+                                {
+                                    Some(value) if shared_target => {
+                                        format!("{:.1} % · Σ", value * 100.0)
+                                    }
+                                    Some(value) => format!("{:.1} %", value * 100.0),
+                                    None => tr("disabled", "désactivée").to_string(),
+                                }
+                            };
+                            ui.label(
+                                egui::RichText::new(current_text)
+                                    .monospace()
+                                    .color(if target_valid { TEXT_COLOR } else { TEXT_DIM }),
+                            );
+                            ui.end_row();
+
+                            ui.label(tr("Enabled", "Activée"));
+                            let mut enabled = assignment.enabled;
+                            if ui.checkbox(&mut enabled, "").changed() {
+                                edited.enabled = enabled;
+                                changed = true;
+                            }
+                            ui.end_row();
+
+                            ui.label("");
+                            if ui
+                                .button(tr("Delete", "Supprimer"))
+                                .on_hover_text(tr(
+                                    "Delete this assignment",
+                                    "Supprimer cette assignation",
+                                ))
+                                .clicked()
+                            {
+                                remove = true;
+                            }
+                            ui.end_row();
+                        });
+                        if remove {
+                            modulation_remove = Some(assignment.id);
+                        } else if changed {
+                            modulation_update = Some(edited);
+                        }
+                    }
                 }
             });
         });
 
     let menu_rect = area.response.rect;
     canvas.menu_rect = Some(menu_rect);
+    if let Some(current) = canvas.menu.as_mut() {
+        current.modulation_page = menu.modulation_page;
+    }
+    if let Some(assignment) = modulation_update {
+        shared.request_update_macro_assignment(assignment);
+    }
+    if let Some(assignment_id) = modulation_remove {
+        shared.request_remove_macro_assignment(assignment_id);
+    }
 
     if canvas.menu_fresh {
         canvas.menu_fresh = false;
@@ -9059,7 +9818,10 @@ fn show_context_menu(
                 || input.pointer.button_released(PointerButton::Primary)
                 || input.pointer.button_pressed(PointerButton::Secondary)
         });
-        if clicked && pointer.is_some_and(|p| !menu_rect.contains(p)) {
+        if clicked
+            && !popup_was_open
+            && pointer.is_some_and(|p| !menu_rect.contains(p))
+        {
             canvas.menu = None;
             canvas.menu_rect = None;
             return;
@@ -9268,6 +10030,8 @@ fn draw_canvas_inner(
     };
     let layouts = build_layouts(&state.canvas, graph);
     let ports: Vec<PortLayout> = layouts.iter().flat_map(|l| l.ports.iter().cloned()).collect();
+    let modulation_cables =
+        build_modulation_cables(&state.canvas, graph, canvas_rect, origin, view, &layouts);
 
     // Pointer-derived paint highlights (suppressed while hovering an overlay or panning).
     let paint_overlay_rects: Vec<Rect> = [
@@ -9290,13 +10054,14 @@ fn draw_canvas_inner(
                 .any(|rect| rect.contains(*p))
     });
     let hovered_hit = pointer_over_canvas.map(|pointer| {
-        hit_test(
+        hit_test_with_modulation(
             pointer,
             origin,
             view,
             &layouts,
             &ports,
             &graph.connections,
+            &modulation_cables,
         )
     });
     let hovered_port = pointer_over_canvas
@@ -9338,6 +10103,14 @@ fn draw_canvas_inner(
     };
     let hovered_connection = match hovered_hit {
         Some(Hit::Cable(connection)) => Some(connection),
+        _ => None,
+    };
+    let hovered_modulation = match hovered_hit {
+        Some(Hit::ModulationCable(key)) => Some(key),
+        _ => None,
+    };
+    let active_modulation = match state.canvas.menu.map(|menu| menu.target) {
+        Some(MenuTarget::ModulationCable(key)) => Some(key),
         _ => None,
     };
 
@@ -9396,6 +10169,30 @@ fn draw_canvas_inner(
             pointer_over_canvas,
             graph.sample_rate as f32,
             sequencer_page,
+        );
+    }
+
+    // Matrix modulation cables: purple (Color 5) at 40% opacity, painted above the cards and
+    // below the regular audio/MIDI cables. The painter clip is extended over the macro strip so
+    // macro-sourced cables visibly start at their knob.
+    let modulation_clip = state
+        .canvas
+        .macro_strip_rect
+        .map(|strip_rect| canvas_rect.union(strip_rect))
+        .unwrap_or(canvas_rect);
+    let modulation_painter = ui.painter().with_clip_rect(modulation_clip);
+    for cable in &modulation_cables {
+        let highlighted =
+            hovered_modulation == Some(cable.key) || active_modulation == Some(cable.key);
+        let width = if highlighted { 2.8 } else { 1.8 };
+        paint_cubic_cable(
+            &modulation_painter,
+            cable.from,
+            cable.c1,
+            cable.c2,
+            cable.to,
+            modulation_cable_color(),
+            width,
         );
     }
 
@@ -9556,6 +10353,16 @@ fn draw_canvas_inner(
         hovered_port,
         cable_target,
         drag_cable_origin,
+    );
+    paint_modulation_connectors(
+        &painter,
+        origin,
+        view,
+        &layouts,
+        graph,
+        &modulation_cables,
+        hovered_modulation,
+        active_modulation,
     );
     if let Some(port_origin) = drag_cable_origin {
         if let Some(origin_center) = find_port_center(
@@ -10941,6 +11748,8 @@ fn draw_macro_strip(
     let total_width = ui.available_width();
     let (strip_rect, _) = ui.allocate_exact_size(vec2(total_width, MACRO_STRIP_HEIGHT), Sense::hover());
     ui.painter().rect_filled(strip_rect, 0.0, PANEL_ALT);
+    state.canvas.macro_strip_rect = Some(strip_rect);
+    state.canvas.macro_knob_anchors.clear();
     let inner_rect = strip_rect.shrink2(vec2(CONTENT_EDGE_PAD, 4.0));
     let controls_height = MACRO_TEXT_BUTTON_HEIGHT;
     let controls_rect = Rect::from_min_max(
@@ -11207,6 +12016,10 @@ fn draw_macro_strip(
                                 RotaryKnob::new(&mut value, 0.0..=1.0)
                                     .color(color)
                                     .size(42.0),
+                            );
+                            state.canvas.macro_knob_anchors.insert(
+                                definition.id,
+                                pos2(knob.rect.center().x, knob.rect.max.y),
                             );
                             if knob.changed() {
                                 definition.set_value(value);
@@ -18126,6 +18939,198 @@ mod tests {
     }
 
     #[test]
+    fn matrix_assignments_render_as_purple_modulation_cables_with_left_connectors_and_paged_menu() {
+        assert_eq!(
+            MODULATION_CABLE_RGB, MACRO_COLOR_PALETTE[4],
+            "modulation cables must use Color 5 of the macro palette"
+        );
+        assert_eq!(MODULATION_CABLE_ALPHA, 102, "40 % of 255");
+        let [r, g, b, a] = modulation_cable_color().to_srgba_unmultiplied();
+        assert!((i32::from(r) - 155).abs() <= 2);
+        assert!((i32::from(g) - 92).abs() <= 2);
+        assert_eq!(b, 255);
+        assert_eq!(a, 102);
+
+        let host_params = Arc::new(HostParamState::new());
+        let slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        let shared = Arc::clone(slot.shared());
+        let macro_info = macro_info_for_test(1, "Macro 1", 2);
+        let mut graph = graph_with_parameters(
+            |node| {
+                if node == 3 {
+                    vec![
+                        param_info(10, "Cutoff"),
+                        param_info(11, "Resonance"),
+                    ]
+                } else {
+                    Vec::new()
+                }
+            },
+            &[("Synth", 3)],
+            vec![macro_info],
+            vec![
+                MacroAssignment {
+                    id: 1,
+                    macro_id: 1,
+                    node: 3,
+                    parameter: 10,
+                    min: 0.0,
+                    max: 1.0,
+                    curve: MacroCurve::Linear,
+                    enabled: true,
+                },
+                MacroAssignment {
+                    id: 2,
+                    macro_id: 1,
+                    node: 3,
+                    parameter: 11,
+                    min: 0.0,
+                    max: 1.0,
+                    curve: MacroCurve::Linear,
+                    enabled: true,
+                },
+            ],
+        );
+        graph.nodes[0].position = (460.0, 260.0);
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        state
+            .canvas
+            .macro_knob_anchors
+            .insert(1, pos2(120.0, 40.0));
+        let run = |state: &mut UiState, events: Vec<egui::Event>, time: f64| {
+            headless_canvas_frame_with_input(
+                &ctx,
+                state,
+                &shared,
+                &status,
+                events,
+                Some(time),
+                Modifiers::NONE,
+            )
+        };
+        let _ = run(&mut state, Vec::new(), 0.0);
+        let geometry = state.canvas_geometry.expect("canvas geometry");
+        let graph = status.graph.as_ref().expect("graph");
+        let layouts = build_layouts(&state.canvas, graph);
+        let target_layout = layouts
+            .iter()
+            .find(|layout| layout.id == 3)
+            .expect("target layout");
+        let target_connector = modulation_target_connector_center(target_layout.rect);
+        assert_eq!(target_connector.x, target_layout.rect.min.x);
+        let cables = build_modulation_cables(
+            &state.canvas,
+            graph,
+            geometry.rect,
+            geometry.origin,
+            geometry.view,
+            &layouts,
+        );
+        assert_eq!(cables.len(), 1, "both rows share one source/target cable");
+        let cable = cables[0];
+        assert_eq!(
+            cable.key,
+            ModulationCableKey {
+                source: 1,
+                node: 3
+            }
+        );
+        assert_eq!(
+            cable.to,
+            to_screen(geometry.origin, geometry.view, target_connector)
+        );
+        assert_eq!(cable.from, pos2(120.0, 40.0));
+        let midpoint = cubic_bezier(cable.from, cable.c1, cable.c2, cable.to, 0.5);
+
+        let _ = run(
+            &mut state,
+            vec![
+                egui::Event::PointerMoved(midpoint),
+                pointer_button_event(midpoint, PointerButton::Secondary, true),
+            ],
+            0.1,
+        );
+        let _ = run(
+            &mut state,
+            vec![pointer_button_event(
+                midpoint,
+                PointerButton::Secondary,
+                false,
+            )],
+            0.15,
+        );
+        assert!(
+            matches!(
+                state.canvas.menu.map(|menu| menu.target),
+                Some(MenuTarget::ModulationCable(key))
+                    if key
+                        == ModulationCableKey {
+                            source: 1,
+                            node: 3
+                        }
+            ),
+            "right-clicking the modulation cable must open its assignment menu"
+        );
+        let page_one = run(&mut state, Vec::new(), 0.2);
+        for expected in [
+            "Page 1 / 2",
+            "Cutoff",
+            "Source",
+            "Target node",
+            "Target parameter",
+            "Minimum",
+            "Maximum",
+            "Curve",
+            "Current value",
+            "Enabled",
+            "Delete",
+        ] {
+            assert!(
+                rendered_text_center(&page_one, expected).is_some(),
+                "modulation cable menu should show the Matrix field {expected:?}"
+            );
+        }
+        assert_eq!(
+            state.canvas.menu.map(|menu| menu.modulation_page),
+            Some(0)
+        );
+
+        let next = rendered_text_center(&page_one, "▶")
+            .expect("multiple assignments on one cable expose a next-page button");
+        let _ = run(
+            &mut state,
+            vec![
+                egui::Event::PointerMoved(next),
+                pointer_button_event(next, PointerButton::Primary, true),
+            ],
+            0.25,
+        );
+        let _ = run(
+            &mut state,
+            vec![pointer_button_event(next, PointerButton::Primary, false)],
+            0.3,
+        );
+        assert_eq!(
+            state.canvas.menu.map(|menu| menu.modulation_page),
+            Some(1),
+            "next-page button must switch to the second assigned parameter"
+        );
+        let page_two = run(&mut state, Vec::new(), 0.35);
+        assert!(rendered_text_center(&page_two, "Page 2 / 2").is_some());
+        assert!(rendered_text_center(&page_two, "Resonance").is_some());
+        assert!(rendered_text_center(&page_two, "Cutoff").is_none());
+        drop(slot);
+    }
+
+    #[test]
     fn right_clicking_the_output_node_offers_to_add_and_remove_daw_outputs() {
         let output_id = host_core::graph::OUTPUT_NODE_ID;
         let host_params = Arc::new(HostParamState::new());
@@ -20569,6 +21574,7 @@ mod tests {
             screen_pos: pos2(180.0, 140.0),
             canvas_pos: (20.0, 20.0),
             target: MenuTarget::Connection(connection),
+            modulation_page: 0,
         });
         state.canvas.menu_fresh = true;
         headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
