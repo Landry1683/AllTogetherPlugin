@@ -26,8 +26,8 @@ use host_core::graph::{
 use host_core::i18n::{language, set_language, tr, Language};
 use host_core::tr_fmt;
 use host_core::macros::{
-    MacroAssignment, MacroAssignmentId, MacroCurve, MacroId, MAX_ASSIGNMENTS_PER_MACRO,
-    UNSET_TARGET_PARAMETER,
+    MacroAssignment, MacroAssignmentId, MacroCurve, MacroId, MACRO_POOL_COUNT,
+    MAX_ASSIGNMENTS_PER_MACRO, UNSET_TARGET_PARAMETER,
 };
 #[cfg(test)]
 use host_core::macros::MidiCcState;
@@ -17151,16 +17151,25 @@ pub fn ui_update(
                 }
             }
         }
-        // Whenever the macro order / pool membership changes (restore, reorder, add/remove),
-        // resynchronize the DAW pool parameters with the macros now occupying slots 0..16.
+        // Whenever the macro order / pool membership changes (restore, reorder, add/remove), or
+        // the loader programmatically adapts a macro value (for example when a new assignment
+        // copies the target parameter's current value), resynchronize the matching DAW pool
+        // parameters with the macros now occupying slots 0..16.
         let pool_signature: Vec<(MacroId, Option<usize>)> = graph
             .macros
             .iter()
             .map(|definition| (definition.id, definition.pool_slot))
             .collect();
+        let mut slots_to_sync = shared.take_macro_pool_sync_mask();
         if state.macro_pool_signature != pool_signature {
             state.macro_pool_signature = pool_signature;
+            slots_to_sync = (1u32 << MACRO_POOL_COUNT) - 1;
+        }
+        if slots_to_sync != 0 {
             for (slot, pool_param) in params.macro_pool.iter().enumerate() {
+                if slots_to_sync & (1u32 << slot) == 0 {
+                    continue;
+                }
                 let param = &pool_param.value;
                 let value = graph
                     .macros
@@ -24252,9 +24261,11 @@ mod tests {
             .find(|node| node.module_kind == Some(ModuleKind::Utility))
             .expect("utility node")
             .id;
-        graph.macros[0].set_value(0.25);
         shared.request_add_macro_assignment(graph.macros[0].id, utility_id, 1);
         let graph = wait_for_graph(&shared, |graph| graph.macro_assignments.len() == 1);
+        // Move the macro after assignment (assigning it first adapts the macro value to the
+        // current module parameter value).
+        graph.macros[0].set_value(0.25);
         let modulation = module_parameter_modulation(&graph, utility_id, 1);
         assert_eq!(modulation.sources.len(), 1);
         assert!(modulation.sources[0].1);

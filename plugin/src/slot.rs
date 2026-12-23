@@ -34,9 +34,9 @@ use host_core::graph::{
     INPUT_NODE_ID, MAX_LATENCY_SAMPLES, MAX_OUTPUT_PORTS, MIDI_BLOCK_CAPACITY, OUTPUT_NODE_ID,
 };
 use host_core::macros::{
-    load_macro_value, store_macro_value, MacroAssignment, MacroAssignmentId, MacroCurve,
-    MacroDefinition, MacroId, MacroPlan, MidiCcState, NodeMacroContext, MACRO_POOL_COUNT,
-    MAX_ASSIGNMENTS_PER_MACRO, UNSET_TARGET_PARAMETER,
+    load_macro_value, sanitize_unit, store_macro_value, MacroAssignment, MacroAssignmentId,
+    MacroCurve, MacroDefinition, MacroId, MacroPlan, MidiCcState, NodeMacroContext,
+    MACRO_POOL_COUNT, MAX_ASSIGNMENTS_PER_MACRO, UNSET_TARGET_PARAMETER,
 };
 use host_core::modules::{
     create_builtin_module, is_midi_cc_source_id, is_modulator_source_id, midi_cc_source_controller,
@@ -900,6 +900,16 @@ impl HostedPluginCore {
         let inner = unsafe { &*self.inner.get() };
         inner.plugin.latency_samples()
     }
+
+    /// Reads the current normalized value of parameter `id`. Loader thread only, and only while
+    /// the audio thread is paused or no compiled graph using this core is installed (same
+    /// precondition as `capture_state`).
+    fn parameter_value(&self, id: ParamId) -> Option<f64> {
+        // SAFETY: the safety precondition above guarantees no audio-thread access to `inner`
+        // while this shared reference is read.
+        let inner = unsafe { &*self.inner.get() };
+        inner.plugin.parameter_value(id).ok()
+    }
 }
 
 /// Last value and per-block aggregate of one parameter targeted by macro assignments on a plugin
@@ -1569,6 +1579,10 @@ pub struct SlotShared {
     /// Incremented after every `SlotStatus` update so the UI can reuse its snapshot instead of
     /// cloning the full graph description every frame (lock-free revision check).
     status_revision: AtomicU64,
+    /// Bitmask of DAW macro-pool slots whose macro value was changed programmatically by the
+    /// loader (for example when a new assignment adapts the macro to the plugin parameter value).
+    /// Consumed once by the UI thread with `ParamSetter` so the host parameter follows.
+    macro_pool_sync: AtomicU32,
 }
 
 impl SlotShared {
@@ -1598,6 +1612,19 @@ impl SlotShared {
 
     fn set_latency_samples(&self, samples: u32) {
         self.latency_samples.store(samples, Ordering::Release);
+    }
+
+    /// Marks one DAW macro pool slot for resynchronisation by the UI thread. Loader thread only.
+    fn mark_macro_pool_sync(&self, slot: usize) {
+        if slot < MACRO_POOL_COUNT {
+            self.macro_pool_sync.fetch_or(1u32 << slot, Ordering::Release);
+        }
+    }
+
+    /// Returns and clears the macro pool slots whose values need to be pushed to the host
+    /// parameters (`ParamSetter`). UI thread only.
+    pub fn take_macro_pool_sync_mask(&self) -> u32 {
+        self.macro_pool_sync.swap(0, Ordering::AcqRel)
     }
 
     /// Editor handles of every loaded plugin node, if any (UI/main thread only).
@@ -3510,6 +3537,59 @@ impl Loader {
         host_core::service_editor_host_thread();
     }
 
+    /// Current normalized value of a macro assignment target. Used when a macro is assigned to a
+    /// parameter so the macro knob adapts to the parameter's present value instead of moving the
+    /// parameter to the macro's previous value.
+    fn current_target_parameter_value(&mut self, node: NodeId, parameter: ParamId) -> Option<f32> {
+        let plan_node = self.plan.node(node)?;
+        match &plan_node.kind {
+            PlanKind::Module(module) => {
+                module_parameter_descriptor(module.kind, parameter)?;
+                Some(sanitize_unit(module.state.parameter(parameter)))
+            }
+            PlanKind::Plugin(_) => {
+                let live = self.live_plugins.get(&node).cloned()?;
+                let graph_idle = self.shared.active.load(Ordering::Acquire).is_null()
+                    && self.shared.staging.load(Ordering::Acquire).is_null();
+                if graph_idle {
+                    if let Some(value) = live.core.parameter_value(parameter) {
+                        return Some(sanitize_unit(value as f32));
+                    }
+                } else if self
+                    .shared
+                    .pause_for_state_capture(Duration::from_millis(120))
+                {
+                    let value = live.core.parameter_value(parameter);
+                    self.shared.resume_after_state_capture();
+                    if let Some(value) = value {
+                        return Some(sanitize_unit(value as f32));
+                    }
+                }
+                // Audio thread did not pause in time (or the plugin rejected the query): fall
+                // back to the value cached by the last build, then to the parameter default.
+                live.param_values
+                    .iter()
+                    .find(|(id, _, _)| *id == parameter)
+                    .map(|(_, value, _)| sanitize_unit(*value as f32))
+                    .or_else(|| {
+                        live.macro_params
+                            .iter()
+                            .find(|param| param.id == parameter)
+                            .map(|param| sanitize_unit(param.default_normalized as f32))
+                    })
+            }
+            _ => None,
+        }
+    }
+
+    /// Asks the UI thread to push the adapted macro value back to the matching DAW macro pool
+    /// parameter on its next frame.
+    fn request_macro_pool_sync(&self, macro_id: MacroId) {
+        if let Some(slot) = self.plan.macro_index(macro_id) {
+            self.shared.mark_macro_pool_sync(slot);
+        }
+    }
+
     fn handle(&mut self, command: LoaderCommand) {
         match command {
             LoaderCommand::Activate {
@@ -4298,61 +4378,104 @@ impl Loader {
                 node,
                 parameter,
             } => {
-                self.mutate_plan(|plan| {
-                    if !plan.valid_modulation_source(macro_id) {
-                        return Err(tr("Modulation source not found", "Source de modulation introuvable").to_string());
-                    }
-                    let Some(plan_node) = plan.node(node) else {
-                        return Err(tr_fmt!("Unknown target node {node}", "Nœud cible {node} inconnu"));
-                    };
-                    match &plan_node.kind {
-                        PlanKind::Plugin(_) => {}
-                        PlanKind::Module(module) => {
-                            if parameter != UNSET_TARGET_PARAMETER
-                                && module_parameter_descriptor(module.kind, parameter).is_none()
-                            {
-                                return Err(tr("Unknown target parameter on this module", "Paramètre cible inconnu sur ce module").to_string());
+                // Assigning a macro to a parameter starts the macro at the parameter's current
+                // value, so the plugin sound does not jump to the macro button's previous value.
+                let adapted_value = if parameter != UNSET_TARGET_PARAMETER
+                    && self.plan.macro_exists(macro_id)
+                {
+                    self.current_target_parameter_value(node, parameter)
+                } else {
+                    None
+                };
+                let previous_macro_value = self
+                    .plan
+                    .macros
+                    .iter()
+                    .find(|definition| definition.id == macro_id)
+                    .map(MacroDefinition::value);
+                let succeeded = self.mutate_plan_with_history(
+                    |plan| {
+                        if !plan.valid_modulation_source(macro_id) {
+                            return Err(tr("Modulation source not found", "Source de modulation introuvable").to_string());
+                        }
+                        let Some(plan_node) = plan.node(node) else {
+                            return Err(tr_fmt!("Unknown target node {node}", "Nœud cible {node} inconnu"));
+                        };
+                        match &plan_node.kind {
+                            PlanKind::Plugin(_) => {}
+                            PlanKind::Module(module) => {
+                                if parameter != UNSET_TARGET_PARAMETER
+                                    && module_parameter_descriptor(module.kind, parameter).is_none()
+                                {
+                                    return Err(tr("Unknown target parameter on this module", "Paramètre cible inconnu sur ce module").to_string());
+                                }
+                            }
+                            _ => {
+                                return Err(
+                                    tr("A modulation target must be a plugin or module node", "La cible d'une modulation doit être un nœud plugin ou module")
+                                        .to_string(),
+                                )
                             }
                         }
-                        _ => {
-                            return Err(
-                                tr("A modulation target must be a plugin or module node", "La cible d'une modulation doit être un nœud plugin ou module")
-                                    .to_string(),
-                            )
+                        if parameter != UNSET_TARGET_PARAMETER
+                            && plan.macro_assignments.iter().any(|assignment| {
+                                assignment.macro_id == macro_id
+                                    && assignment.node == node
+                                    && assignment.parameter == parameter
+                            })
+                        {
+                            return Err(tr("This assignment already exists", "Cette assignation existe déjà").to_string());
+                        }
+                        let count = plan
+                            .macro_assignments
+                            .iter()
+                            .filter(|assignment| assignment.macro_id == macro_id)
+                            .count();
+                        if count >= MAX_ASSIGNMENTS_PER_MACRO {
+                            return Err(tr_fmt!(
+                                "This macro already has {MAX_ASSIGNMENTS_PER_MACRO} assignments (maximum {MAX_ASSIGNMENTS_PER_MACRO})", "Cette macro a déjà {MAX_ASSIGNMENTS_PER_MACRO} assignations (maximum {MAX_ASSIGNMENTS_PER_MACRO})"
+                            ));
+                        }
+                        let id = plan.allocate_macro_assignment_id();
+                        plan.macro_assignments.push(MacroAssignment {
+                            id,
+                            macro_id,
+                            node,
+                            parameter,
+                            min: 0.0,
+                            max: 1.0,
+                            curve: MacroCurve::Linear,
+                            enabled: true,
+                        });
+                        if let Some(value) = adapted_value {
+                            if let Some(definition) = plan
+                                .macros
+                                .iter()
+                                .find(|definition| definition.id == macro_id)
+                            {
+                                definition.set_value(value);
+                            }
+                        }
+                        Ok(())
+                    },
+                    true,
+                );
+                if succeeded {
+                    if adapted_value.is_some() {
+                        self.request_macro_pool_sync(macro_id);
+                    }
+                } else if adapted_value.is_some() {
+                    if let Some(previous) = previous_macro_value {
+                        if let Some(definition) = self
+                            .plan
+                            .macros
+                            .iter()
+                            .find(|definition| definition.id == macro_id)
+                        {
+                            definition.set_value(previous);
                         }
                     }
-                    if parameter != UNSET_TARGET_PARAMETER
-                        && plan.macro_assignments.iter().any(|assignment| {
-                            assignment.macro_id == macro_id
-                                && assignment.node == node
-                                && assignment.parameter == parameter
-                        })
-                    {
-                        return Err(tr("This assignment already exists", "Cette assignation existe déjà").to_string());
-                    }
-                    let count = plan
-                        .macro_assignments
-                        .iter()
-                        .filter(|assignment| assignment.macro_id == macro_id)
-                        .count();
-                    if count >= MAX_ASSIGNMENTS_PER_MACRO {
-                        return Err(tr_fmt!(
-                            "This macro already has {MAX_ASSIGNMENTS_PER_MACRO} assignments (maximum {MAX_ASSIGNMENTS_PER_MACRO})", "Cette macro a déjà {MAX_ASSIGNMENTS_PER_MACRO} assignations (maximum {MAX_ASSIGNMENTS_PER_MACRO})"
-                        ));
-                    }
-                    let id = plan.allocate_macro_assignment_id();
-                    plan.macro_assignments.push(MacroAssignment {
-                        id,
-                        macro_id,
-                        node,
-                        parameter,
-                        min: 0.0,
-                        max: 1.0,
-                        curve: MacroCurve::Linear,
-                        enabled: true,
-                    });
-                    Ok(())
-                });
+                }
             }
             LoaderCommand::UpdateMacroAssignment { assignment } => {
                 let sanitized = assignment.sanitized();
@@ -4368,6 +4491,25 @@ impl Loader {
                 if *existing == sanitized {
                     return;
                 }
+                let previous_assignment = existing.clone();
+                let new_assignment = previous_assignment.macro_id != sanitized.macro_id
+                    || previous_assignment.node != sanitized.node
+                    || previous_assignment.parameter != sanitized.parameter;
+                let adapted_macro_id = sanitized.macro_id;
+                let adapted_value = if new_assignment
+                    && sanitized.parameter != UNSET_TARGET_PARAMETER
+                    && self.plan.macro_exists(adapted_macro_id)
+                {
+                    self.current_target_parameter_value(sanitized.node, sanitized.parameter)
+                } else {
+                    None
+                };
+                let previous_macro_value = self
+                    .plan
+                    .macros
+                    .iter()
+                    .find(|definition| definition.id == adapted_macro_id)
+                    .map(MacroDefinition::value);
                 let now = Instant::now();
                 let coalesce = !self.undo_stack.is_empty()
                     && self.last_macro_update.is_some_and(|(id, at)| {
@@ -4438,12 +4580,35 @@ impl Loader {
                             }
                         }
                         plan.macro_assignments[position] = sanitized_for_closure;
+                        if let Some(value) = adapted_value {
+                            if let Some(definition) = plan
+                                .macros
+                                .iter()
+                                .find(|definition| definition.id == adapted_macro_id)
+                            {
+                                definition.set_value(value);
+                            }
+                        }
                         Ok(())
                     },
                     !coalesce,
                 );
                 if succeeded {
                     self.last_macro_update = Some((assignment_id, Instant::now()));
+                    if adapted_value.is_some() {
+                        self.request_macro_pool_sync(adapted_macro_id);
+                    }
+                } else if adapted_value.is_some() {
+                    if let Some(previous) = previous_macro_value {
+                        if let Some(definition) = self
+                            .plan
+                            .macros
+                            .iter()
+                            .find(|definition| definition.id == adapted_macro_id)
+                        {
+                            definition.set_value(previous);
+                        }
+                    }
                 }
             }
             LoaderCommand::RemoveMacroAssignment { assignment_id } => {
@@ -6051,6 +6216,7 @@ impl PluginSlot {
             command_tx: Mutex::new(tx),
             status: Mutex::new(SlotStatus::default()),
             status_revision: AtomicU64::new(0),
+            macro_pool_sync: AtomicU32::new(0),
         });
         let persist = PersistedPatch::new(
             Arc::clone(&shared),
@@ -9822,6 +9988,97 @@ mod tests {
             (peak - expected).abs() < 2e-3,
             "summed macro contributions should reach 0.75 (x7.468619): got {peak}, expected {expected}"
         );
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn assigning_a_macro_adapts_its_value_to_the_current_parameter_value() {
+        let Some(gain_path) = bundled_path("gain.vst3") else {
+            return;
+        };
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), noop_edit());
+        slot.activate(48_000.0, 64);
+        let _ = wait_graph(&slot, "default graph", |graph| graph.nodes.len() == 2);
+        slot.shared().request_add_plugin(gain_path);
+        let graph = wait_graph(&slot, "gain added", |graph| graph.nodes.len() == 3);
+        let gain_id = node_id_by_format(&graph, "VST3");
+        let gain = macro_param_id(&graph, gain_id, "Gain");
+        let gain_slot = graph
+            .params
+            .iter()
+            .find(|param| param.node_id == Some(gain_id) && param.hosted_id == Some(gain))
+            .map(|param| param.index)
+            .expect("Gain is exposed as a generic host parameter");
+
+        // Move the hosted plugin's Gain parameter to 75% without rebuilding the graph (the
+        // cached value from the build stays at the default, so the loader must read the live
+        // plugin parameter). A fake audio thread acknowledges the loader's short pause.
+        let mut host_values = host_values_from(&host_params);
+        host_params.store(gain_slot, 0.75, true);
+        host_values[gain_slot] = 0.75;
+        for _ in 0..4 {
+            let _ = process_peak(&mut slot, 64, 0.1, &host_values);
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let shared = Arc::clone(slot.shared());
+        let stop_thread = Arc::clone(&stop);
+        let fake_audio = std::thread::spawn(move || {
+            while !stop_thread.load(Ordering::Acquire) {
+                if shared.pause_requested.load(Ordering::Acquire) {
+                    shared.audio_paused.store(true, Ordering::Release);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+
+        slot.shared().request_add_macro_assignment(1, gain_id, gain);
+        let graph = wait_graph(&slot, "macro adapted to plugin parameter", |graph| {
+            graph.macro_assignments.len() == 1
+        });
+        assert!(
+            (graph.macros[0].value() - 0.75).abs() < 1e-4,
+            "macro should adopt the plugin parameter value 0.75, got {}",
+            graph.macros[0].value()
+        );
+
+        // A draft row (no target yet) leaves the macro unchanged; picking the target parameter
+        // later adapts the macro to that parameter's value.
+        slot.shared()
+            .request_add_macro_assignment(2, gain_id, UNSET_TARGET_PARAMETER);
+        let graph = wait_graph(&slot, "draft assignment", |graph| {
+            graph.macro_assignments.len() == 2
+        });
+        assert!(graph.macros[1].value().abs() < 1e-6);
+        let mut draft = graph
+            .macro_assignments
+            .iter()
+            .find(|assignment| assignment.macro_id == 2)
+            .expect("draft row")
+            .clone();
+        draft.parameter = gain;
+        slot.shared().request_update_macro_assignment(draft);
+        let graph = wait_graph(&slot, "draft target adapts macro", |graph| {
+            graph
+                .macro_assignments
+                .iter()
+                .any(|assignment| assignment.macro_id == 2 && assignment.parameter == gain)
+                && (graph.macros[1].value() - 0.75).abs() < 1e-4
+        });
+        assert!(
+            (graph.macros[1].value() - 0.75).abs() < 1e-4,
+            "second macro should adopt the plugin parameter value 0.75, got {}",
+            graph.macros[1].value()
+        );
+        assert_eq!(
+            slot.shared().take_macro_pool_sync_mask() & 0b11,
+            0b11,
+            "both adapted pool macros should be queued for DAW sync"
+        );
+
+        stop.store(true, Ordering::Release);
+        let _ = fake_audio.join();
         slot.deactivate();
         drop(slot);
     }
