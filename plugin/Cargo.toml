@@ -63,6 +63,10 @@ windows = { version = "0.44.0", features = [
 # `dladdr` to locate the directory of the loaded plugin module (where the scanner helper lives).
 libc = "0.2"
 
+[build-dependencies]
+# Embeds the application icon and version metadata into the Windows plugin binary (MIT).
+embed-resource = "3.0.12"
+
 [dev-dependencies]
 # Same crate/version nih-plug already uses for its `assert_process_allocs` feature (BSD-1-Clause);
 # lets the unit tests wrap `process_block()` in `assert_no_alloc` in debug builds.

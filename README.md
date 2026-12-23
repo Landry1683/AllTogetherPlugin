@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/icons/AllTogetherPlugin-128.png" alt="AllTogetherPlugin logo" width="128">
+</p>
+
 # AllTogetherPlugin
 
 VST3/CLAP hosting plugin and standalone application for Windows 11 x64 and Linux x86_64 (Rust +
@@ -27,7 +31,11 @@ cargo xtask bundle together-plugin --release
   `AllTogetherPluginFX.clap`;
 - the standalone executable `AllTogetherPlugin.exe` on Windows, `AllTogetherPlugin` on Linux;
 - the scan helper `together-plugin-scan.exe` on Windows, `together-plugin-scan` on Linux, copied
-  into each VST3 bundle and next to the CLAP files / the standalone executable.
+  into each VST3 bundle and next to the CLAP files / the standalone executable;
+- the application branding files: `AllTogetherPlugin.desktop`, `icons/AllTogetherPlugin-*.png`
+  (16 to 256 px) and `AllTogetherPlugin.ico` (Windows multi-resolution icon). The logo shown in the
+  interface top bar and help window is embedded in the plugin binary, and on Windows the icon and
+  version metadata are also embedded in `AllTogetherPlugin.exe` and in the VST3/CLAP binaries.
 
 **Windows installation**: copy the `target\bundled\AllTogetherPlugin.vst3` and/or
 `target\bundled\AllTogetherPluginFX.vst3` folders into `C:\Program Files\Common Files\VST3`, and/or
@@ -44,7 +52,12 @@ example `C:\Program Files\AllTogetherPlugin\`).
 then reload REAPER (or your DAW). As on Windows, the scanner must stay next to the `.clap` file (or
 be in `$XDG_CONFIG_HOME/AllTogetherPlugin` / `~/.config/AllTogetherPlugin`, or specified via
 `TOGETHER_PLUGIN_SCAN_EXE`). For the standalone version, copy `AllTogetherPlugin` and
-`together-plugin-scan` into the same folder and keep `AllTogetherPlugin` executable.
+`together-plugin-scan` into the same folder and keep `AllTogetherPlugin` executable. To add it to
+the Linux application menu, copy `AllTogetherPlugin` to `~/.local/bin` (or `/usr/local/bin`),
+`AllTogetherPlugin.desktop` to `~/.local/share/applications/`, and each
+`icons/AllTogetherPlugin-<N>.png` to `~/.local/share/icons/hicolor/<N>x<N>/apps/AllTogetherPlugin.png`
+(16, 24, 32, 48, 64, 128 and 256 px); the desktop window uses the same icon on Windows, where it is
+embedded in the executable.
 
 Validation:
 

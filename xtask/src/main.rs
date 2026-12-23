@@ -50,6 +50,87 @@ fn main() -> Result<()> {
     if bundles_plugin {
         build_and_copy_standalone(&args)?;
         build_and_copy_scanner(&args)?;
+        copy_branding_assets()?;
+    }
+    Ok(())
+}
+
+/// Copies the AllTogetherPlugin branding assets (Linux desktop entry and PNG icons, Windows ICO)
+/// into `target/bundled/` so release archives and Linux installations ship the application icon.
+fn copy_branding_assets() -> Result<()> {
+    let workspace_root = std::env::current_dir().context("Could not read current directory")?;
+    let bundled_dir = cargo_target_dir(&workspace_root).join("bundled");
+    fs::create_dir_all(&bundled_dir).context("Could not create the bundled directory")?;
+    let assets_dir = workspace_root.join("assets");
+
+    let desktop_source = assets_dir.join("AllTogetherPlugin.desktop");
+    if desktop_source.is_file() {
+        let destination = bundled_dir.join("AllTogetherPlugin.desktop");
+        fs::copy(&desktop_source, &destination).with_context(|| {
+            format!(
+                "Could not copy desktop entry from '{}' to '{}'",
+                desktop_source.display(),
+                destination.display()
+            )
+        })?;
+        eprintln!(
+            "Copied Linux desktop entry to '{}'",
+            display_relative(&destination, &workspace_root)
+        );
+    }
+
+    let icons_source = assets_dir.join("icons");
+    if icons_source.is_dir() {
+        let icons_destination = bundled_dir.join("icons");
+        fs::create_dir_all(&icons_destination).with_context(|| {
+            format!(
+                "Could not create icons directory '{}'",
+                icons_destination.display()
+            )
+        })?;
+        for entry in fs::read_dir(&icons_source).with_context(|| {
+            format!(
+                "Could not read icons directory '{}'",
+                icons_source.display()
+            )
+        })? {
+            let entry = entry.context("Could not read an icons directory entry")?;
+            let path = entry.path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("png") {
+                continue;
+            }
+            let Some(file_name) = path.file_name() else {
+                continue;
+            };
+            let destination = icons_destination.join(file_name);
+            fs::copy(&path, &destination).with_context(|| {
+                format!(
+                    "Could not copy icon from '{}' to '{}'",
+                    path.display(),
+                    destination.display()
+                )
+            })?;
+        }
+        eprintln!(
+            "Copied application icons to '{}'",
+            display_relative(&icons_destination, &workspace_root)
+        );
+    }
+
+    let ico_source = assets_dir.join("AllTogetherPlugin.ico");
+    if ico_source.is_file() {
+        let destination = bundled_dir.join("AllTogetherPlugin.ico");
+        fs::copy(&ico_source, &destination).with_context(|| {
+            format!(
+                "Could not copy Windows icon from '{}' to '{}'",
+                ico_source.display(),
+                destination.display()
+            )
+        })?;
+        eprintln!(
+            "Copied Windows icon to '{}'",
+            display_relative(&destination, &workspace_root)
+        );
     }
     Ok(())
 }

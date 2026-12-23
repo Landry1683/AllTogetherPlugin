@@ -139,6 +139,9 @@ const MAX_ZOOM: f32 = 2.5;
 
 /// Stable egui id of the patch title text field.
 const TITLE_FIELD_ID: &str = "together_patch_title";
+/// Embedded AllTogetherPlugin logo (128 px PNG derived from `assets/AllTogetherPlugin.png`) shown
+/// in the top bar and the help window.
+const LOGO_PNG: &[u8] = include_bytes!("../../assets/icons/AllTogetherPlugin-128.png");
 /// Stable egui id of the preset name text field.
 const PRESET_NAME_FIELD_ID: &str = "together_preset_name";
 /// Stable egui id of the plugin browser search field.
@@ -504,6 +507,9 @@ pub struct UiState {
     local_error: Option<(String, Instant)>,
     show_info: bool,
     info_rect: Option<Rect>,
+    /// Cached texture of the embedded AllTogetherPlugin logo (UI thread only, loaded once).
+    logo_texture: Option<egui::TextureHandle>,
+    logo_loaded: bool,
     style_initialized: bool,
     title: String,
     /// True while the local title has edits the loader has not confirmed yet (prevents a graph
@@ -637,6 +643,30 @@ pub struct UiState {
 }
 
 impl UiState {
+    /// Loads the embedded logo texture once on the UI thread and returns a cheap clone of its
+    /// handle (used by the top bar and the help window).
+    fn logo_texture(&mut self, ctx: &egui::Context) -> Option<egui::TextureHandle> {
+        if !self.logo_loaded {
+            self.logo_loaded = true;
+            if let Ok(decoded) = image::load_from_memory(LOGO_PNG) {
+                let decoded = decoded.to_rgba8();
+                let (width, height) = decoded.dimensions();
+                if width > 0 && height > 0 {
+                    let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                        [width as usize, height as usize],
+                        &decoded.into_raw(),
+                    );
+                    self.logo_texture = Some(ctx.load_texture(
+                        "together-logo",
+                        color_image,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+            }
+        }
+        self.logo_texture.clone()
+    }
+
     pub fn new(
         shortcuts: Arc<ShortcutBridge>,
         text_input: Arc<TextInputBridge>,
@@ -671,6 +701,8 @@ impl Default for UiState {
             local_error: None,
             show_info: false,
             info_rect: None,
+            logo_texture: None,
+            logo_loaded: false,
             style_initialized: false,
             title: tr("My Patch", "Mon patch").to_string(),
             title_dirty: false,
@@ -10759,6 +10791,13 @@ fn draw_top_bar(
     let mono_font = egui::TextStyle::Monospace.resolve(ui.style());
     let show_value = available_width >= 520.0;
     let show_patch_label = available_width >= 520.0;
+    // The logo is shown with the full top bar; the compact narrow layout stays unchanged.
+    let logo = if show_patch_label {
+        state.logo_texture(ui.ctx())
+    } else {
+        None
+    };
+    let logo_size = 22.0_f32;
     let value_text = format!(
         "Value  {:.1} %",
         hover_for_top.unwrap_or(0.0).clamp(0.0, 1.0) * 100.0
@@ -10784,6 +10823,9 @@ fn draw_top_bar(
         0.0
     };
     let mut fixed_left = presets_width + gap + plugins_width;
+    if logo.is_some() {
+        fixed_left += logo_size + gap;
+    }
     if show_patch_label {
         fixed_left += patch_label_width + gap;
     }
@@ -10820,6 +10862,20 @@ fn draw_top_bar(
     );
     left_ui.set_clip_rect(left_rect);
     left_ui.spacing_mut().item_spacing.x = gap;
+    if let Some(texture) = &logo {
+        let (rect, response) =
+            left_ui.allocate_exact_size(vec2(logo_size, logo_size), Sense::hover());
+        left_ui.painter().image(
+            texture.id(),
+            rect,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        let _ = response.on_hover_text(concat!(
+            "AllTogetherPlugin ",
+            env!("CARGO_PKG_VERSION")
+        ));
+    }
     if show_patch_label {
         left_ui.label(egui::RichText::new("Patch").small().color(TEXT_DIM));
     }
@@ -16368,6 +16424,28 @@ fn show_info_window(ctx: &egui::Context, state: &mut UiState) {
         .collapsible(false)
         .resizable(false)
         .show(ctx, |ui| {
+            if let Some(texture) = state.logo_texture(ui.ctx()) {
+                ui.vertical_centered(|ui| {
+                    ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                        texture.id(),
+                        vec2(72.0, 72.0),
+                    )));
+                    ui.label(
+                        egui::RichText::new("AllTogetherPlugin")
+                            .strong()
+                            .size(18.0),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Version {}",
+                            env!("CARGO_PKG_VERSION")
+                        ))
+                        .small()
+                        .color(TEXT_DIM),
+                    );
+                });
+                ui.separator();
+            }
             ui.label(tr("Right-click the canvas: add a plugin or a mixer.", "Clic droit sur le canvas : ajouter un plugin ou un mixeur."));
             ui.label(tr("Drag from one port to another (same type: audio blue, MIDI orange).", "Glisser d'un port à un autre (même type : audio bleu, MIDI orange)."));
             ui.label(tr("Click a node or cable then Del: delete.", "Clic sur un nœud ou un câble puis Suppr : supprimer."));
@@ -17613,6 +17691,18 @@ mod tests {
     }
 
     #[test]
+    fn embedded_logo_decodes_and_is_cached() {
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let first = state.logo_texture(&ctx).expect("embedded logo should decode");
+        assert!(state.logo_loaded);
+        let second = state
+            .logo_texture(&ctx)
+            .expect("cached logo texture should stay available");
+        assert_eq!(first.id(), second.id());
+    }
+
+    #[test]
     fn editing_the_title_field_updates_the_loader_and_persisted_patch() {
         let host_params = Arc::new(HostParamState::new());
         let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
@@ -17633,7 +17723,8 @@ mod tests {
             ..UiState::default()
         };
         // Click inside the title text field, select everything and type a new title.
-        let click = pos2(60.0, 18.0);
+        // The logo and the "Patch" label precede the title field in the top bar.
+        let click = pos2(130.0, 18.0);
         for (frame, events) in [
             vec![egui::Event::PointerMoved(click)],
             vec![pointer_button_event(click, PointerButton::Primary, true)],
@@ -17692,7 +17783,8 @@ mod tests {
             applied_generation: 1,
             ..UiState::default()
         };
-        let click = pos2(60.0, 18.0);
+        // The logo and the "Patch" label precede the title field in the top bar.
+        let click = pos2(130.0, 18.0);
         for (frame, events) in [
             vec![egui::Event::PointerMoved(click)],
             vec![pointer_button_event(click, PointerButton::Primary, true)],

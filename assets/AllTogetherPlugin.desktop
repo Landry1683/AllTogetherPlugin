@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=AllTogetherPlugin
+GenericName=Plugin Host
+Comment=VST3/CLAP host with a node graph
+Exec=AllTogetherPlugin
+Icon=AllTogetherPlugin
+Terminal=false
+Categories=AudioVideo;Audio;Utility;
+StartupNotify=true
+StartupWMClass=AllTogetherPlugin
