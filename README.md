@@ -167,7 +167,8 @@ in a CLAP DAW (REAPER, Bitwig, etc.).
 ## Interface
 
 - **Macro strip**: blue `Matrix`/`Matrice`, yellow `Learn`/`Apprendre` and green
-  `Learn MIDI CC`/`Apprendre MIDI CC` buttons on the left,
+  `Learn MIDI CC`/`Apprendre MIDI CC` buttons on the left (the Matrix toolbar also offers the
+  orange `Learn Aftertouch`/`Apprendre Aftertouch` button),
   `Add a macro`/`Ajouter une macro`, red `Panic MIDI` and
   `Capture Thumbnail`/`Capture Miniature` buttons on the right, with a margin at the edges; macro
   buttons (Macro 1, Macro 2…) are centered in the available width and scroll horizontally if
@@ -278,7 +279,8 @@ in a CLAP DAW (REAPER, Bitwig, etc.).
   reordering.
 - The matrix (`Matrix` button) displays one row per source → parameter assignment and lets you
   edit everything (source, node, parameter, min, max, linear/inverted curve, enable, add/delete),
-  with search and grouping by macro or by node. Each source (macro, modulator or MIDI CC) can drive
+  with search and grouping by macro or by node. Each source (macro, modulator, MIDI CC or
+  aftertouch) can drive
   **up to 16 parameters** (`MAX_ASSIGNMENTS_PER_MACRO` in `crates/host-core/src/macros.rs`); the
   `Add Row`/`Ajouter une ligne` button fills the first available source then moves on to the next and
   creates the row with **no default target parameter** (`Choose parameter…`/`Choisir un paramètre…`):
@@ -298,6 +300,16 @@ in a CLAP DAW (REAPER, Bitwig, etc.).
   MIDI CC touched is also displayed in the footer next to the `Parameters` button (`MIDI CC
   <number> = <value>`); other MIDI messages (notes, pitch bend, pressure, program change) never
   replace it.
+- **Aftertouch assignments**: the orange `Add Aftertouch`/`Ajouter Aftertouch` button in the Matrix
+  toolbar creates a row whose source is incoming MIDI aftertouch: channel pressure (`Aftertouch`)
+  by default, then polyphonic key pressure (`Poly Aftertouch`) once channel pressure has 16 rows.
+  The "Source" list of each row also offers the `Aftertouch` and `Poly Aftertouch` section right
+  after the modulators. Both values received from the DAW (all channels, last received message)
+  are normalized to `0..1`, shown in the "Current value" row, and driven live by the audio engine
+  (without locks or allocation) with the same minimum, maximum, curve and summing as macros and
+  MIDI CCs; aftertouch rows are saved with the patch. The last touched aftertouch is displayed in
+  the footer next to the MIDI CC readout (`Aftertouch = <value>` or `Poly AT <key> = <value>`);
+  other MIDI messages (notes, CCs, pitch bend, program change) never replace it.
 - **Keyboard editing**: clickable numeric values (matrix Minimum/Maximum, MIDI Splitter rule
   bounds and velocities, audio cable volume) can also be edited from the keyboard: click the value,
   type the number then press `Enter` (or click elsewhere to confirm). Up/Down arrows adjust the
@@ -314,8 +326,13 @@ in a CLAP DAW (REAPER, Bitwig, etc.).
   from the **last MIDI CC touched** (the one shown in the footer) to the next parameter touched or
   clicked in the parameter browser — including a parameter from the `Recent Touched` list. Like
   Learn it is one-shot: the green button switches itself off as soon as the `Recent Touched`
-  parameter is assigned. If no CC has been received yet, it asks to touch a MIDI CC first. The two
-  Learn modes are mutually exclusive.
+  parameter is assigned. If no CC has been received yet, it asks to touch a MIDI CC first.
+- **Learn Aftertouch** (orange button in the Matrix toolbar) creates an assignment from the **last
+  aftertouch touched** (channel or polyphonic, shown in the footer) to the next parameter touched
+  or clicked in the parameter browser - including a parameter from the `Recent Touched` list. Like
+  Learn it is one-shot: the orange button switches itself off as soon as the assignment succeeds.
+  If no aftertouch has been received yet, it asks to touch the aftertouch first. Learn, Learn MIDI
+  CC and Learn Aftertouch are mutually exclusive.
 - A **parameter browser** on the right (collapsible to a narrow bar, adjustable width) lists the
   automatable parameters exposed by the **node selected in the graph** (click a node in the canvas
   to change the list; MIDI CC, hidden, read-only, bypass or non-automatable parameters are
@@ -463,14 +480,16 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
     the processor off the audio thread and swaps it atomically;
   - every parameter (pitch, octave, level, pan, wavetable position, unison voices/detune, phase and
     phase spread) is exposed to macros, LFO/envelope/step-sequencer/Audio Sidechain modulators,
-    MIDI CC, Learn / Learn MIDI CC, the matrix and the DAW generic parameters; the selected
+    MIDI CC, aftertouch, Learn / Learn MIDI CC / Learn Aftertouch, the matrix and the DAW generic
+    parameters; the selected
     wavetable key is saved with the patch;
   - **automatic DAW MIDI fallback**: built-in modules with a MIDI input (Wavetable, ADSR Envelope,
     LFO retrigger, Arpeggiator, MIDI processors…) receive the DAW MIDI stream from the Input node
     when they have no explicit incoming MIDI cable, so a Wavetable or an ADSR assigned to its
     Level triggers immediately; explicit MIDI connections still override the fallback fully.
 - **Matrix**: the "Source" column lists macros, modulators (LFO, envelopes, step sequencer, Audio
-  Sidechain) and the 128 sources `MIDI CC 0` to `MIDI CC 127`; learn mode lets you arm a macro or
+  Sidechain), the two aftertouch sources (`Aftertouch`, `Poly Aftertouch`) and the 128 sources
+  `MIDI CC 0` to `MIDI CC 127`; learn mode lets you arm a macro or
   modulator (selector in the parameter browser or click on a macro) then touch a target parameter,
   and switches itself off once the assignment succeeds.
 - **Collapsible module cards**: every built-in module (LFO, Envelope, Step Sequencer, Audio
@@ -489,18 +508,22 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
   graph as a **purple modulation cable** using macro palette **Color 5** (`#9b5cff`) at **40 %
   opacity** for macros and modulators; **MIDI CC assignments are drawn as green cables** starting
   from a dedicated **green connector on the right side of the `Input` node** (`Audio + MIDI from
-  DAW`). **Source and target connectors are always visible**, even without any assignment:
+  DAW`); **aftertouch assignments are drawn as orange cables** starting from that same green
+  connector, with one distinct cable per aftertouch source (channel pressure or polyphonic key
+  pressure). **Source and target connectors are always visible**, even without any assignment:
   each macro knob has a purple source connector on its right side, each modulator module has a
-  source connector on its right side, the `Input` node has its green MIDI CC source connector on
-  its right side, and every targetable plugin/module node has a target connector on its **left
-  side**. Modulation cables can be **created directly in the graph by dragging from a source
-  connector to a target connector** (or the reverse direction, including from a canvas target
-  back to a macro knob or the green `Input` MIDI CC connector, which starts a draft assignment on
-  CC 1 — modulation wheel — by default).
+  source connector on its right side, the `Input` node has its green incoming MIDI (CC and
+  aftertouch) source connector on its right side, and every targetable plugin/module node has a
+  target connector on its **left side**. Modulation cables can be **created directly in the graph
+  by dragging from a source connector to a target connector** (or the reverse direction, including
+  from a canvas target back to a macro knob or the green `Input` MIDI CC connector, which starts a
+  draft assignment on CC 1 — modulation wheel — by default); aftertouch rows are added with `Add
+  Aftertouch`, `Learn Aftertouch` or the row's "Source" list.
   Dropping on a new source/node pair creates a draft assignment and opens the same dialog as
   right-clicking a modulation cable, where the target parameter and settings are chosen; rows
   sharing a source and target node are merged on one cable, and **all MIDI CC assignments
-  targeting the same node share its single green MIDI CC cable**. **Right-clicking a cable** opens
+  targeting the same node share its single green MIDI CC cable** (channel and polyphonic
+  aftertouch each keep their own orange cable). **Right-clicking a cable** opens
   the same fields as the Matrix row (source, target node, target parameter, minimum, maximum,
   curve, current value, enabled, delete). Source and target node are displayed there but
   **locked** (change them in the Matrix); the parameter and its settings remain editable, and when
@@ -519,9 +542,10 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
     their bounds to default.
 - **Transport**: the DAW's tempo, time signature, position and play/stop state are passed to modules
   and hosted plugins (VST3 processing context, CLAP transport event).
-- **Saving**: **v11** patch format (`module` nodes, parameters, selector channels, splitter rules,
-  modulator and MIDI CC assignments, sequencer and arpeggiator steps); v6 to v10 projects remain
-  compatible, their LFO waveforms/divisions and filter types are converted automatically, and their
+- **Saving**: **v12** patch format (`module` nodes, parameters, selector channels, splitter rules,
+  modulator, MIDI CC and aftertouch assignments, sequencer and arpeggiator steps, Output node
+  stereo output count); v6 to v11 projects remain compatible, their LFO waveforms/divisions and
+  filter types are converted automatically, and their
   old filter and Utility parameters receive default or migrated values (stereo phase inversion to
   `Ø L` + `Ø R`).
 

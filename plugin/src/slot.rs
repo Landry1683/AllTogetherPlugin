@@ -34,16 +34,17 @@ use host_core::graph::{
     INPUT_NODE_ID, MAX_LATENCY_SAMPLES, MAX_OUTPUT_PORTS, MIDI_BLOCK_CAPACITY, OUTPUT_NODE_ID,
 };
 use host_core::macros::{
-    load_macro_value, sanitize_unit, store_macro_value, MacroAssignment, MacroAssignmentId,
-    MacroCurve, MacroDefinition, MacroId, MacroPlan, MidiCcState, NodeMacroContext,
-    MACRO_POOL_COUNT, MAX_ASSIGNMENTS_PER_MACRO, UNSET_TARGET_PARAMETER,
+    load_macro_value, sanitize_unit, store_macro_value, AftertouchState, MacroAssignment,
+    MacroAssignmentId, MacroCurve, MacroDefinition, MacroId, MacroPlan, MidiCcState,
+    NodeMacroContext, MACRO_POOL_COUNT, MAX_ASSIGNMENTS_PER_MACRO, UNSET_TARGET_PARAMETER,
 };
 use host_core::modules::{
-    create_builtin_module, is_midi_cc_source_id, is_modulator_source_id, midi_cc_source_controller,
-    midi_cc_source_id, module_parameter_descriptor, module_parameter_display,
-    modulator_source_id, modulator_source_node, BuiltinModule, ModuleControl, ModuleKind,
-    ModuleState, SplitterRule, TransportState, MODULE_SEQUENCER_MAX_STEPS,
-    MODULE_SPLITTER_RULE_COUNT,
+    aftertouch_source_id, aftertouch_source_is_poly, create_builtin_module,
+    is_aftertouch_source_id, is_midi_cc_source_id, is_modulator_source_id,
+    midi_cc_source_controller, midi_cc_source_id, module_parameter_descriptor,
+    module_parameter_display, modulator_source_id, modulator_source_node, BuiltinModule,
+    ModuleControl, ModuleKind, ModuleState, SplitterRule, TransportState,
+    MODULE_SEQUENCER_MAX_STEPS, MODULE_SPLITTER_RULE_COUNT,
 };
 use host_core::{
     AudioBusInfo, AudioInputBus, AudioOutputBus, InstanceInfo, MidiEvent, ParamChange, ParamId,
@@ -1397,6 +1398,8 @@ pub struct GraphInfo {
     pub macro_assignments: Vec<MacroAssignment>,
     /// Shared normalized values of incoming MIDI CCs (used as matrix modulation sources).
     pub midi_cc: Arc<MidiCcState>,
+    /// Shared normalized values of incoming DAW aftertouch (channel and poly pressure).
+    pub aftertouch: Arc<AftertouchState>,
 }
 
 /// Snapshot of the slot state for the user interface (never touched by the audio thread).
@@ -1574,6 +1577,9 @@ pub struct SlotShared {
     /// Normalized values of incoming DAW MIDI control changes, shared between the audio thread
     /// (writes), the compiled macro plan and the matrix UI (reads).
     midi_cc: Arc<MidiCcState>,
+    /// Normalized values of incoming DAW aftertouch (channel and poly pressure), shared like
+    /// `midi_cc`.
+    aftertouch: Arc<AftertouchState>,
     command_tx: Mutex<Sender<LoaderCommand>>,
     status: Mutex<SlotStatus>,
     /// Incremented after every `SlotStatus` update so the UI can reuse its snapshot instead of
@@ -2582,9 +2588,13 @@ impl GraphPlan {
         self.macro_index(macro_id).is_some()
     }
 
-    /// Whether `source_id` refers to an existing macro, a modulator module node or a MIDI CC.
+    /// Whether `source_id` refers to an existing macro, a modulator module node, a MIDI CC or
+    /// aftertouch.
     fn valid_modulation_source(&self, source_id: MacroId) -> bool {
-        if self.macro_exists(source_id) || is_midi_cc_source_id(source_id) {
+        if self.macro_exists(source_id)
+            || is_midi_cc_source_id(source_id)
+            || is_aftertouch_source_id(source_id)
+        {
             return true;
         }
         modulator_source_node(source_id).is_some_and(|node_id| {
@@ -2883,6 +2893,7 @@ impl GraphPlan {
             if !seen_macro_ids.contains(&saved_assignment.macro_id)
                 && !is_modulator_source_id(saved_assignment.macro_id)
                 && !is_midi_cc_source_id(saved_assignment.macro_id)
+                && !is_aftertouch_source_id(saved_assignment.macro_id)
             {
                 warnings.push(tr_fmt!(
                     "Modulation assignment {} ignored (missing source {})", "Assignation de modulation {} ignorée (source {} absente)",
@@ -5520,6 +5531,7 @@ impl Loader {
                 }
                 let source_ok = self.plan.macro_exists(assignment.macro_id)
                     || is_midi_cc_source_id(assignment.macro_id)
+                    || is_aftertouch_source_id(assignment.macro_id)
                     || (is_modulator_source_id(assignment.macro_id)
                         && modulator_source_node(assignment.macro_id).is_some_and(|source_node| {
                             self.plan.node(source_node).is_some_and(|node| {
@@ -5561,6 +5573,13 @@ impl Loader {
             .collect();
         cc_sources.sort_unstable();
         cc_sources.dedup();
+        let mut used_aftertouch: [bool; 2] = [false; 2];
+        for assignment in &valid_macro_assignments {
+            if is_aftertouch_source_id(assignment.macro_id) {
+                let poly = aftertouch_source_is_poly(assignment.macro_id);
+                used_aftertouch[usize::from(poly)] = true;
+            }
+        }
         let mut macro_plan = MacroPlan::new(self.plan.macros.clone(), valid_macro_assignments);
         for module in &module_meta {
             if module.kind.is_modulator() {
@@ -5575,6 +5594,14 @@ impl Loader {
                 midi_cc_source_id(controller),
                 self.shared.midi_cc.handle(controller),
             );
+        }
+        for (poly, used) in used_aftertouch.into_iter().enumerate() {
+            if used {
+                macro_plan.add_modulator_source(
+                    aftertouch_source_id(poly == 1),
+                    self.shared.aftertouch.handle(poly == 1),
+                );
+            }
         }
 
         // Phase 3: fresh plugins get their touched host values, state blob, edit callback,
@@ -6153,6 +6180,7 @@ impl Loader {
             macros,
             macro_assignments: self.plan.macro_assignments.clone(),
             midi_cc: Arc::clone(&self.shared.midi_cc),
+            aftertouch: Arc::clone(&self.shared.aftertouch),
         };
 
         // Publish for the audio thread and update the UI snapshot. Route the DAW macro pool slots
@@ -6234,6 +6262,7 @@ impl PluginSlot {
             faulted_node: AtomicU32::new(0),
             midi_panic_requested: AtomicBool::new(false),
             midi_cc: Arc::new(MidiCcState::new()),
+            aftertouch: Arc::new(AftertouchState::new()),
             command_tx: Mutex::new(tx),
             status: Mutex::new(SlotStatus::default()),
             status_revision: AtomicU64::new(0),
@@ -6504,18 +6533,28 @@ impl PluginSlot {
             return;
         }
 
-        // Track incoming DAW MIDI control changes lock-free for the matrix MIDI-CC sources and
-        // the footer "last touched CC" readout (CC events only, never other MIDI messages).
-        // No allocation, lock or log on the audio thread.
+        // Track incoming DAW MIDI control changes and aftertouch lock-free for the matrix MIDI
+        // sources and the footer readouts. No allocation, lock or log on the audio thread.
         for &event in midi_in_buf.iter() {
-            if let MidiEvent::ControlChange {
-                channel,
-                controller,
-                value,
-                ..
-            } = event
-            {
-                shared.midi_cc.store_event(channel, controller, value);
+            match event {
+                MidiEvent::ControlChange {
+                    channel,
+                    controller,
+                    value,
+                    ..
+                } => shared.midi_cc.store_event(channel, controller, value),
+                MidiEvent::ChannelPressure {
+                    channel, pressure, ..
+                } => shared.aftertouch.store_channel_pressure(channel, pressure),
+                MidiEvent::PolyPressure {
+                    channel,
+                    key,
+                    pressure,
+                    ..
+                } => shared
+                    .aftertouch
+                    .store_poly_pressure(channel, key, pressure),
+                _ => {}
             }
         }
 
@@ -10759,6 +10798,7 @@ mod tests {
         let _ = process_peak(&mut slot, 64, 0.1, &host_values);
         let graph = slot.shared().status().graph.expect("graph");
         assert_eq!(graph.midi_cc.last_touched(), None);
+        assert_eq!(graph.aftertouch.last_touched(), None);
 
         // Several CCs in one block: the last one in temporal order wins.
         slot.clear_midi_input();
@@ -10970,6 +11010,213 @@ mod tests {
         );
         slot2.deactivate();
         drop(slot2);
+    }
+
+    #[test]
+    fn aftertouch_matrix_assignment_drives_module_parameter_and_survives_round_trip() {
+        fn run_case(poly: bool) {
+            use host_core::macros::LastAftertouch;
+
+            let host = Arc::new(HostParamState::new());
+            let mut slot = PluginSlot::new(Arc::clone(&host), noop_edit());
+            slot.activate(48_000.0, 64);
+            let _ = wait_graph(&slot, "default graph", |graph| graph.nodes.len() == 2);
+            slot.shared()
+                .request_add_module_at(ModuleKind::Utility, Some((320.0, 220.0)));
+            let graph = wait_graph(&slot, "utility added", |graph| {
+                graph.nodes.iter().any(|node| node.kind == NodeKind::Module)
+            });
+            let utility_id = graph
+                .nodes
+                .iter()
+                .find(|node| node.kind == NodeKind::Module)
+                .expect("utility node")
+                .id;
+            slot.shared().request_disconnect(
+                PortRef {
+                    node: INPUT_NODE_ID,
+                    port: 0,
+                },
+                PortRef {
+                    node: OUTPUT_NODE_ID,
+                    port: 0,
+                },
+                PortType::Audio,
+            );
+            slot.shared().request_connect(
+                PortRef {
+                    node: INPUT_NODE_ID,
+                    port: 0,
+                },
+                PortRef {
+                    node: utility_id,
+                    port: 0,
+                },
+                PortType::Audio,
+            );
+            slot.shared().request_connect(
+                PortRef {
+                    node: utility_id,
+                    port: 0,
+                },
+                PortRef {
+                    node: OUTPUT_NODE_ID,
+                    port: 0,
+                },
+                PortType::Audio,
+            );
+            let _ = wait_graph(&slot, "utility wired", |graph| graph.connections.len() == 2);
+
+            // Assign incoming aftertouch (channel pressure or poly pressure) to Utility Gain.
+            let source_id = aftertouch_source_id(poly);
+            slot.shared()
+                .request_add_macro_assignment(source_id, utility_id, 1);
+            let graph = wait_graph(&slot, "aftertouch assignment", |graph| {
+                graph.macro_assignments.iter().any(|assignment| {
+                    assignment.macro_id == source_id
+                        && assignment.node == utility_id
+                        && assignment.parameter == 1
+                })
+            });
+            let gain = module_parameter_descriptor(ModuleKind::Utility, 1).expect("gain");
+            let mut assignment = graph.macro_assignments[0].clone();
+            assignment.min = gain.plain_to_normalized(0.0);
+            assignment.max = gain.plain_to_normalized(12.0);
+            slot.shared().request_update_macro_assignment(assignment.clone());
+            let _ = wait_graph(&slot, "aftertouch assignment range", |graph| {
+                graph.macro_assignments.iter().any(|entry| {
+                    entry.id == assignment.id
+                        && (entry.min - assignment.min).abs() < 1e-5
+                        && (entry.max - assignment.max).abs() < 1e-5
+                })
+            });
+
+            let host_values = host_values_from(&host);
+            let send_pressure = |slot: &mut PluginSlot, pressure: f32| -> f32 {
+                slot.clear_midi_input();
+                if poly {
+                    slot.push_midi_input(MidiEvent::PolyPressure {
+                        offset: 0,
+                        channel: 3,
+                        key: 60,
+                        pressure,
+                        note_id: None,
+                    });
+                } else {
+                    slot.push_midi_input(MidiEvent::ChannelPressure {
+                        offset: 0,
+                        channel: 3,
+                        pressure,
+                    });
+                }
+                let mut peak = 0.0f32;
+                for _ in 0..40 {
+                    peak = process_peak(slot, 64, 0.1, &host_values);
+                }
+                peak
+            };
+            let high = send_pressure(&mut slot, 1.0);
+            assert!(
+                (high - 0.398).abs() < 0.02,
+                "aftertouch 1.0 (poly={poly}) should drive Utility Gain to +12 dB: peak {high}"
+            );
+            let graph = slot.shared().status().graph.expect("graph");
+            assert!((graph.aftertouch.value(poly) - 1.0).abs() < 1e-4);
+            assert_eq!(graph.aftertouch.value(!poly), 0.0);
+            assert_eq!(
+                graph.aftertouch.last_touched(),
+                Some(LastAftertouch {
+                    channel: 3,
+                    poly,
+                    key: if poly { 60 } else { 0 },
+                    value: 127,
+                })
+            );
+            // CC and note events never overwrite the aftertouch footer readout.
+            slot.clear_midi_input();
+            slot.push_midi_input(MidiEvent::ControlChange {
+                offset: 0,
+                channel: 0,
+                controller: 74,
+                value: 12,
+            });
+            slot.push_midi_input(MidiEvent::NoteOn {
+                offset: 1,
+                channel: 0,
+                key: 64,
+                velocity: 0.5,
+                note_id: None,
+            });
+            let _ = process_peak(&mut slot, 64, 0.1, &host_values);
+            let graph = slot.shared().status().graph.expect("graph");
+            assert_eq!(
+                graph.aftertouch.last_touched(),
+                Some(LastAftertouch {
+                    channel: 3,
+                    poly,
+                    key: if poly { 60 } else { 0 },
+                    value: 127,
+                })
+            );
+            let low = send_pressure(&mut slot, 0.0);
+            assert!(
+                (low - 0.1).abs() < 0.01,
+                "aftertouch 0.0 (poly={poly}) should drive Utility Gain to 0 dB: peak {low}"
+            );
+
+            // The aftertouch row survives JSON persistence and a fresh slot restore.
+            let saved = slot.persisted_patch().snapshot();
+            let json = serde_json::to_string(&saved).expect("serialize aftertouch patch");
+            let restored_patch: SavedPatch =
+                serde_json::from_str(&json).expect("parse aftertouch patch");
+            slot.deactivate();
+            drop(slot);
+
+            let host2 = Arc::new(HostParamState::new());
+            let mut slot2 = PluginSlot::new(Arc::clone(&host2), noop_edit());
+            slot2.persisted_patch().restore_for_test(restored_patch);
+            slot2.activate(48_000.0, 64);
+            let restored = wait_graph(&slot2, "aftertouch patch restored", |graph| {
+                graph.macro_assignments.iter().any(|entry| {
+                    entry.macro_id == source_id
+                        && entry.node == utility_id
+                        && entry.parameter == 1
+                        && (entry.max - assignment.max).abs() < 1e-5
+                })
+            });
+            assert_eq!(restored.macro_assignments.len(), 1);
+            assert_eq!(restored.macro_assignments[0].macro_id, source_id);
+            let host_values2 = host_values_from(&host2);
+            slot2.clear_midi_input();
+            if poly {
+                slot2.push_midi_input(MidiEvent::PolyPressure {
+                    offset: 0,
+                    channel: 0,
+                    key: 48,
+                    pressure: 1.0,
+                    note_id: None,
+                });
+            } else {
+                slot2.push_midi_input(MidiEvent::ChannelPressure {
+                    offset: 0,
+                    channel: 0,
+                    pressure: 1.0,
+                });
+            }
+            let mut peak = 0.0f32;
+            for _ in 0..40 {
+                peak = process_peak(&mut slot2, 64, 0.1, &host_values2);
+            }
+            assert!(
+                (peak - 0.398).abs() < 0.02,
+                "restored aftertouch assignment (poly={poly}) should drive Utility Gain: peak {peak}"
+            );
+            slot2.deactivate();
+            drop(slot2);
+        }
+
+        run_case(false);
+        run_case(true);
     }
 
     #[test]

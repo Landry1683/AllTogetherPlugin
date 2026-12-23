@@ -39,6 +39,11 @@ pub const MODULATOR_SOURCE_TAG: u64 = 1u64 << 63;
 /// Source tag stored in `MacroAssignment::macro_id` when the source is an incoming MIDI control
 /// change. The controller number (`0..=127`) is stored in the low seven bits.
 pub const MIDI_CC_SOURCE_TAG: u64 = 1u64 << 62;
+/// Source tag stored in `MacroAssignment::macro_id` when the source is incoming MIDI aftertouch.
+/// The low bit selects polyphonic key pressure (`1`) instead of channel pressure (`0`).
+pub const AFTERTOUCH_SOURCE_TAG: u64 = 1u64 << 61;
+/// Bits reserved by every non-macro modulation source tag.
+const SOURCE_KIND_TAGS: u64 = MODULATOR_SOURCE_TAG | MIDI_CC_SOURCE_TAG | AFTERTOUCH_SOURCE_TAG;
 
 /// Builds a modulation source identifier referencing modulator module `node`.
 pub const fn modulator_source_id(node: NodeId) -> u64 {
@@ -77,6 +82,24 @@ pub const fn midi_cc_source_controller(source_id: u64) -> Option<u8> {
     } else {
         None
     }
+}
+
+/// Builds the modulation source identifier of aftertouch: channel pressure when `poly` is false,
+/// polyphonic key pressure when `poly` is true.
+pub const fn aftertouch_source_id(poly: bool) -> u64 {
+    AFTERTOUCH_SOURCE_TAG | if poly { 1 } else { 0 }
+}
+
+/// Whether `source_id` references an incoming aftertouch source (channel or polyphonic).
+pub const fn is_aftertouch_source_id(source_id: u64) -> bool {
+    source_id & SOURCE_KIND_TAGS == AFTERTOUCH_SOURCE_TAG
+        && source_id & !(AFTERTOUCH_SOURCE_TAG | 1) == 0
+}
+
+/// Whether an aftertouch source identifier selects polyphonic key pressure (`true`) rather than
+/// channel pressure (`false`).
+pub const fn aftertouch_source_is_poly(source_id: u64) -> bool {
+    is_aftertouch_source_id(source_id) && source_id & 1 == 1
 }
 
 /// Kind of a built-in module node.
@@ -8569,6 +8592,20 @@ mod tests {
         assert_eq!(midi_cc_source_controller(modulator_source_id(7)), None);
         assert_eq!(midi_cc_source_id(200), midi_cc_source_id(72));
         assert!(!is_midi_cc_source_id(midi_cc_source_id(1) | (1 << 40)));
+        // Aftertouch sources have their own tag, distinct from CCs, modulators and macros.
+        let channel_at = aftertouch_source_id(false);
+        let poly_at = aftertouch_source_id(true);
+        assert_ne!(channel_at, poly_at);
+        assert!(is_aftertouch_source_id(channel_at));
+        assert!(is_aftertouch_source_id(poly_at));
+        assert!(!aftertouch_source_is_poly(channel_at));
+        assert!(aftertouch_source_is_poly(poly_at));
+        assert!(!is_midi_cc_source_id(channel_at));
+        assert!(!is_modulator_source_id(channel_at));
+        assert!(!is_aftertouch_source_id(midi_cc_source_id(74)));
+        assert!(!is_aftertouch_source_id(modulator_source_id(7)));
+        assert!(!is_aftertouch_source_id(aftertouch_source_id(false) | (1 << 40)));
+        assert!(!is_aftertouch_source_id(aftertouch_source_id(false) | 2));
         assert_eq!(
             ModuleKind::MidiSplitter.label_for(Language::En),
             "MIDI Splitter"

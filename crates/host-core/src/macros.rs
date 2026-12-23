@@ -305,6 +305,115 @@ impl MidiCcState {
     }
 }
 
+/// Last incoming MIDI aftertouch received from the DAW, shown in the editor footer next to the
+/// last MIDI CC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LastAftertouch {
+    /// MIDI channel (`0..=15`; user interfaces display channel + 1).
+    pub channel: u8,
+    /// `true` for polyphonic key pressure, `false` for channel pressure.
+    pub poly: bool,
+    /// MIDI key (`0..=127`; only meaningful when `poly` is true).
+    pub key: u8,
+    /// Raw pressure (`0..=127`).
+    pub value: u8,
+}
+
+/// Lock-free normalized values (`0..=1`) of incoming MIDI aftertouch: one atomic for channel
+/// pressure and one for polyphonic key pressure. The audio thread updates them from the DAW MIDI
+/// stream and the matrix reads them as aftertouch modulation sources; the UI reads the same
+/// atomics to display the current value.
+#[derive(Debug, Clone)]
+pub struct AftertouchState {
+    /// Index 0 = channel pressure, index 1 = polyphonic key pressure.
+    values: [Arc<AtomicU32>; 2],
+    /// Packed [`LastAftertouch`]
+    /// (`channel << 16 | poly << 15 | key << 8 | value`), or [`Self::NO_LAST_TOUCHED`] before
+    /// any aftertouch message has been received.
+    last_touched: Arc<AtomicU64>,
+}
+
+impl Default for AftertouchState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AftertouchState {
+    const NO_LAST_TOUCHED: u64 = u64::MAX;
+
+    pub fn new() -> Self {
+        Self {
+            values: std::array::from_fn(|_| Arc::new(AtomicU32::new(0.0f32.to_bits()))),
+            last_touched: Arc::new(AtomicU64::new(Self::NO_LAST_TOUCHED)),
+        }
+    }
+
+    fn index(poly: bool) -> usize {
+        usize::from(poly)
+    }
+
+    /// Shared atomic slot of the channel (`poly = false`) or polyphonic (`poly = true`) source.
+    pub fn handle(&self, poly: bool) -> Arc<AtomicU32> {
+        Arc::clone(&self.values[Self::index(poly)])
+    }
+
+    /// Latest normalized aftertouch value (`0..=1`).
+    pub fn value(&self, poly: bool) -> f32 {
+        load_macro_value(&self.values[Self::index(poly)])
+    }
+
+    /// Stores a sanitized normalized aftertouch value.
+    pub fn store(&self, poly: bool, normalized: f32) {
+        store_macro_value(&self.values[Self::index(poly)], normalized);
+    }
+
+    fn normalized_to_raw(pressure: f32) -> u8 {
+        if pressure.is_finite() {
+            (pressure.clamp(0.0, 1.0) * 127.0).round() as u8
+        } else {
+            0
+        }
+    }
+
+    /// Records one incoming channel-pressure message: updates the aftertouch value and the
+    /// "last touched aftertouch" footer readout lock-free (audio-thread safe).
+    pub fn store_channel_pressure(&self, channel: u8, pressure: f32) {
+        let pressure = sanitize_unit(pressure);
+        self.store(false, pressure);
+        let raw = (u64::from(channel.min(15)) << 16)
+            | (u64::from(Self::normalized_to_raw(pressure)) & 0x7F);
+        self.last_touched.store(raw, Ordering::Release);
+    }
+
+    /// Records one incoming polyphonic key-pressure message: updates the poly aftertouch value and
+    /// the "last touched aftertouch" footer readout lock-free (audio-thread safe).
+    pub fn store_poly_pressure(&self, channel: u8, key: u8, pressure: f32) {
+        let pressure = sanitize_unit(pressure);
+        self.store(true, pressure);
+        let raw = (u64::from(channel.min(15)) << 16)
+            | (1u64 << 15)
+            | (u64::from(key.min(127)) << 8)
+            | (u64::from(Self::normalized_to_raw(pressure)) & 0x7F);
+        self.last_touched.store(raw, Ordering::Release);
+    }
+
+    /// Last aftertouch message received from the DAW (never set by notes, CCs, pitch bend or
+    /// program changes).
+    pub fn last_touched(&self) -> Option<LastAftertouch> {
+        let raw = self.last_touched.load(Ordering::Acquire);
+        if raw == Self::NO_LAST_TOUCHED {
+            return None;
+        }
+        Some(LastAftertouch {
+            channel: ((raw >> 16) & 0xFF) as u8,
+            poly: (raw >> 15) & 1 != 0,
+            key: ((raw >> 8) & 0x7F) as u8,
+            value: (raw & 0x7F) as u8,
+        })
+    }
+}
+
 /// Off-audio-thread macro description compiled into a graph: macros with their pool slots plus
 /// every assignment. Assignments referencing an unknown macro or node are ignored at compile time.
 #[derive(Debug, Clone, Default)]
@@ -638,6 +747,61 @@ mod tests {
                 channel: 0,
                 controller: 1,
                 value: 64,
+            })
+        );
+    }
+
+    #[test]
+    fn aftertouch_state_tracks_channel_and_poly_sources_with_last_touched() {
+        let state = AftertouchState::new();
+        assert_eq!(state.value(false), 0.0);
+        assert_eq!(state.value(true), 0.0);
+        assert_eq!(state.last_touched(), None);
+
+        let channel_handle = state.handle(false);
+        let poly_handle = state.handle(true);
+        state.store(false, 0.5);
+        assert!((state.value(false) - 0.5).abs() < 1e-6);
+        assert_eq!(state.value(true), 0.0);
+        store_macro_value(&poly_handle, 0.25);
+        assert!((state.value(true) - 0.25).abs() < 1e-6);
+        state.store(false, 2.0);
+        assert_eq!(load_macro_value(&channel_handle), 1.0);
+        state.store(false, f32::NAN);
+        assert_eq!(state.value(false), 0.0);
+
+        state.store_channel_pressure(2, 64.0 / 127.0);
+        assert!((state.value(false) - 64.0 / 127.0).abs() < 1e-6);
+        assert_eq!(
+            state.last_touched(),
+            Some(LastAftertouch {
+                channel: 2,
+                poly: false,
+                key: 0,
+                value: 64,
+            })
+        );
+        state.store_poly_pressure(5, 60, 1.0);
+        assert_eq!(state.value(true), 1.0);
+        assert_eq!(
+            state.last_touched(),
+            Some(LastAftertouch {
+                channel: 5,
+                poly: true,
+                key: 60,
+                value: 127,
+            })
+        );
+        // Non-finite pressure behaves as 0 instead of producing NaN.
+        state.store_poly_pressure(0, 72, f32::NAN);
+        assert_eq!(state.value(true), 0.0);
+        assert_eq!(
+            state.last_touched(),
+            Some(LastAftertouch {
+                channel: 0,
+                poly: true,
+                key: 72,
+                value: 0,
             })
         );
     }

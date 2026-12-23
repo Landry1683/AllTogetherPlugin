@@ -26,16 +26,17 @@ use host_core::graph::{
 use host_core::i18n::{language, set_language, tr, Language};
 use host_core::tr_fmt;
 use host_core::macros::{
-    LastMidiCc, MacroAssignment, MacroAssignmentId, MacroCurve, MacroId, MACRO_POOL_COUNT,
-    MAX_ASSIGNMENTS_PER_MACRO, UNSET_TARGET_PARAMETER,
+    LastAftertouch, LastMidiCc, MacroAssignment, MacroAssignmentId, MacroCurve, MacroId,
+    MACRO_POOL_COUNT, MAX_ASSIGNMENTS_PER_MACRO, UNSET_TARGET_PARAMETER,
 };
 #[cfg(test)]
-use host_core::macros::MidiCcState;
+use host_core::macros::{AftertouchState, MidiCcState};
 use host_core::modules::{
-    is_midi_cc_source_id, is_modulator_source_id, lfo_polarity_output, midi_cc_source_controller,
-    midi_cc_source_id, module_parameter_descriptor, modulator_source_id, modulator_source_node,
-    ModuleControl, ModuleKind, ModuleParamDescriptor, ModuleParamFormat, LFO_POLARITY_COUNT,
-    MIDI_CC_COUNT, MODULE_SEQUENCER_MAX_STEPS, MODULE_SPLITTER_RULE_COUNT,
+    aftertouch_source_id, aftertouch_source_is_poly, is_aftertouch_source_id, is_midi_cc_source_id,
+    is_modulator_source_id, lfo_polarity_output, midi_cc_source_controller, midi_cc_source_id,
+    module_parameter_descriptor, modulator_source_id, modulator_source_node, ModuleControl,
+    ModuleKind, ModuleParamDescriptor, ModuleParamFormat, LFO_POLARITY_COUNT, MIDI_CC_COUNT,
+    MODULE_SEQUENCER_MAX_STEPS, MODULE_SPLITTER_RULE_COUNT,
 };
 use host_core::ParamId;
 use nih_plug::prelude::ParamSetter;
@@ -70,11 +71,15 @@ const SEQUENCER_COLOR: Color32 = Color32::from_rgb(255, 59, 157);
 const MID_SIDE_COLOR: Color32 = Color32::from_rgb(124, 204, 240);
 /// Source color of incoming MIDI CC rows in the matrix and assignment overlays.
 const MIDI_CC_COLOR: Color32 = Color32::from_rgb(112, 224, 164);
+/// Source color of incoming aftertouch rows in the matrix and assignment overlays.
+const AFTERTOUCH_COLOR: Color32 = Color32::from_rgb(255, 159, 67);
 /// Matrix assignments are drawn in the graph as Color 5 (electric purple) cables at 40% opacity.
 const MODULATION_CABLE_RGB: [u8; 3] = MACRO_COLOR_PALETTE[4];
 const MODULATION_CABLE_ALPHA: u8 = 102;
 /// MIDI CC assignments are drawn as green cables from the Input node's green connector.
 const MIDI_CC_CABLE_ALPHA: u8 = 153;
+/// Aftertouch assignments are drawn as orange cables from the Input node's green connector.
+const AFTERTOUCH_CABLE_ALPHA: u8 = 153;
 /// Controller used when a drag starts from the Input node's green MIDI CC connector (mod wheel).
 const MIDI_CC_CONNECTOR_CONTROLLER: u8 = 1;
 
@@ -96,12 +101,29 @@ fn midi_cc_cable_color() -> Color32 {
     )
 }
 
+fn aftertouch_cable_color() -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        AFTERTOUCH_COLOR.r(),
+        AFTERTOUCH_COLOR.g(),
+        AFTERTOUCH_COLOR.b(),
+        AFTERTOUCH_CABLE_ALPHA,
+    )
+}
+
 fn modulation_cable_color_for_source(source: MacroId) -> Color32 {
     if midi_cc_source_controller(source).is_some() {
         midi_cc_cable_color()
+    } else if is_aftertouch_source_id(source) {
+        aftertouch_cable_color()
     } else {
         modulation_cable_color()
     }
+}
+
+/// Whether `source` is an incoming MIDI modulation source (CC or aftertouch) whose cables all
+/// leave the shared green connector on the Input node.
+fn is_incoming_midi_source(source: MacroId) -> bool {
+    midi_cc_source_controller(source).is_some() || is_aftertouch_source_id(source)
 }
 
 fn modulation_connector_color() -> Color32 {
@@ -130,8 +152,19 @@ fn midi_cc_cable_preview_color() -> Color32 {
     )
 }
 
-fn modulation_preview_color(is_midi_cc: bool) -> Color32 {
-    if is_midi_cc {
+fn aftertouch_cable_preview_color() -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        AFTERTOUCH_COLOR.r(),
+        AFTERTOUCH_COLOR.g(),
+        AFTERTOUCH_COLOR.b(),
+        200,
+    )
+}
+
+fn modulation_preview_color(source: Option<MacroId>) -> Color32 {
+    if source.is_some_and(is_aftertouch_source_id) {
+        aftertouch_cable_preview_color()
+    } else if source.is_some_and(|source| midi_cc_source_controller(source).is_some()) {
         midi_cc_cable_preview_color()
     } else {
         modulation_cable_preview_color()
@@ -228,6 +261,9 @@ const PANIC_BUTTON_HOVER: Color32 = Color32::from_rgb(198, 55, 55);
 const MACRO_MATRIX_SEARCH_FIELD_ID: &str = "together_macro_matrix_search";
 const MACRO_MATRIX_ADD_ROW_BUTTON_ID: &str = "together_macro_matrix_add_row";
 const MACRO_MATRIX_ADD_MIDI_CC_BUTTON_ID: &str = "together_macro_matrix_add_midi_cc";
+const MACRO_MATRIX_ADD_AFTERTOUCH_BUTTON_ID: &str = "together_macro_matrix_add_aftertouch";
+const MACRO_MATRIX_LEARN_AFTERTOUCH_BUTTON_ID: &str =
+    "together_macro_matrix_learn_aftertouch";
 const MACRO_RENAME_FIELD_ID: &str = "together_macro_rename";
 /// Stable id salt of the module parameter dropdown child UI (LFO Waveform, Filter Type).
 const MODULE_CHOICE_DROPDOWN_ID: &str = "together_module_choice_dropdown";
@@ -746,6 +782,10 @@ pub struct UiState {
     /// Green "Learn MIDI CC" mode: the next parameter touch assigns the last touched MIDI CC.
     learn_midi_cc_mode: bool,
     learn_midi_cc_last_sent: Option<(MacroId, NodeId, ParamId)>,
+    /// Orange "Learn Aftertouch" mode: the next parameter touch assigns the last touched
+    /// aftertouch (channel or polyphonic).
+    learn_aftertouch_mode: bool,
+    learn_aftertouch_last_sent: Option<(MacroId, NodeId, ParamId)>,
     /// Signature of the macro pool layout (ids and pool slots) at the last graph generation, used
     /// to resynchronize the DAW macro parameters after reorders/restores.
     macro_pool_signature: Vec<(MacroId, Option<usize>)>,
@@ -928,6 +968,8 @@ impl Default for UiState {
             learn_last_sent: None,
             learn_midi_cc_mode: false,
             learn_midi_cc_last_sent: None,
+            learn_aftertouch_mode: false,
+            learn_aftertouch_last_sent: None,
             macro_pool_signature: Vec::new(),
             hosted_edit_log: Arc::new(HostedEditLog::new()),
             show_param_browser: true,
@@ -2408,6 +2450,9 @@ fn modulation_source_value(graph: &GraphInfo, source_id: MacroId) -> Option<f32>
     if let Some(controller) = midi_cc_source_controller(source_id) {
         return Some(graph.midi_cc.value(controller));
     }
+    if is_aftertouch_source_id(source_id) {
+        return Some(graph.aftertouch.value(aftertouch_source_is_poly(source_id)));
+    }
     if let Some(node_id) = modulator_source_node(source_id) {
         let node = graph.nodes.iter().find(|node| node.id == node_id)?;
         let kind = node.module_kind?;
@@ -2815,8 +2860,9 @@ fn modulation_source_anchor(
             false,
         ));
     }
-    if midi_cc_source_controller(source_id).is_some() {
-        // Incoming MIDI CC cables all start at the green connector on the Input node.
+    if is_incoming_midi_source(source_id) {
+        // Incoming MIDI CC and aftertouch cables all start at the green connector on the Input
+        // node.
         if let Some(input_layout) = layouts.iter().find(|layout| layout.midi_cc_source) {
             return Some((
                 to_screen(
@@ -2827,8 +2873,12 @@ fn modulation_source_anchor(
                 false,
             ));
         }
-        let controller = midi_cc_source_controller(source_id).unwrap_or(0);
-        let y = (canvas_rect.min.y + 24.0 + (controller as f32 % 12.0) * 14.0)
+        let slot_index = if is_aftertouch_source_id(source_id) {
+            1 + u32::from(aftertouch_source_is_poly(source_id))
+        } else {
+            u32::from(midi_cc_source_controller(source_id).unwrap_or(0))
+        };
+        let y = (canvas_rect.min.y + 24.0 + (slot_index as f32 % 12.0) * 14.0)
             .min(canvas_rect.max.y - 12.0);
         return Some((pos2(canvas_rect.min.x + 6.0, y), false));
     }
@@ -2858,7 +2908,8 @@ fn modulation_source_anchor(
 
 /// Canonical graph-cable identity for a Matrix assignment. Every MIDI CC source leaves the same
 /// green connector on the Input node, so all MIDI CC assignments targeting a node share one green
-/// cable (and are paged together when it is right-clicked).
+/// cable (and are paged together when it is right-clicked). Aftertouch sources also leave that
+/// connector but keep distinct orange cables per source (channel vs polyphonic).
 fn modulation_cable_key(assignment: &MacroAssignment) -> ModulationCableKey {
     ModulationCableKey {
         source: if is_midi_cc_source_id(assignment.macro_id) {
@@ -5466,9 +5517,9 @@ fn paint_modulation_connector(
 
 /// Draws the purple modulation input connector on the left side of every targetable node
 /// (plugin or module exposing parameters), source connectors on the right side of every
-/// modulator module, and the green MIDI CC source connector on the right side of the Input
-/// node. All connectors are always visible, even without any assignment, and are used as drag
-/// handles to create modulation cables.
+/// modulator module, and the green incoming MIDI (CC and aftertouch) source connector on the
+/// right side of the Input node. All connectors are always visible, even without any assignment,
+/// and are used as drag handles to create modulation cables.
 #[allow(clippy::too_many_arguments)]
 fn paint_modulation_connectors(
     painter: &egui::Painter,
@@ -5528,10 +5579,10 @@ fn paint_modulation_connectors(
                 view,
                 modulation_source_connector_center(layout.rect),
             );
-            let cc_hovered = hovered_source.is_some_and(is_midi_cc_source_id);
-            let highlighted = cc_hovered
+            let incoming_hovered = hovered_source.is_some_and(is_incoming_midi_source);
+            let highlighted = incoming_hovered
                 || cables.iter().any(|cable| {
-                    is_midi_cc_source_id(cable.key.source)
+                    is_incoming_midi_source(cable.key.source)
                         && (hovered == Some(cable.key) || active == Some(cable.key))
                 });
             paint_modulation_connector(
@@ -10577,8 +10628,11 @@ fn show_context_menu(
                     MenuTarget::ModulationCable(key) => {
                         ui.set_min_width(340.0);
                         let midi_cc_cable = is_midi_cc_source_id(key.source);
+                        let aftertouch_cable = is_aftertouch_source_id(key.source);
                         let (cable_title, cable_color) = if midi_cc_cable {
                             (tr("MIDI CC cable", "Câble MIDI CC"), MIDI_CC_COLOR)
+                        } else if aftertouch_cable {
+                            (tr("Aftertouch cable", "Câble Aftertouch"), AFTERTOUCH_COLOR)
                         } else {
                             (
                                 tr("Modulation cable", "Câble de modulation"),
@@ -11227,7 +11281,7 @@ fn draw_canvas_inner(
         Some(Hit::ModulationSource { source }) => Some(source),
         _ => None,
     };
-    let mut modulation_preview: Option<(Pos2, Pos2, Pos2, Pos2, bool)> = None;
+    let mut modulation_preview: Option<(Pos2, Pos2, Pos2, Pos2, Option<MacroId>)> = None;
     if let Drag::ModulationConnect { origin: drag_origin } = &state.canvas.drag {
         let drag_origin = *drag_origin;
         if let Some(pointer) = ui.input(|input| input.pointer.latest_pos()) {
@@ -11264,13 +11318,7 @@ fn draw_canvas_inner(
                             view.zoom,
                             from_vertical,
                         );
-                        modulation_preview = Some((
-                            from,
-                            c1,
-                            c2,
-                            to,
-                            is_midi_cc_source_id(source),
-                        ));
+                        modulation_preview = Some((from, c1, c2, to, Some(source)));
                     }
                 }
                 ModulationDragOrigin::Target(node) => {
@@ -11310,13 +11358,7 @@ fn draw_canvas_inner(
                             view.zoom,
                             from_vertical,
                         );
-                        modulation_preview = Some((
-                            from,
-                            c1,
-                            c2,
-                            to,
-                            source.is_some_and(is_midi_cc_source_id),
-                        ));
+                        modulation_preview = Some((from, c1, c2, to, source));
                     }
                 }
             }
@@ -11381,10 +11423,10 @@ fn draw_canvas_inner(
         );
     }
 
-    // Matrix modulation cables: purple (Color 5) at 40% opacity for macros/modulators and green
-    // for MIDI CCs (starting from the Input node's green connector), painted above the cards and
-    // below the regular audio/MIDI cables. The painter clip is extended over the macro strip so
-    // macro-sourced cables visibly start at their knob.
+    // Matrix modulation cables: purple (Color 5) at 40% opacity for macros/modulators, green for
+    // MIDI CCs and orange for aftertouch (both starting from the Input node's green connector),
+    // painted above the cards and below the regular audio/MIDI cables. The painter clip is
+    // extended over the macro strip so macro-sourced cables visibly start at their knob.
     let modulation_clip = state
         .canvas
         .macro_strip_rect
@@ -11405,14 +11447,14 @@ fn draw_canvas_inner(
             width,
         );
     }
-    if let Some((p0, c1, c2, p3, is_midi_cc)) = modulation_preview {
+    if let Some((p0, c1, c2, p3, source)) = modulation_preview {
         paint_cubic_cable(
             &modulation_painter,
             p0,
             c1,
             c2,
             p3,
-            modulation_preview_color(is_midi_cc),
+            modulation_preview_color(source),
             2.4,
         );
     }
@@ -12088,7 +12130,8 @@ fn macro_assignment_count(graph: &GraphInfo, macro_id: MacroId) -> usize {
 }
 
 /// Unified modulation source displayed in the matrix "Source" column and learn selectors:
-/// a macro, an LFO/envelope/step-sequencer/sidechain module node or an incoming MIDI CC.
+/// a macro, an LFO/envelope/step-sequencer/sidechain module node, an incoming MIDI CC or
+/// aftertouch (channel or polyphonic).
 #[derive(Clone, Debug)]
 struct ModulationSourceView {
     id: MacroId,
@@ -12097,11 +12140,12 @@ struct ModulationSourceView {
     value: f32,
     modulator: bool,
     midi_cc: bool,
+    aftertouch: bool,
 }
 
 /// All available macro/modulator sources in display order: macros first, then modulator modules
-/// in graph order. MIDI CC sources are listed separately (all 128 controllers) so the main list
-/// stays compact while any matrix row can still pick a CC number.
+/// in graph order. MIDI CC and aftertouch sources are listed separately (128 controllers plus the
+/// two aftertouch sources) so the main list stays compact while any matrix row can still pick one.
 fn modulation_sources(graph: &GraphInfo) -> Vec<ModulationSourceView> {
     let mut sources: Vec<ModulationSourceView> = graph
         .macros
@@ -12113,6 +12157,7 @@ fn modulation_sources(graph: &GraphInfo) -> Vec<ModulationSourceView> {
             value: definition.value(),
             modulator: false,
             midi_cc: false,
+            aftertouch: false,
         })
         .collect();
     for node in &graph.nodes {
@@ -12136,6 +12181,7 @@ fn modulation_sources(graph: &GraphInfo) -> Vec<ModulationSourceView> {
                 .unwrap_or(0.5),
             modulator: true,
             midi_cc: false,
+            aftertouch: false,
         });
     }
     sources
@@ -12149,6 +12195,7 @@ fn midi_cc_source_view(graph: &GraphInfo, controller: u8) -> ModulationSourceVie
         value: graph.midi_cc.value(controller),
         modulator: false,
         midi_cc: true,
+        aftertouch: false,
     }
 }
 
@@ -12158,7 +12205,31 @@ fn all_midi_cc_sources(graph: &GraphInfo) -> Vec<ModulationSourceView> {
         .collect()
 }
 
-/// Number of distinct sources with at least one row (macros, modulators and used MIDI CCs).
+fn aftertouch_source_view(graph: &GraphInfo, poly: bool) -> ModulationSourceView {
+    ModulationSourceView {
+        id: aftertouch_source_id(poly),
+        name: if poly {
+            tr("Poly Aftertouch", "Aftertouch polyphonique").to_string()
+        } else {
+            tr("Aftertouch", "Aftertouch").to_string()
+        },
+        color: AFTERTOUCH_COLOR,
+        value: graph.aftertouch.value(poly),
+        modulator: false,
+        midi_cc: false,
+        aftertouch: true,
+    }
+}
+
+fn all_aftertouch_sources(graph: &GraphInfo) -> Vec<ModulationSourceView> {
+    vec![
+        aftertouch_source_view(graph, false),
+        aftertouch_source_view(graph, true),
+    ]
+}
+
+/// Number of distinct sources with at least one row (macros, modulators, used MIDI CCs and used
+/// aftertouch sources).
 fn matrix_source_count(graph: &GraphInfo) -> usize {
     let mut used_cc: Vec<u8> = graph
         .macro_assignments
@@ -12167,12 +12238,26 @@ fn matrix_source_count(graph: &GraphInfo) -> usize {
         .collect();
     used_cc.sort_unstable();
     used_cc.dedup();
-    modulation_sources(graph).len() + used_cc.len()
+    let mut used_aftertouch = [false; 2];
+    for assignment in &graph.macro_assignments {
+        if is_aftertouch_source_id(assignment.macro_id) {
+            used_aftertouch[usize::from(aftertouch_source_is_poly(assignment.macro_id))] = true;
+        }
+    }
+    modulation_sources(graph).len()
+        + used_cc.len()
+        + used_aftertouch.into_iter().filter(|used| *used).count()
 }
 
 fn find_source_view(graph: &GraphInfo, source_id: MacroId) -> Option<ModulationSourceView> {
     if let Some(controller) = midi_cc_source_controller(source_id) {
         return Some(midi_cc_source_view(graph, controller));
+    }
+    if is_aftertouch_source_id(source_id) {
+        return Some(aftertouch_source_view(
+            graph,
+            aftertouch_source_is_poly(source_id),
+        ));
     }
     if let Some(node_id) = modulator_source_node(source_id) {
         let node = graph.nodes.iter().find(|node| node.id == node_id)?;
@@ -12191,6 +12276,7 @@ fn find_source_view(graph: &GraphInfo, source_id: MacroId) -> Option<ModulationS
                 .unwrap_or(0.5),
             modulator: true,
             midi_cc: false,
+            aftertouch: false,
         });
     }
     graph.macros.iter().find(|definition| definition.id == source_id).map(|definition| {
@@ -12201,6 +12287,7 @@ fn find_source_view(graph: &GraphInfo, source_id: MacroId) -> Option<ModulationS
             value: definition.value(),
             modulator: false,
             midi_cc: false,
+            aftertouch: false,
         }
     })
 }
@@ -12255,6 +12342,8 @@ enum LearnKind {
     Source,
     /// MIDI CC Learn: source is the last touched MIDI CC.
     MidiCc,
+    /// Aftertouch Learn: source is the last touched aftertouch (channel or polyphonic).
+    Aftertouch,
 }
 
 /// Message shown while the green Learn MIDI CC button is armed.
@@ -12269,6 +12358,30 @@ fn learn_midi_cc_armed_message(graph: Option<&GraphInfo>) -> String {
         tr(
             "Learn MIDI CC: touch a MIDI CC then click a parameter",
             "Apprentissage MIDI CC : touchez un MIDI CC puis cliquez un paramètre",
+        )
+        .to_string()
+    }
+}
+
+/// Message shown while the orange Learn Aftertouch button is armed.
+fn learn_aftertouch_armed_message(graph: Option<&GraphInfo>) -> String {
+    if let Some(aftertouch) = graph.and_then(|graph| graph.aftertouch.last_touched()) {
+        if aftertouch.poly {
+            tr_fmt!(
+                "Learn Aftertouch (Poly Aftertouch): click a parameter",
+                "Apprentissage Aftertouch (Aftertouch polyphonique) : cliquez un paramètre"
+            )
+        } else {
+            tr(
+                "Learn Aftertouch (Aftertouch): click a parameter",
+                "Apprentissage Aftertouch (Aftertouch) : cliquez un paramètre",
+            )
+            .to_string()
+        }
+    } else {
+        tr(
+            "Learn Aftertouch: touch the aftertouch then click a parameter",
+            "Apprentissage Aftertouch : touchez l'aftertouch puis cliquez un paramètre",
         )
         .to_string()
     }
@@ -12313,6 +12426,7 @@ fn learn_source_assignment(
     let last_sent = match kind {
         LearnKind::Source => state.learn_last_sent,
         LearnKind::MidiCc => state.learn_midi_cc_last_sent,
+        LearnKind::Aftertouch => state.learn_aftertouch_last_sent,
     };
     if last_sent == Some(target) {
         return;
@@ -12320,9 +12434,10 @@ fn learn_source_assignment(
     match kind {
         LearnKind::Source => state.learn_last_sent = Some(target),
         LearnKind::MidiCc => state.learn_midi_cc_last_sent = Some(target),
+        LearnKind::Aftertouch => state.learn_aftertouch_last_sent = Some(target),
     }
     shared.request_add_macro_assignment(source_id, node_id, parameter);
-    // Both learn modes are one-shot: a successful assignment immediately disarms the button. The
+    // All learn modes are one-shot: a successful assignment immediately disarms the button. The
     // armed macro/modulator is kept so re-enabling Learn later reuses the same source.
     match kind {
         LearnKind::Source => {
@@ -12332,6 +12447,10 @@ fn learn_source_assignment(
         LearnKind::MidiCc => {
             state.learn_midi_cc_mode = false;
             state.learn_midi_cc_last_sent = None;
+        }
+        LearnKind::Aftertouch => {
+            state.learn_aftertouch_mode = false;
+            state.learn_aftertouch_last_sent = None;
         }
     }
     state.learn_status = Some((tr("Learned: ", "Appris : ").to_string() + &label, Instant::now()));
@@ -12396,7 +12515,44 @@ fn learn_midi_cc_assignment(
     );
 }
 
-/// Routes a parameter touch to whichever learn mode is armed (standard Learn or Learn MIDI CC).
+/// Creates an assignment from the orange Learn Aftertouch mode: the touched parameter is assigned
+/// to the last aftertouch received from the DAW (channel or polyphonic, shown in the footer).
+/// One-shot like Learn.
+fn learn_aftertouch_assignment(
+    state: &mut UiState,
+    shared: &Arc<SlotShared>,
+    graph: &GraphInfo,
+    node_id: NodeId,
+    parameter: ParamId,
+) {
+    if !state.learn_aftertouch_mode {
+        return;
+    }
+    let Some(aftertouch) = graph.aftertouch.last_touched() else {
+        state.learn_status = Some((
+            tr(
+                "Learn Aftertouch: touch the aftertouch first",
+                "Apprentissage Aftertouch : touchez d'abord l'aftertouch",
+            )
+            .to_string(),
+            Instant::now(),
+        ));
+        return;
+    };
+    let source_id = aftertouch_source_id(aftertouch.poly);
+    learn_source_assignment(
+        state,
+        shared,
+        graph,
+        source_id,
+        node_id,
+        parameter,
+        LearnKind::Aftertouch,
+    );
+}
+
+/// Routes a parameter touch to whichever learn mode is armed (standard Learn, Learn MIDI CC or
+/// Learn Aftertouch).
 fn learn_touch_parameter(
     state: &mut UiState,
     shared: &Arc<SlotShared>,
@@ -12414,6 +12570,9 @@ fn learn_touch_parameter(
     }
     if state.learn_midi_cc_mode {
         learn_midi_cc_assignment(state, shared, graph, node_id, parameter);
+    }
+    if state.learn_aftertouch_mode {
+        learn_aftertouch_assignment(state, shared, graph, node_id, parameter);
     }
 }
 
@@ -12586,11 +12745,15 @@ fn browser_learn_assign(
         learn_midi_cc_assignment(state, shared, graph, node_id, param_id);
         return;
     }
+    if state.learn_aftertouch_mode {
+        learn_aftertouch_assignment(state, shared, graph, node_id, param_id);
+        return;
+    }
     if !state.learn_mode {
         state.learn_status = Some((
             tr(
-                "Enable Learn (or Learn MIDI CC) then click a parameter to assign it.",
-                "Activez Apprendre (ou Apprendre MIDI CC) puis cliquez un paramètre pour l'assigner.",
+                "Enable Learn (or Learn MIDI CC / Learn Aftertouch) then click a parameter to assign it.",
+                "Activez Apprendre (ou Apprendre MIDI CC / Apprendre Aftertouch) puis cliquez un paramètre pour l'assigner.",
             )
             .to_string(),
             Instant::now(),
@@ -12760,6 +12923,13 @@ fn draw_param_browser_panel(
             egui::RichText::new(learn_midi_cc_armed_message(Some(graph)))
                 .small()
                 .color(MIDI_CC_COLOR),
+        );
+    }
+    if state.learn_aftertouch_mode {
+        panel.label(
+            egui::RichText::new(learn_aftertouch_armed_message(Some(graph)))
+                .small()
+                .color(AFTERTOUCH_COLOR),
         );
     }
     if state.learn_mode {
@@ -13046,9 +13216,13 @@ fn draw_param_browser_panel(
                             }
                         }
                         let midi_cc_learn_active = state.learn_midi_cc_mode;
+                        let aftertouch_learn_active = state.learn_aftertouch_mode;
                         let active = (state.learn_mode && state.learn_macro.is_some())
-                            || midi_cc_learn_active;
-                        let active_color = if midi_cc_learn_active {
+                            || midi_cc_learn_active
+                            || aftertouch_learn_active;
+                        let active_color = if aftertouch_learn_active {
+                            AFTERTOUCH_COLOR
+                        } else if midi_cc_learn_active {
                             MIDI_CC_COLOR
                         } else {
                             ACCENT
@@ -13080,7 +13254,10 @@ fn draw_param_browser_panel(
                             browser_learn_assign(state, shared, graph, node.id, param.id);
                         }
                         if row_response.clicked() {
-                            if state.learn_mode || state.learn_midi_cc_mode {
+                            if state.learn_mode
+                                || state.learn_midi_cc_mode
+                                || state.learn_aftertouch_mode
+                            {
                                 browser_learn_assign(state, shared, graph, node.id, param.id);
                             } else {
                                 state.param_browser_selected = Some((node.id, param.id));
@@ -13107,7 +13284,12 @@ fn draw_param_browser_panel(
                             ));
                         }
                         row_response.on_hover_text(tooltip);
-                        add_response.on_hover_text(if midi_cc_learn_active {
+                        add_response.on_hover_text(if aftertouch_learn_active {
+                            tr(
+                                "Assign this parameter to the last touched aftertouch",
+                                "Assigner ce paramètre au dernier aftertouch touché",
+                            )
+                        } else if midi_cc_learn_active {
                             tr(
                                 "Assign this parameter to the last touched MIDI CC",
                                 "Assigner ce paramètre au dernier MIDI CC touché",
@@ -13272,6 +13454,8 @@ fn draw_macro_strip(
         if state.learn_mode {
             state.learn_midi_cc_mode = false;
             state.learn_midi_cc_last_sent = None;
+            state.learn_aftertouch_mode = false;
+            state.learn_aftertouch_last_sent = None;
             let still_exists = state.learn_macro.is_some_and(|id| {
                 status
                     .graph
@@ -13289,7 +13473,7 @@ fn draw_macro_strip(
                 tr("Learn: click a macro then touch a parameter", "Apprentissage : cliquez une macro puis touchez un paramètre").to_string(),
                 Instant::now(),
             ));
-        } else if !state.learn_midi_cc_mode {
+        } else if !state.learn_midi_cc_mode && !state.learn_aftertouch_mode {
             state.learn_status = None;
         }
     }
@@ -13315,11 +13499,13 @@ fn draw_macro_strip(
         if state.learn_midi_cc_mode {
             state.learn_mode = false;
             state.learn_last_sent = None;
+            state.learn_aftertouch_mode = false;
+            state.learn_aftertouch_last_sent = None;
             state.learn_status = Some((
                 learn_midi_cc_armed_message(status.graph.as_ref()),
                 Instant::now(),
             ));
-        } else if !state.learn_mode {
+        } else if !state.learn_mode && !state.learn_aftertouch_mode {
             state.learn_status = None;
         }
     }
@@ -13625,6 +13811,17 @@ fn build_macro_matrix_rows(
     for controller in used_cc {
         ordered_sources.push(midi_cc_source_view(graph, controller));
     }
+    let mut used_aftertouch = [false; 2];
+    for assignment in &graph.macro_assignments {
+        if is_aftertouch_source_id(assignment.macro_id) {
+            used_aftertouch[usize::from(aftertouch_source_is_poly(assignment.macro_id))] = true;
+        }
+    }
+    for (poly, used) in used_aftertouch.into_iter().enumerate() {
+        if used {
+            ordered_sources.push(aftertouch_source_view(graph, poly == 1));
+        }
+    }
     let macro_order: HashMap<MacroId, usize> = ordered_sources
         .iter()
         .enumerate()
@@ -13656,6 +13853,12 @@ fn build_macro_matrix_rows(
             .unwrap_or_else(|| {
                 if is_midi_cc_source_id(assignment.macro_id) {
                     tr("MIDI CC (missing source)", "MIDI CC (source manquante)").to_string()
+                } else if is_aftertouch_source_id(assignment.macro_id) {
+                    if aftertouch_source_is_poly(assignment.macro_id) {
+                        tr("Poly Aftertouch (missing source)", "Aftertouch polyphonique (source manquante)").to_string()
+                    } else {
+                        tr("Aftertouch (missing source)", "Aftertouch (source manquante)").to_string()
+                    }
                 } else if is_modulator_source_id(assignment.macro_id) {
                     tr("Modulator (missing source)", "Modulateur (source manquante)").to_string()
                 } else {
@@ -13804,10 +14007,12 @@ fn default_assignment_target(graph: &GraphInfo) -> Option<(MacroId, NodeId, Para
 enum MacroMatrixAction {
     Add,
     AddMidiCc,
+    AddAftertouch,
     Update(MacroAssignment),
     Remove(MacroAssignmentId),
     ToggleLearn,
     ToggleLearnMidiCc,
+    ToggleLearnAftertouch,
 }
 
 /// Picks the `(MIDI CC source, target node, UNSET_TARGET_PARAMETER)` for the matrix
@@ -13830,6 +14035,21 @@ fn default_midi_cc_target(graph: &GraphInfo) -> Option<(MacroId, NodeId, ParamId
         macro_assignment_count(graph, midi_cc_source_id(*controller)) < MAX_ASSIGNMENTS_PER_MACRO
     })?;
     Some((midi_cc_source_id(controller), node.id, UNSET_TARGET_PARAMETER))
+}
+
+/// Picks the `(aftertouch source, target node, UNSET_TARGET_PARAMETER)` for the matrix
+/// "Add Aftertouch" button. Prefers channel pressure and falls back to polyphonic pressure once
+/// channel pressure has reached the 16-assignment cap. The target parameter is left unset for
+/// the user to choose.
+fn default_aftertouch_target(graph: &GraphInfo) -> Option<(MacroId, NodeId, ParamId)> {
+    let node = graph.nodes.iter().find(|node| {
+        matches!(node.kind, NodeKind::Plugin | NodeKind::Module) && !node.parameters.is_empty()
+    })?;
+    [false, true].into_iter().find_map(|poly| {
+        let source = aftertouch_source_id(poly);
+        (macro_assignment_count(graph, source) < MAX_ASSIGNMENTS_PER_MACRO)
+            .then_some((source, node.id, UNSET_TARGET_PARAMETER))
+    })
 }
 
 /// Rounded search field matching the plugin browser search bar (used by the macro matrix).
@@ -14010,6 +14230,40 @@ fn draw_macro_matrix(
         if add_cc_clicked {
             actions.push(MacroMatrixAction::AddMidiCc);
         }
+        let can_add_aftertouch = default_aftertouch_target(graph).is_some();
+        let add_aftertouch_fill = if can_add_aftertouch {
+            AFTERTOUCH_COLOR
+        } else {
+            ACCENT_DEEP
+        };
+        let add_aftertouch_hover = if can_add_aftertouch {
+            brighten_color(AFTERTOUCH_COLOR, 28)
+        } else {
+            ACCENT_DEEP
+        };
+        let add_aftertouch_text = if can_add_aftertouch { VOID_BG } else { TEXT_DIM };
+        let add_aftertouch_clicked = ui
+            .add_enabled_ui(can_add_aftertouch, |ui| {
+                macro_text_button(
+                    ui,
+                    MACRO_MATRIX_ADD_AFTERTOUCH_BUTTON_ID,
+                    tr("Add Aftertouch", "Ajouter Aftertouch"),
+                    &button_style,
+                    add_aftertouch_fill,
+                    add_aftertouch_hover,
+                    add_aftertouch_text,
+                    false,
+                    tr(
+                        "Add an incoming aftertouch -> parameter assignment",
+                        "Ajouter une assignation aftertouch entrant -> paramètre",
+                    ),
+                )
+            })
+            .inner
+            .clicked();
+        if add_aftertouch_clicked {
+            actions.push(MacroMatrixAction::AddAftertouch);
+        }
         ui.label(egui::RichText::new(tr("Group:", "Grouper :")).small().color(TEXT_DIM));
         egui::ComboBox::from_id_salt("together_macro_matrix_group")
             .selected_text(match state.macro_matrix_group {
@@ -14064,6 +14318,25 @@ fn draw_macro_matrix(
         {
             actions.push(MacroMatrixAction::ToggleLearnMidiCc);
         }
+        let learn_aftertouch_active = state.learn_aftertouch_mode;
+        if macro_text_button(
+            ui,
+            MACRO_MATRIX_LEARN_AFTERTOUCH_BUTTON_ID,
+            tr("Learn Aftertouch", "Apprendre Aftertouch"),
+            &button_style,
+            AFTERTOUCH_COLOR,
+            brighten_color(AFTERTOUCH_COLOR, 28),
+            VOID_BG,
+            learn_aftertouch_active,
+            tr(
+                "Touch the aftertouch then click a parameter to assign it",
+                "Touchez l'aftertouch puis cliquez un paramètre pour l'assigner",
+            ),
+        )
+        .clicked()
+        {
+            actions.push(MacroMatrixAction::ToggleLearnAftertouch);
+        }
     });
     matrix_ui.separator();
     matrix_ui.label(
@@ -14083,9 +14356,11 @@ fn draw_macro_matrix(
     }
     let sources = modulation_sources(graph);
     let cc_sources = all_midi_cc_sources(graph);
+    let aftertouch_sources = all_aftertouch_sources(graph);
     let source_counts: HashMap<MacroId, usize> = sources
         .iter()
         .chain(cc_sources.iter())
+        .chain(aftertouch_sources.iter())
         .map(|source| (source.id, macro_assignment_count(graph, source.id)))
         .collect();
     let rows = build_macro_matrix_rows(graph, &state.macro_matrix_search, state.macro_matrix_group);
@@ -14155,7 +14430,8 @@ fn draw_macro_matrix(
                                     let mut changed = false;
                                     let mut remove = false;
 
-                                    // Source dropdown (macros, modulator modules and MIDI CCs).
+                                    // Source dropdown (macros, modulator modules, aftertouch and
+                                    // MIDI CCs).
                                     let macro_text = match &definition {
                                         Some(definition) => egui::RichText::new(&definition.name)
                                             .color(definition.color),
@@ -14173,12 +14449,25 @@ fn draw_macro_matrix(
                                     .width(150.0)
                                     .height(320.0)
                                     .show_ui(ui, |ui| {
+                                        let cc_start = sources.len() + aftertouch_sources.len();
                                         for (candidate_index, candidate) in sources
                                             .iter()
+                                            .chain(aftertouch_sources.iter())
                                             .chain(cc_sources.iter())
                                             .enumerate()
                                         {
                                             if candidate_index == sources.len() {
+                                                ui.separator();
+                                                ui.label(
+                                                    egui::RichText::new(tr(
+                                                        "Aftertouch (incoming DAW MIDI)",
+                                                        "Aftertouch (MIDI entrant du DAW)",
+                                                    ))
+                                                    .small()
+                                                    .color(TEXT_DIM),
+                                                );
+                                            }
+                                            if candidate_index == cc_start {
                                                 ui.separator();
                                                 ui.label(
                                                     egui::RichText::new(tr(
@@ -14196,7 +14485,9 @@ fn draw_macro_matrix(
                                                 .unwrap_or(0);
                                             let full =
                                                 count >= MAX_ASSIGNMENTS_PER_MACRO && !is_current;
-                                            let kind_label = if candidate.midi_cc {
+                                            let kind_label = if candidate.aftertouch {
+                                                "aftertouch"
+                                            } else if candidate.midi_cc {
                                                 "MIDI CC"
                                             } else if candidate.modulator {
                                                 "modulateur"
@@ -14454,6 +14745,11 @@ fn draw_macro_matrix(
                     shared.request_add_macro_assignment(source_id, node, parameter);
                 }
             }
+            MacroMatrixAction::AddAftertouch => {
+                if let Some((source_id, node, parameter)) = default_aftertouch_target(graph) {
+                    shared.request_add_macro_assignment(source_id, node, parameter);
+                }
+            }
             MacroMatrixAction::Update(assignment) => {
                 shared.request_update_macro_assignment(assignment);
             }
@@ -14466,6 +14762,8 @@ fn draw_macro_matrix(
                 if state.learn_mode {
                     state.learn_midi_cc_mode = false;
                     state.learn_midi_cc_last_sent = None;
+                    state.learn_aftertouch_mode = false;
+                    state.learn_aftertouch_last_sent = None;
                     let still_exists = state
                         .learn_macro
                         .is_some_and(|id| find_source_view(graph, id).is_some());
@@ -14476,7 +14774,7 @@ fn draw_macro_matrix(
                         tr("Learn: click a macro then touch a parameter", "Apprentissage : cliquez une macro puis touchez un paramètre").to_string(),
                         Instant::now(),
                     ));
-                } else if !state.learn_midi_cc_mode {
+                } else if !state.learn_midi_cc_mode && !state.learn_aftertouch_mode {
                     state.learn_status = None;
                 }
             }
@@ -14486,11 +14784,29 @@ fn draw_macro_matrix(
                 if state.learn_midi_cc_mode {
                     state.learn_mode = false;
                     state.learn_last_sent = None;
+                    state.learn_aftertouch_mode = false;
+                    state.learn_aftertouch_last_sent = None;
                     state.learn_status = Some((
                         learn_midi_cc_armed_message(Some(graph)),
                         Instant::now(),
                     ));
-                } else if !state.learn_mode {
+                } else if !state.learn_mode && !state.learn_aftertouch_mode {
+                    state.learn_status = None;
+                }
+            }
+            MacroMatrixAction::ToggleLearnAftertouch => {
+                state.learn_aftertouch_mode = !state.learn_aftertouch_mode;
+                state.learn_aftertouch_last_sent = None;
+                if state.learn_aftertouch_mode {
+                    state.learn_mode = false;
+                    state.learn_last_sent = None;
+                    state.learn_midi_cc_mode = false;
+                    state.learn_midi_cc_last_sent = None;
+                    state.learn_status = Some((
+                        learn_aftertouch_armed_message(Some(graph)),
+                        Instant::now(),
+                    ));
+                } else if !state.learn_mode && !state.learn_midi_cc_mode {
                     state.learn_status = None;
                 }
             }
@@ -14807,6 +15123,43 @@ fn last_midi_cc_hover(cc: LastMidiCc) -> String {
     )
 }
 
+/// Formats the last touched aftertouch shown in the footer next to the MIDI CC readout.
+fn format_last_aftertouch(aftertouch: LastAftertouch) -> String {
+    if aftertouch.poly {
+        tr_fmt!(
+            "Poly AT {} = {}",
+            "AT poly {} = {}",
+            u32::from(aftertouch.key),
+            u32::from(aftertouch.value)
+        )
+    } else {
+        tr_fmt!(
+            "Aftertouch = {}",
+            "Aftertouch = {}",
+            u32::from(aftertouch.value)
+        )
+    }
+}
+
+fn last_aftertouch_hover(aftertouch: LastAftertouch) -> String {
+    if aftertouch.poly {
+        tr_fmt!(
+            "Last polyphonic aftertouch touched: note {}, value {}, channel {}",
+            "Dernier aftertouch polyphonique touché : note {}, valeur {}, canal {}",
+            u32::from(aftertouch.key),
+            u32::from(aftertouch.value),
+            u32::from(aftertouch.channel) + 1
+        )
+    } else {
+        tr_fmt!(
+            "Last aftertouch touched: channel pressure, value {}, channel {}",
+            "Dernier aftertouch touché : pression de canal, valeur {}, canal {}",
+            u32::from(aftertouch.value),
+            u32::from(aftertouch.channel) + 1
+        )
+    }
+}
+
 /// Toggles the parameter browser from the footer: collapsing always keeps the chevron rail
 /// visible so the panel can be reopened without hiding it completely.
 fn toggle_param_browser_from_footer(state: &mut UiState) {
@@ -14824,9 +15177,10 @@ fn draw_footer(
     dialog_open: bool,
     latency_samples: u32,
     sample_rate: f64,
-    last_midi_cc: Option<LastMidiCc>,
+    last_touched: (Option<LastMidiCc>, Option<LastAftertouch>),
     usage: ProcessUsage,
 ) {
+    let (last_midi_cc, last_aftertouch) = last_touched;
     let outer_width = ui.available_width();
     let total_width = (outer_width - 2.0 * CONTENT_EDGE_PAD).max(1.0);
     let row_height = 22.0_f32;
@@ -14888,7 +15242,17 @@ fn draw_footer(
     } else {
         0.0
     };
-    let right_width = param_width + last_midi_cc_block;
+    let last_aftertouch_text = last_aftertouch.map(format_last_aftertouch);
+    let last_aftertouch_width = last_aftertouch_text
+        .as_ref()
+        .map(|text| measure_text_width(ui, text, small_font.clone()))
+        .unwrap_or(0.0);
+    let last_aftertouch_block = if last_aftertouch_text.is_some() {
+        last_aftertouch_width + gap
+    } else {
+        0.0
+    };
+    let right_width = param_width + last_midi_cc_block + last_aftertouch_block;
 
     let left_end = (row_rect.min.x + left_width).min(row_rect.max.x);
     let right_start = (row_rect.max.x - right_width).max(row_rect.min.x);
@@ -15068,6 +15432,18 @@ fn draw_footer(
                 .truncate(),
             )
             .on_hover_text(last_midi_cc_hover(cc));
+    }
+    if let (Some(text), Some(aftertouch)) = (last_aftertouch_text, last_aftertouch) {
+        right_ui
+            .add(
+                egui::Label::new(
+                    egui::RichText::new(text)
+                        .small()
+                        .color(AFTERTOUCH_COLOR),
+                )
+                .truncate(),
+            )
+            .on_hover_text(last_aftertouch_hover(aftertouch));
     }
 }
 
@@ -18359,7 +18735,7 @@ pub fn ui_update(
                 record_touched_parameter(state, node_id, parameter);
             }
         }
-        if state.learn_mode || state.learn_midi_cc_mode {
+        if state.learn_mode || state.learn_midi_cc_mode || state.learn_aftertouch_mode {
             for &(node_id, parameter) in &hosted_edits {
                 if find_macro_param(graph, node_id, parameter).is_some() {
                     learn_touch_parameter(state, shared, graph, node_id, parameter);
@@ -18368,8 +18744,9 @@ pub fn ui_update(
         }
     }
 
-    // Refresh strategy: while something is live (animated modulator, mixer meters, MIDI CC
-    // readout, drag/pan/zoom, loading, open hosted editor, dialogs/scanner), request an immediate
+    // Refresh strategy: while something is live (animated modulator, mixer meters, MIDI CC and
+    // aftertouch readouts, drag/pan/zoom, loading, open hosted editor, dialogs/scanner), request
+    // an immediate
     // repaint on every baseview window tick so vsync paces the editor at 60 fps. When the window
     // is idle, only egui input events (hover/click/keyboard/tooltips) and a slow 500 ms footer
     // CPU/RAM refresh trigger frames: the GPU stays mostly asleep instead of redrawing a static UI.
@@ -18380,11 +18757,10 @@ pub fn ui_update(
     let has_animated_module = status.graph.as_ref().is_some_and(|graph| {
         has_visible_animated_module(graph, &state.canvas.module_collapsed)
     });
-    let has_cc_assignments = status.graph.as_ref().is_some_and(|graph| {
-        graph
-            .macro_assignments
-            .iter()
-            .any(|assignment| is_midi_cc_source_id(assignment.macro_id))
+    let has_incoming_midi_assignments = status.graph.as_ref().is_some_and(|graph| {
+        graph.macro_assignments.iter().any(|assignment| {
+            is_midi_cc_source_id(assignment.macro_id) || is_aftertouch_source_id(assignment.macro_id)
+        })
     });
     let has_hosted_editor_open = status.graph.as_ref().is_some_and(|graph| {
         graph.nodes.iter().any(|node| {
@@ -18408,7 +18784,7 @@ pub fn ui_update(
     let continuous_refresh = status.loading
         || has_mixer
         || has_animated_module
-        || has_cc_assignments
+        || has_incoming_midi_assignments
         || has_hosted_editor_open
         || parameters_moving
         || interacting
@@ -18635,18 +19011,23 @@ pub fn ui_update(
                                 setter,
                             );
                         }
-                        let (footer_latency_samples, footer_sample_rate, footer_last_midi_cc) =
-                            status_for_ui
-                                .graph
-                                .as_ref()
-                                .map(|graph| {
-                                    (
-                                        graph.latency_samples,
-                                        graph.sample_rate,
-                                        graph.midi_cc.last_touched(),
-                                    )
-                                })
-                                .unwrap_or((0, 0.0, None));
+                        let (
+                            footer_latency_samples,
+                            footer_sample_rate,
+                            footer_last_midi_cc,
+                            footer_last_aftertouch,
+                        ) = status_for_ui
+                            .graph
+                            .as_ref()
+                            .map(|graph| {
+                                (
+                                    graph.latency_samples,
+                                    graph.sample_rate,
+                                    graph.midi_cc.last_touched(),
+                                    graph.aftertouch.last_touched(),
+                                )
+                            })
+                            .unwrap_or((0, 0.0, None, None));
                         draw_footer(
                             ui,
                             state,
@@ -18658,7 +19039,7 @@ pub fn ui_update(
                                 || state.wavetable_dialog_was_open,
                             footer_latency_samples,
                             footer_sample_rate,
-                            footer_last_midi_cc,
+                            (footer_last_midi_cc, footer_last_aftertouch),
                             process_usage,
                         );
                     },
@@ -19331,6 +19712,7 @@ mod tests {
             macros: Vec::new(),
             macro_assignments: Vec::new(),
             midi_cc: Arc::new(MidiCcState::new()),
+            aftertouch: Arc::new(AftertouchState::new()),
         };
         let status = SlotStatus {
             graph: Some(graph),
@@ -20704,6 +21086,7 @@ mod tests {
                 macros: Vec::new(),
                 macro_assignments: Vec::new(),
             midi_cc: Arc::new(MidiCcState::new()),
+            aftertouch: Arc::new(AftertouchState::new()),
             }),
             loading: false,
             error: None,
@@ -20762,6 +21145,7 @@ mod tests {
                 macros: Vec::new(),
                 macro_assignments: Vec::new(),
             midi_cc: Arc::new(MidiCcState::new()),
+            aftertouch: Arc::new(AftertouchState::new()),
             }),
             loading: false,
             error: None,
@@ -20842,6 +21226,7 @@ mod tests {
                 macros: Vec::new(),
                 macro_assignments: Vec::new(),
             midi_cc: Arc::new(MidiCcState::new()),
+            aftertouch: Arc::new(AftertouchState::new()),
             }),
             loading: false,
             error: None,
@@ -21291,6 +21676,157 @@ mod tests {
                     if source == midi_cc_source_id(MIDI_CC_CONNECTOR_CONTROLLER)
             ),
             "the green Input connector must be hit-testable as a MIDI CC source"
+        );
+        drop(slot);
+    }
+
+    #[test]
+    fn aftertouch_cables_are_orange_distinct_per_source_and_start_from_input_connector() {
+        let host_params = Arc::new(HostParamState::new());
+        let slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        let shared = Arc::clone(slot.shared());
+        let channel_source = aftertouch_source_id(false);
+        let poly_source = aftertouch_source_id(true);
+        let mut graph = graph_with_parameters(
+            |node| {
+                if node == 3 {
+                    vec![param_info(10, "Cutoff"), param_info(11, "Resonance")]
+                } else {
+                    Vec::new()
+                }
+            },
+            &[("Synth", 3)],
+            Vec::new(),
+            vec![
+                MacroAssignment {
+                    id: 1,
+                    macro_id: channel_source,
+                    node: 3,
+                    parameter: 10,
+                    min: 0.0,
+                    max: 1.0,
+                    curve: MacroCurve::Linear,
+                    enabled: true,
+                },
+                MacroAssignment {
+                    id: 2,
+                    macro_id: poly_source,
+                    node: 3,
+                    parameter: 11,
+                    min: 0.0,
+                    max: 1.0,
+                    curve: MacroCurve::Linear,
+                    enabled: true,
+                },
+            ],
+        );
+        let mut input_node = graph.nodes[0].clone();
+        input_node.id = 1;
+        input_node.name = "Input".to_string();
+        input_node.kind = NodeKind::Input;
+        input_node.audio_inputs = Vec::new();
+        input_node.audio_outputs = vec![2];
+        input_node.midi_inputs = 0;
+        input_node.midi_outputs = 1;
+        input_node.parameters = Arc::new(Vec::new());
+        input_node.position = (40.0, 100.0);
+        graph.nodes.insert(0, input_node);
+        if let Some(synth) = graph.nodes.iter_mut().find(|node| node.id == 3) {
+            synth.position = (460.0, 120.0);
+        }
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        let geometry = state.canvas_geometry.expect("canvas geometry");
+        let graph = status.graph.as_ref().expect("graph");
+        let layouts = build_layouts(&state.canvas, graph);
+        let input_layout = layouts
+            .iter()
+            .find(|layout| layout.id == 1)
+            .expect("Input layout");
+        let input_connector_screen = to_screen(
+            geometry.origin,
+            geometry.view,
+            modulation_source_connector_center(input_layout.rect),
+        );
+        for source in [channel_source, poly_source] {
+            let (from, from_vertical) = modulation_source_anchor(
+                source,
+                &state.canvas,
+                graph,
+                geometry.rect,
+                geometry.origin,
+                geometry.view,
+                &layouts,
+            )
+            .expect("aftertouch source anchor");
+            assert_eq!(from, input_connector_screen);
+            assert!(!from_vertical);
+        }
+        let cables = build_modulation_cables(
+            &state.canvas,
+            graph,
+            geometry.rect,
+            geometry.origin,
+            geometry.view,
+            &layouts,
+        );
+        assert_eq!(
+            cables.len(),
+            2,
+            "channel and polyphonic aftertouch must keep distinct cables"
+        );
+        assert_eq!(
+            cables[0].key,
+            ModulationCableKey {
+                source: channel_source,
+                node: 3,
+            }
+        );
+        assert_eq!(
+            cables[1].key,
+            ModulationCableKey {
+                source: poly_source,
+                node: 3,
+            }
+        );
+        assert_eq!(cables[0].from, input_connector_screen);
+        assert_eq!(cables[1].from, input_connector_screen);
+        for source in [channel_source, poly_source] {
+            let [r, g, b, a] =
+                modulation_cable_color_for_source(source).to_srgba_unmultiplied();
+            assert!(
+                r.abs_diff(AFTERTOUCH_COLOR.r()) <= 1
+                    && g.abs_diff(AFTERTOUCH_COLOR.g()) <= 1
+                    && b.abs_diff(AFTERTOUCH_COLOR.b()) <= 1,
+                "aftertouch cables must be orange (AFTERTOUCH_COLOR), got ({r}, {g}, {b})"
+            );
+            assert_eq!(a, AFTERTOUCH_CABLE_ALPHA);
+            assert!(
+                r > g && g > b,
+                "aftertouch cables must be orange (AFTERTOUCH_COLOR), got ({r}, {g}, {b})"
+            );
+        }
+        assert_eq!(
+            modulation_cable_rows(graph, cables[0].key)
+                .iter()
+                .map(|assignment| assignment.id)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert_eq!(
+            modulation_cable_rows(graph, cables[1].key)
+                .iter()
+                .map(|assignment| assignment.id)
+                .collect::<Vec<_>>(),
+            vec![2]
         );
         drop(slot);
     }
@@ -22067,6 +22603,7 @@ mod tests {
             macros: Vec::new(),
             macro_assignments: Vec::new(),
             midi_cc: Arc::new(MidiCcState::new()),
+            aftertouch: Arc::new(AftertouchState::new()),
         };
         let input = NodeStatus {
             id: 1,
@@ -22209,6 +22746,7 @@ mod tests {
             macros: Vec::new(),
             macro_assignments: Vec::new(),
             midi_cc: Arc::new(MidiCcState::new()),
+            aftertouch: Arc::new(AftertouchState::new()),
         };
         let size = node_size(&node, false);
         assert!(size.x > PLUGIN_NODE_W, "wide node expected: {size:?}");
@@ -22365,6 +22903,7 @@ mod tests {
                 macros: Vec::new(),
                 macro_assignments: Vec::new(),
             midi_cc: Arc::new(MidiCcState::new()),
+            aftertouch: Arc::new(AftertouchState::new()),
             }),
             loading: false,
             error: None,
@@ -22644,6 +23183,7 @@ mod tests {
             macros,
             macro_assignments: assignments,
             midi_cc: Arc::new(MidiCcState::new()),
+            aftertouch: Arc::new(AftertouchState::new()),
         }
     }
 
@@ -23327,6 +23867,167 @@ mod tests {
     }
 
     #[test]
+    fn learn_aftertouch_button_assigns_channel_and_poly_pressure_and_disarms() {
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        shared.request_add_module_at(ModuleKind::Utility, Some((320.0, 200.0)));
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.kind == NodeKind::Module)
+        });
+        let module_node = graph
+            .nodes
+            .iter()
+            .find(|node| node.kind == NodeKind::Module)
+            .expect("Utility module")
+            .clone();
+        let first_param = module_node.parameters[0].id;
+        let second_param = module_node.parameters[1].id;
+        graph.aftertouch.store_channel_pressure(1, 0.75);
+        let params = test_ui_params(&slot, &host);
+        let pending = Arc::new(PendingHostEdits::new());
+        let ctx = egui::Context::default();
+        let mut state = UiState {
+            show_macro_matrix: true,
+            // The orange matrix button takes over from both other learn modes exclusively.
+            learn_mode: true,
+            learn_midi_cc_mode: true,
+            recent_touched: vec![(module_node.id, first_param), (module_node.id, second_param)],
+            canvas: CanvasState {
+                selected_node: Some(module_node.id),
+                ..CanvasState::default()
+            },
+            // Collapse the left browser and narrow the parameter browser so the matrix toolbar
+            // buttons fit in the center column at 1000 px.
+            browser_panel_collapsed: true,
+            param_browser_width: Some(210.0),
+            ..UiState::default()
+        };
+        headless_ui_frame(&ctx, &mut state, &shared, &params, &host, &pending, Vec::new(), 0.0);
+        headless_ui_frame(&ctx, &mut state, &shared, &params, &host, &pending, Vec::new(), 0.05);
+        let button_rect = ctx
+            .read_response(Id::new(MACRO_MATRIX_LEARN_AFTERTOUCH_BUTTON_ID))
+            .expect("orange Learn Aftertouch button")
+            .rect;
+        click_at(
+            &ctx,
+            &mut state,
+            &shared,
+            &params,
+            &host,
+            &pending,
+            button_rect.center(),
+            0.10,
+        );
+        assert!(state.learn_aftertouch_mode, "orange Learn Aftertouch must arm");
+        assert!(!state.learn_mode, "standard Learn must be disarmed");
+        assert!(!state.learn_midi_cc_mode, "Learn MIDI CC must be disarmed");
+        assert!(state
+            .learn_status
+            .as_ref()
+            .is_some_and(|(message, _)| message.contains("Learn Aftertouch")));
+
+        // Touching a Recent Touched parameter assigns channel aftertouch and disarms.
+        headless_ui_frame(&ctx, &mut state, &shared, &params, &host, &pending, Vec::new(), 0.20);
+        let first_row = ctx
+            .read_response(Id::new(("together_param_row", module_node.id, first_param)))
+            .expect("first Recent Touched parameter row")
+            .rect;
+        click_at(
+            &ctx,
+            &mut state,
+            &shared,
+            &params,
+            &host,
+            &pending,
+            first_row.center(),
+            0.25,
+        );
+        let expected_channel = aftertouch_source_id(false);
+        let graph = wait_for_graph(&shared, |graph| {
+            graph.macro_assignments.iter().any(|assignment| {
+                assignment.macro_id == expected_channel
+                    && assignment.node == module_node.id
+                    && assignment.parameter == first_param
+            })
+        });
+        assert!(graph
+            .macro_assignments
+            .iter()
+            .any(|assignment| assignment.macro_id == expected_channel
+                && assignment.node == module_node.id
+                && assignment.parameter == first_param));
+        assert!(
+            !state.learn_aftertouch_mode,
+            "Learn Aftertouch must switch off after assigning a channel-pressure parameter"
+        );
+        assert!(state
+            .learn_status
+            .as_ref()
+            .is_some_and(|(message, _)| message.contains("Learned")));
+
+        // A polyphonic pressure touch assigns the polyphonic source to the next parameter.
+        graph.aftertouch.store_poly_pressure(0, 60, 1.0);
+        headless_ui_frame(&ctx, &mut state, &shared, &params, &host, &pending, Vec::new(), 0.30);
+        let button_rect = ctx
+            .read_response(Id::new(MACRO_MATRIX_LEARN_AFTERTOUCH_BUTTON_ID))
+            .expect("orange Learn Aftertouch button")
+            .rect;
+        click_at(
+            &ctx,
+            &mut state,
+            &shared,
+            &params,
+            &host,
+            &pending,
+            button_rect.center(),
+            0.35,
+        );
+        assert!(state.learn_aftertouch_mode);
+        assert!(state
+            .learn_status
+            .as_ref()
+            .is_some_and(|(message, _)| message.contains("Poly Aftertouch")));
+        headless_ui_frame(&ctx, &mut state, &shared, &params, &host, &pending, Vec::new(), 0.40);
+        let second_row = ctx
+            .read_response(Id::new(("together_param_row", module_node.id, second_param)))
+            .expect("second Recent Touched parameter row")
+            .rect;
+        click_at(
+            &ctx,
+            &mut state,
+            &shared,
+            &params,
+            &host,
+            &pending,
+            second_row.center(),
+            0.45,
+        );
+        let expected_poly = aftertouch_source_id(true);
+        let graph = wait_for_graph(&shared, |graph| {
+            graph.macro_assignments.iter().any(|assignment| {
+                assignment.macro_id == expected_poly
+                    && assignment.node == module_node.id
+                    && assignment.parameter == second_param
+            })
+        });
+        assert!(graph
+            .macro_assignments
+            .iter()
+            .any(|assignment| assignment.macro_id == expected_poly
+                && assignment.node == module_node.id
+                && assignment.parameter == second_param));
+        assert!(!state.learn_aftertouch_mode);
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
     fn recent_touched_parameters_are_first_highlighted_and_track_hosted_edits() {
         let mut state = UiState::default();
         for parameter in 1..=(RECENT_TOUCHED_LIMIT as ParamId + 2) {
@@ -23712,6 +24413,7 @@ mod tests {
                 assignment(4, 2, 99, 7), // target node was deleted
             ],
             midi_cc: Arc::new(MidiCcState::new()),
+            aftertouch: Arc::new(AftertouchState::new()),
         };
         assert!(find_macro_param(&graph, 99, 7).is_none());
 
@@ -23908,6 +24610,133 @@ mod tests {
         }
         let (next_source, _, _) = default_midi_cc_target(&full).expect("next controller");
         assert_ne!(next_source, midi_cc_source_id(1));
+    }
+
+    #[test]
+    fn aftertouch_sources_can_be_picked_searched_and_defaulted_in_the_matrix() {
+        let mut graph = graph_with_parameters(
+            |node| {
+                if node == 3 {
+                    vec![param_info(10, "Cutoff"), param_info(11, "Resonance")]
+                } else {
+                    vec![param_info(20, "Gain")]
+                }
+            },
+            &[("Synth", 3), ("Gain", 4)],
+            vec![macro_info_for_test(1, "Macro 1", 0)],
+            Vec::new(),
+        );
+        graph.aftertouch.store(false, 0.4);
+        graph.aftertouch.store(true, 0.75);
+
+        // "Add Aftertouch" prefers channel pressure and leaves the parameter unset.
+        let (source, node, parameter) = default_aftertouch_target(&graph).expect("AT target");
+        assert_eq!(source, aftertouch_source_id(false));
+        assert_eq!(node, 3);
+        assert_eq!(parameter, UNSET_TARGET_PARAMETER);
+
+        let channel = find_source_view(&graph, aftertouch_source_id(false)).expect("AT view");
+        assert!(channel.aftertouch);
+        assert!(!channel.midi_cc);
+        assert_eq!(channel.name, "Aftertouch");
+        assert_eq!(channel.color, AFTERTOUCH_COLOR);
+        assert!((channel.value - 0.4).abs() < 1e-6);
+        let poly = find_source_view(&graph, aftertouch_source_id(true)).expect("poly AT view");
+        assert!(poly.aftertouch);
+        assert_eq!(poly.name, "Poly Aftertouch");
+        assert_eq!(poly.color, AFTERTOUCH_COLOR);
+        assert!((poly.value - 0.75).abs() < 1e-6);
+        assert!(modulation_preview_color(Some(aftertouch_source_id(false))).r() > 200);
+        assert_ne!(
+            modulation_preview_color(Some(aftertouch_source_id(false))),
+            modulation_preview_color(Some(midi_cc_source_id(1)))
+        );
+
+        // Channel and polyphonic rows are searchable/grouped under their own source name.
+        graph.macro_assignments.push(MacroAssignment {
+            id: 1,
+            macro_id: aftertouch_source_id(false),
+            node: 4,
+            parameter: 20,
+            min: 0.0,
+            max: 1.0,
+            curve: MacroCurve::Linear,
+            enabled: true,
+        });
+        graph.macro_assignments.push(MacroAssignment {
+            id: 2,
+            macro_id: aftertouch_source_id(true),
+            node: 4,
+            parameter: 20,
+            min: 0.0,
+            max: 1.0,
+            curve: MacroCurve::Linear,
+            enabled: true,
+        });
+        assert_eq!(matrix_source_count(&graph), 3, "one macro + two used AT sources");
+        let rows = build_macro_matrix_rows(&graph, "aftertouch", MacroMatrixGroup::ByMacro);
+        assert_eq!(
+            rows,
+            vec![
+                MacroMatrixRow::Header("Source — Aftertouch".to_string()),
+                MacroMatrixRow::Assignment(0),
+                MacroMatrixRow::Header("Source — Poly Aftertouch".to_string()),
+                MacroMatrixRow::Assignment(1),
+            ]
+        );
+        assert_eq!(
+            build_macro_matrix_rows(&graph, "poly", MacroMatrixGroup::ByMacro),
+            vec![
+                MacroMatrixRow::Header("Source — Poly Aftertouch".to_string()),
+                MacroMatrixRow::Assignment(1),
+            ]
+        );
+
+        // Once channel pressure has 16 rows, the default chooser falls back to poly aftertouch.
+        let mut full = graph.clone();
+        for id in 3..=MAX_ASSIGNMENTS_PER_MACRO as u64 {
+            full.macro_assignments.push(MacroAssignment {
+                id,
+                macro_id: aftertouch_source_id(false),
+                node: 3,
+                parameter: 10 + (id as u32 % 2),
+                min: 0.0,
+                max: 1.0,
+                curve: MacroCurve::Linear,
+                enabled: true,
+            });
+        }
+        for parameter in 10u32..26 {
+            full.macro_assignments.push(MacroAssignment {
+                id: 100 + u64::from(parameter),
+                macro_id: aftertouch_source_id(false),
+                node: 3,
+                parameter,
+                min: 0.0,
+                max: 1.0,
+                curve: MacroCurve::Linear,
+                enabled: true,
+            });
+        }
+        let (fallback, _, _) = default_aftertouch_target(&full).expect("poly fallback");
+        assert_eq!(fallback, aftertouch_source_id(true));
+        let mut all_full = full.clone();
+        for parameter in 10u32..26 {
+            all_full.macro_assignments.push(MacroAssignment {
+                id: 200 + u64::from(parameter),
+                macro_id: aftertouch_source_id(true),
+                node: 3,
+                parameter,
+                min: 0.0,
+                max: 1.0,
+                curve: MacroCurve::Linear,
+                enabled: true,
+            });
+        }
+        assert!(
+            default_aftertouch_target(&all_full).is_none(),
+            "both aftertouch sources at 16 rows must stop further additions"
+        );
     }
 
     #[test]
@@ -24147,6 +24976,169 @@ mod tests {
     }
 
     #[test]
+    fn macro_matrix_add_aftertouch_button_creates_an_aftertouch_assignment() {
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        shared.request_add_module_at(ModuleKind::Envelope, None);
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.kind == NodeKind::Module)
+        });
+        let module_id = graph
+            .nodes
+            .iter()
+            .find(|node| node.kind == NodeKind::Module)
+            .expect("envelope node")
+            .id;
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let run_frame = |ctx: &egui::Context,
+                         state: &mut UiState,
+                         events: Vec<egui::Event>,
+                         time: f64| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        draw_macro_matrix(ui, state, &shared, &status, vec2(950.0, 520.0));
+                    });
+            });
+        };
+        run_frame(&ctx, &mut state, Vec::new(), 0.0);
+        run_frame(&ctx, &mut state, Vec::new(), 0.05);
+        let add_center = ctx
+            .read_response(Id::new(MACRO_MATRIX_ADD_AFTERTOUCH_BUTTON_ID))
+            .expect("Add Aftertouch button")
+            .rect
+            .center();
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![
+                egui::Event::PointerMoved(add_center),
+                pointer_button_event(add_center, PointerButton::Primary, true),
+            ],
+            0.10,
+        );
+        run_frame(
+            &ctx,
+            &mut state,
+            vec![
+                egui::Event::PointerMoved(add_center),
+                pointer_button_event(add_center, PointerButton::Primary, false),
+            ],
+            0.15,
+        );
+        let graph = wait_for_graph(&shared, |graph| graph.macro_assignments.len() == 1);
+        assert_eq!(graph.macro_assignments[0].node, module_id);
+        assert_eq!(graph.macro_assignments[0].parameter, UNSET_TARGET_PARAMETER);
+        assert_eq!(
+            graph.macro_assignments[0].macro_id,
+            aftertouch_source_id(false)
+        );
+        let row = build_macro_matrix_rows(&graph, "", MacroMatrixGroup::ByMacro);
+        assert_eq!(
+            row[0],
+            MacroMatrixRow::Header("Source — Aftertouch".to_string())
+        );
+
+        // The source dropdown offers the aftertouch section and can switch this row from
+        // channel pressure to polyphonic aftertouch.
+        let status = SlotStatus {
+            graph: Some(graph.clone()),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let run_frame_output = |ctx: &egui::Context,
+                                state: &mut UiState,
+                                events: Vec<egui::Event>,
+                                time: f64|
+         -> egui::FullOutput {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        draw_macro_matrix(ui, state, &shared, &status, vec2(950.0, 520.0));
+                    });
+            })
+        };
+        let output = run_frame_output(&ctx, &mut state, Vec::new(), 0.20);
+        let selected = rendered_text_center(&output, "Aftertouch")
+            .expect("row source shows the Aftertouch source");
+        let click = |ctx: &egui::Context,
+                     state: &mut UiState,
+                     position: Pos2,
+                     time: f64|
+         -> egui::FullOutput {
+            let _ = run_frame_output(
+                ctx,
+                state,
+                vec![
+                    egui::Event::PointerMoved(position),
+                    pointer_button_event(position, PointerButton::Primary, true),
+                ],
+                time,
+            );
+            run_frame_output(
+                ctx,
+                state,
+                vec![
+                    egui::Event::PointerMoved(position),
+                    pointer_button_event(position, PointerButton::Primary, false),
+                ],
+                time + 0.05,
+            )
+        };
+        let _ = click(&ctx, &mut state, selected, 0.25);
+        let popup = run_frame_output(&ctx, &mut state, Vec::new(), 0.35);
+        assert!(
+            rendered_text_center(&popup, "Aftertouch (incoming DAW MIDI)").is_some(),
+            "source dropdown lists the aftertouch section"
+        );
+        let poly_option = rendered_text_center(
+            &popup,
+            "Poly Aftertouch · aftertouch (0/16)",
+        )
+        .expect("source dropdown lists Poly Aftertouch");
+        let _ = click(&ctx, &mut state, poly_option, 0.40);
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .macro_assignments
+                .first()
+                .is_some_and(|assignment| assignment.macro_id == aftertouch_source_id(true))
+        });
+        assert_eq!(graph.macro_assignments[0].macro_id, aftertouch_source_id(true));
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
     fn learn_mode_creates_assignments_from_hosted_plugin_edits() {
         let gain_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -24297,7 +25289,7 @@ mod tests {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
                     .show(ctx, |ui| {
-                        draw_footer(ui, &mut state, false, 480, 48_000.0, None, usage);
+                        draw_footer(ui, &mut state, false, 480, 48_000.0, (None, None), usage);
                     });
             });
             latest = Some(output);
@@ -24333,7 +25325,10 @@ mod tests {
         assert_eq!(cc_text, "MIDI CC 74 = 127");
         assert!(last_midi_cc_hover(cc).contains("channel 3"));
 
-        let render = |state: &mut UiState, last_midi_cc: Option<LastMidiCc>| -> egui::FullOutput {
+        let render = |state: &mut UiState,
+                      last_midi_cc: Option<LastMidiCc>,
+                      last_aftertouch: Option<LastAftertouch>|
+         -> egui::FullOutput {
             let ctx = egui::Context::default();
             let mut latest = None;
             for time in [0.0f64, 0.05] {
@@ -24352,7 +25347,7 @@ mod tests {
                                 false,
                                 480,
                                 48_000.0,
-                                last_midi_cc,
+                                (last_midi_cc, last_aftertouch),
                                 usage,
                             );
                         });
@@ -24362,10 +25357,10 @@ mod tests {
         };
 
         // No CC touched yet: nothing is shown next to the Parameters button.
-        let empty_output = render(&mut state, None);
+        let empty_output = render(&mut state, None, None);
         assert!(rendered_text_center(&empty_output, &cc_text).is_none());
 
-        let output = render(&mut state, Some(cc));
+        let output = render(&mut state, Some(cc), None);
         let cc_pos = rendered_text_center(&output, &cc_text).expect("MIDI CC label rendered");
         let params_pos = rendered_text_center(&output, "Parameters")
             .expect("Parameters button label rendered");
@@ -24376,6 +25371,43 @@ mod tests {
         assert!(
             (cc_pos.y - params_pos.y).abs() < 2.0,
             "last MIDI CC and Parameters should share the footer row: {cc_pos:?} vs {params_pos:?}"
+        );
+
+        // Channel and polyphonic aftertouch readouts sit left of the MIDI CC readout.
+        let channel_pressure = LastAftertouch {
+            channel: 1,
+            poly: false,
+            key: 0,
+            value: 90,
+        };
+        let channel_text = format_last_aftertouch(channel_pressure);
+        assert_eq!(channel_text, "Aftertouch = 90");
+        assert!(last_aftertouch_hover(channel_pressure).contains("channel 2"));
+        let output = render(&mut state, Some(cc), Some(channel_pressure));
+        let at_pos =
+            rendered_text_center(&output, &channel_text).expect("aftertouch label rendered");
+        assert!(
+            at_pos.x < cc_pos.x,
+            "aftertouch readout should sit left of the MIDI CC readout: {at_pos:?} vs {cc_pos:?}"
+        );
+        assert!(
+            (at_pos.y - params_pos.y).abs() < 2.0,
+            "aftertouch readout should share the footer row"
+        );
+
+        let poly_pressure = LastAftertouch {
+            channel: 0,
+            poly: true,
+            key: 60,
+            value: 77,
+        };
+        let poly_text = format_last_aftertouch(poly_pressure);
+        assert_eq!(poly_text, "Poly AT 60 = 77");
+        assert!(last_aftertouch_hover(poly_pressure).contains("note 60"));
+        let output = render(&mut state, None, Some(poly_pressure));
+        assert!(
+            rendered_text_center(&output, &poly_text).is_some(),
+            "polyphonic aftertouch readout rendered"
         );
     }
 
@@ -24685,6 +25717,7 @@ mod tests {
                 macros: Vec::new(),
                 macro_assignments: Vec::new(),
             midi_cc: Arc::new(MidiCcState::new()),
+            aftertouch: Arc::new(AftertouchState::new()),
             };
             let status = SlotStatus {
                 graph: Some(graph),
@@ -27065,6 +28098,7 @@ mod tests {
             macros: Vec::new(),
             macro_assignments: Vec::new(),
             midi_cc: Arc::new(MidiCcState::new()),
+            aftertouch: Arc::new(AftertouchState::new()),
         };
         assert_eq!(
             connection_endpoint_label(&graph, 7, 0, PortType::Audio, true),

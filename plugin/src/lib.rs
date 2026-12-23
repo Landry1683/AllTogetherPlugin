@@ -815,7 +815,11 @@ fn midi_from_plugin_event(event: NoteEvent<()>) -> Option<MidiEvent> {
             offset: timing,
             channel,
             key: note,
-            pressure,
+            pressure: if pressure.is_finite() {
+                pressure.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
             note_id: voice_id,
         }),
         NoteEvent::MidiCC {
