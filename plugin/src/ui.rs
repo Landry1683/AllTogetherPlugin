@@ -9409,24 +9409,19 @@ fn show_context_menu(
                             .map(|source| source.color)
                             .unwrap_or(ERROR_COLOR);
                         ui.label(
-                            egui::RichText::new(tr_fmt!(
-                                "Modulation cable — {}",
-                                "Câble de modulation — {}",
-                                source_name
+                            egui::RichText::new(tr(
+                                "Modulation cable",
+                                "Câble de modulation",
                             ))
                             .strong()
-                            .color(source_color),
+                            .color(modulation_connector_color()),
                         );
-                        let target_node_name = find_node(graph, key.node)
+                        let target_node = find_node(graph, key.node);
+                        let target_node_name = target_node
                             .map(|node| node.name.clone())
                             .unwrap_or_else(|| {
                                 tr("Missing target node", "Nœud cible manquant").to_string()
                             });
-                        ui.small(tr_fmt!(
-                            "Target: {}",
-                            "Cible : {}",
-                            target_node_name
-                        ));
                         let total = modulation_rows.len();
                         let mut page = menu.modulation_page.min(total.saturating_sub(1));
                         if total > 1 {
@@ -9470,13 +9465,6 @@ fn show_context_menu(
                         let mut edited = assignment.clone();
                         let mut changed = false;
                         let mut remove = false;
-                        let sources = modulation_sources(graph);
-                        let cc_sources = all_midi_cc_sources(graph);
-                        let source_counts: HashMap<MacroId, usize> = sources
-                            .iter()
-                            .chain(cc_sources.iter())
-                            .map(|source| (source.id, macro_assignment_count(graph, source.id)))
-                            .collect();
                         let target = find_macro_param(
                             graph,
                             assignment.node,
@@ -9485,7 +9473,6 @@ fn show_context_menu(
                         let target_valid = target.is_some();
                         let target_unset =
                             assignment.parameter == UNSET_TARGET_PARAMETER;
-                        let selected_node = find_node(graph, assignment.node);
                         egui::Grid::new((
                             "together_modulation_menu_grid",
                             assignment.id,
@@ -9493,126 +9480,45 @@ fn show_context_menu(
                         .num_columns(2)
                         .spacing([10.0, 6.0])
                         .show(ui, |ui| {
-                            // Source dropdown (macros, modulators and MIDI CCs).
+                            // Source and target node are shown here for context, but locked:
+                            // changing them is done in the Matrix so the cable identity stays
+                            // stable while editing its parameters from the graph.
                             ui.label(tr("Source", "Source"));
-                            let macro_text = match find_source_view(graph, edited.macro_id) {
-                                Some(definition) => egui::RichText::new(&definition.name)
-                                    .color(definition.color),
-                                None => egui::RichText::new(tr(
-                                    "missing source",
-                                    "source manquante",
-                                ))
-                                .color(ERROR_COLOR),
-                            };
-                            egui::ComboBox::from_id_salt((
-                                "together_modulation_menu_source",
-                                assignment.id,
-                            ))
-                            .selected_text(macro_text)
-                            .width(170.0)
-                            .height(320.0)
-                            .show_ui(ui, |ui| {
-                                for (candidate_index, candidate) in sources
-                                    .iter()
-                                    .chain(cc_sources.iter())
-                                    .enumerate()
-                                {
-                                    if candidate_index == sources.len() {
-                                        ui.separator();
-                                        ui.label(
-                                            egui::RichText::new(tr(
-                                                "MIDI CC (incoming DAW MIDI)",
-                                                "MIDI CC (MIDI entrant du DAW)",
-                                            ))
-                                            .small()
-                                            .color(TEXT_DIM),
-                                        );
-                                    }
-                                    let is_current = candidate.id == edited.macro_id;
-                                    let count = source_counts
-                                        .get(&candidate.id)
-                                        .copied()
-                                        .unwrap_or(0);
-                                    let full =
-                                        count >= MAX_ASSIGNMENTS_PER_MACRO && !is_current;
-                                    let kind_label = if candidate.midi_cc {
-                                        "MIDI CC"
-                                    } else if candidate.modulator {
-                                        "modulateur"
-                                    } else {
-                                        "macro"
-                                    };
-                                    let label = if full {
-                                        tr_fmt!(
-                                            "{} · {} ({}/{}, full)",
-                                            "{} · {} ({}/{}, complet)",
-                                            candidate.name,
-                                            kind_label,
-                                            count,
-                                            MAX_ASSIGNMENTS_PER_MACRO
-                                        )
-                                    } else {
-                                        format!(
-                                            "{} · {} ({}/{})",
-                                            candidate.name,
-                                            kind_label,
-                                            count,
-                                            MAX_ASSIGNMENTS_PER_MACRO
-                                        )
-                                    };
-                                    let text = egui::RichText::new(label)
-                                        .color(candidate.color);
-                                    let response = ui
-                                        .add_enabled_ui(!full, |ui| {
-                                            ui.selectable_label(is_current, text)
-                                        })
-                                        .inner;
-                                    if response.clicked() && !is_current {
-                                        edited.macro_id = candidate.id;
-                                        changed = true;
-                                    }
-                                }
+                            ui.horizontal(|ui| {
+                                let response = ui.label(
+                                    egui::RichText::new(&source_name)
+                                        .color(source_color),
+                                );
+                                ui.small(
+                                    egui::RichText::new(tr("(locked)", "(verrouillé)"))
+                                        .color(TEXT_MUTED),
+                                );
+                                response.on_hover_text(tr(
+                                    "Edit the source in the Matrix",
+                                    "Modifier la source dans la Matrix",
+                                ));
                             });
                             ui.end_row();
 
-                            // Target node dropdown.
                             ui.label(tr("Target node", "Nœud cible"));
-                            let node_text = match selected_node {
-                                Some(node) => {
-                                    egui::RichText::new(&node.name).color(TEXT_COLOR)
-                                }
-                                None => egui::RichText::new(tr(
-                                    "missing target node",
-                                    "nœud cible manquant",
-                                ))
-                                .color(ERROR_COLOR),
-                            };
-                            egui::ComboBox::from_id_salt((
-                                "together_modulation_menu_node",
-                                assignment.id,
-                            ))
-                            .selected_text(node_text)
-                            .width(170.0)
-                            .show_ui(ui, |ui| {
-                                for node in &graph.nodes {
-                                    if !matches!(
-                                        node.kind,
-                                        NodeKind::Plugin | NodeKind::Module
-                                    ) || node.parameters.is_empty()
-                                    {
-                                        continue;
-                                    }
-                                    let selected = node.id == edited.node;
-                                    if ui
-                                        .selectable_label(selected, &node.name)
-                                        .clicked()
-                                        && !selected
-                                    {
-                                        edited.node = node.id;
-                                        edited.parameter = UNSET_TARGET_PARAMETER;
-                                        changed = true;
-                                    }
-                                }
+                            ui.horizontal(|ui| {
+                                let response = ui.label(
+                                    egui::RichText::new(&target_node_name).color(
+                                        if target_node.is_some() {
+                                            TEXT_COLOR
+                                        } else {
+                                            ERROR_COLOR
+                                        },
+                                    ),
+                                );
+                                ui.small(
+                                    egui::RichText::new(tr("(locked)", "(verrouillé)"))
+                                        .color(TEXT_MUTED),
+                                );
+                                response.on_hover_text(tr(
+                                    "Edit the target node in the Matrix",
+                                    "Modifier le nœud cible dans la Matrix",
+                                ));
                             });
                             ui.end_row();
 
@@ -19085,6 +18991,7 @@ mod tests {
             "Cutoff",
             "Source",
             "Target node",
+            "(locked)",
             "Target parameter",
             "Minimum",
             "Maximum",

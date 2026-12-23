@@ -404,10 +404,11 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
   opacity**. Modulation cables arrive on a purple connector on the **left side** of plugin/module
   nodes (modulator module sources leave from a matching connector on their right side, macros from
   the macro knob, and MIDI CC sources from the canvas edge). Rows sharing a source and target node
-  are merged on one cable: **right-clicking the cable** opens the same editable fields as the
-  Matrix row (source, target node, target parameter, minimum, maximum, curve, current value,
-  enabled, delete), and when several parameters are assigned on that cable a `◀ Page X / N ▶`
-  pager lets you cycle through them.
+  are merged on one cable: **right-clicking the cable** opens the same fields as the Matrix row
+  (source, target node, target parameter, minimum, maximum, curve, current value, enabled,
+  delete). Source and target node are displayed there but **locked** (change them in the Matrix);
+  the parameter and its settings remain editable, and when several parameters are assigned on that
+  cable a `◀ Page X / N ▶` pager lets you cycle through them.
 - **Editing module values**:
   - a **single click** on a rotary button, a value or an `Amount`/`Phase`/`Frequency` row opens a
     keyboard input field (the displayed value is selected; `Enter` or a click elsewhere confirms,
