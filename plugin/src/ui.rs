@@ -752,6 +752,9 @@ struct CanvasState {
     selected_connection: Option<Connection>,
     /// Multi-output plugin nodes whose output port grid is hidden to save canvas space.
     hidden_outputs: HashSet<NodeId>,
+    /// Built-in module nodes collapsed to their header: controls and animations are hidden and
+    /// their continuous repaint is stopped to save GPU/CPU.
+    module_collapsed: HashSet<NodeId>,
     /// Current visible 8-step page of each Step Sequencer node (UI-only state).
     sequencer_pages: HashMap<NodeId, usize>,
     drag: Drag,
@@ -775,6 +778,7 @@ impl Default for CanvasState {
             selected_node: None,
             selected_connection: None,
             hidden_outputs: HashSet::new(),
+            module_collapsed: HashSet::new(),
             sequencer_pages: HashMap::new(),
             drag: Drag::None,
             positions: HashMap::new(),
@@ -848,12 +852,17 @@ struct NodeLayout {
     outputs_hidden: bool,
     /// Header button rectangle (canvas coordinates) toggling the output grid visibility.
     output_toggle: Option<Rect>,
+    /// True when a built-in module card is collapsed (header only, controls/animations hidden).
+    collapsed: bool,
+    /// Header button rectangle (canvas coordinates) toggling module collapse.
+    collapse_toggle: Option<Rect>,
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Hit {
     Port(PortOrigin),
     OutputToggle { node: NodeId },
+    ModuleCollapseToggle { node: NodeId },
     MixerFader { node: NodeId, lane: usize },
     MixerButton { node: NodeId, lane: usize, solo: bool },
     MixerKnob { node: NodeId },
@@ -1078,6 +1087,10 @@ fn output_node_uses_input_grid(node: &NodeStatus) -> bool {
 }
 
 fn node_size(node: &NodeStatus, outputs_hidden: bool) -> Vec2 {
+    node_size_for(node, outputs_hidden, false)
+}
+
+fn node_size_for(node: &NodeStatus, outputs_hidden: bool, collapsed: bool) -> Vec2 {
     match node.kind {
         NodeKind::Input if input_node_uses_output_grid(node) => {
             let count = node.audio_outputs.len() + node.midi_outputs;
@@ -1120,9 +1133,50 @@ fn node_size(node: &NodeStatus, outputs_hidden: bool) -> Vec2 {
                 .module_kind
                 .map(module_node_size)
                 .unwrap_or((280.0, 180.0));
-            vec2(width, height)
+            if collapsed {
+                let (input_strip, output_strip, _) = plugin_port_layout_metrics(node, false);
+                vec2(
+                    width,
+                    PLUGIN_HEADER_H + input_strip + output_strip + MODULE_COLLAPSED_BODY_H,
+                )
+            } else {
+                vec2(width, height)
+            }
         }
     }
+}
+
+/// Whether the graph still has an expanded animated modulator module (LFO, envelope, step
+/// sequencer or audio sidechain). Collapsed modules hide their animation and must not keep the
+/// editor at 60 fps.
+fn has_visible_animated_module(graph: &GraphInfo, collapsed: &HashSet<NodeId>) -> bool {
+    graph.nodes.iter().any(|node| {
+        node.kind == NodeKind::Module
+            && !collapsed.contains(&node.id)
+            && matches!(
+                node.module_kind,
+                Some(
+                    ModuleKind::Lfo
+                        | ModuleKind::Envelope
+                        | ModuleKind::StepSequencer
+                        | ModuleKind::AudioSidechain
+                )
+            )
+    })
+}
+
+/// Header button rectangle collapsing/expanding a built-in module card.
+fn module_collapse_toggle_rect(node: &NodeStatus, rect: Rect) -> Option<Rect> {
+    if node.kind != NodeKind::Module {
+        return None;
+    }
+    Some(Rect::from_min_size(
+        pos2(
+            rect.max.x - 8.0 - MODULE_COLLAPSE_TOGGLE_W,
+            rect.min.y + (PLUGIN_HEADER_H - MODULE_COLLAPSE_TOGGLE_H) * 0.5,
+        ),
+        vec2(MODULE_COLLAPSE_TOGGLE_W, MODULE_COLLAPSE_TOGGLE_H),
+    ))
 }
 
 /// Accent color used for a built-in module card and its modulation source indicator.
@@ -1144,6 +1198,11 @@ fn module_color(kind: ModuleKind) -> Color32 {
 
 const MODULE_KNOB_SIZE: f32 = 34.0;
 const MODULE_PORT_HEADER_H: f32 = PLUGIN_HEADER_H;
+/// Compact header toggle used to collapse/expand a built-in module card.
+const MODULE_COLLAPSE_TOGGLE_W: f32 = 20.0;
+const MODULE_COLLAPSE_TOGGLE_H: f32 = 16.0;
+/// Small body kept under the header of a collapsed module so its ports stay on the card edges.
+const MODULE_COLLAPSED_BODY_H: f32 = 12.0;
 
 /// Canvas rectangle available for a module's own controls (between header and port grids).
 fn module_content_rect(node: &NodeStatus, rect: Rect) -> Rect {
@@ -2382,10 +2441,17 @@ fn build_layouts(canvas: &CanvasState, graph: &GraphInfo) -> Vec<NodeLayout> {
                 .unwrap_or_else(|| pos2(node.position.0, node.position.1));
             let outputs_hidden =
                 plugin_outputs_collapsible(node) && canvas.hidden_outputs.contains(&node.id);
-            let size = node_size(node, outputs_hidden);
+            let collapsed =
+                node.kind == NodeKind::Module && canvas.module_collapsed.contains(&node.id);
+            let size = if collapsed {
+                node_size_for(node, outputs_hidden, true)
+            } else {
+                node_size(node, outputs_hidden)
+            };
             let rect = Rect::from_min_size(position, size);
             let ports = compute_ports(node, rect, outputs_hidden);
             let output_toggle = plugin_output_toggle_rect(node, rect);
+            let collapse_toggle = module_collapse_toggle_rect(node, rect);
             let mixer_lanes = node
                 .mixer
                 .as_ref()
@@ -2399,6 +2465,8 @@ fn build_layouts(canvas: &CanvasState, graph: &GraphInfo) -> Vec<NodeLayout> {
                 mixer_lanes,
                 outputs_hidden,
                 output_toggle,
+                collapsed,
+                collapse_toggle,
             }
         })
         .collect()
@@ -2489,6 +2557,38 @@ fn toggle_node_outputs(
     }
     // Expanding a large output grid can make the card overlap its neighbours: move it to the
     // nearest free spot immediately.
+    let layouts = build_layouts(canvas, graph);
+    let Some(layout) = layouts.iter().find(|layout| layout.id == node_id) else {
+        return;
+    };
+    let desired = layout.rect.min;
+    let size = layout.rect.size();
+    let resolved = resolve_free_node_position(&layouts, node_id, desired, size);
+    if (resolved - desired).length_sq() > 0.01 {
+        canvas.positions.insert(node_id, resolved);
+        shared.request_move_node(node_id, (resolved.x, resolved.y));
+    }
+}
+
+/// Collapses/expands a built-in module card. Collapsed cards keep only the header and their
+/// ports: controls and animated displays are no longer painted and stop requesting repaints.
+fn toggle_node_module_collapsed(
+    canvas: &mut CanvasState,
+    graph: &GraphInfo,
+    shared: &Arc<SlotShared>,
+    node_id: NodeId,
+) {
+    let Some(node) = graph.nodes.iter().find(|node| node.id == node_id) else {
+        return;
+    };
+    if node.kind != NodeKind::Module {
+        return;
+    }
+    if !canvas.module_collapsed.remove(&node_id) {
+        canvas.module_collapsed.insert(node_id);
+    }
+    // Expanding makes the card bigger and could cover its neighbours: move it to the nearest
+    // free spot immediately (same rule as the multi-output grid toggle).
     let layouts = build_layouts(canvas, graph);
     let Some(layout) = layouts.iter().find(|layout| layout.id == node_id) else {
         return;
@@ -2632,6 +2732,7 @@ fn sync_canvas_state(canvas: &mut CanvasState, graph: &GraphInfo) {
         .meter_levels
         .retain(|(id, _), _| ids.contains(id));
     canvas.hidden_outputs.retain(|id| ids.contains(id));
+    canvas.module_collapsed.retain(|id| ids.contains(id));
     canvas.sequencer_pages.retain(|id, _| ids.contains(id));
     if let Some(node) = canvas.selected_node {
         if !ids.contains(&node) {
@@ -2968,7 +3069,13 @@ fn hit_test(
                 return Hit::OutputToggle { node: layout.id };
             }
         }
+        if let Some(toggle) = layout.collapse_toggle {
+            if rect_to_screen(origin, view, toggle).contains(pointer) {
+                return Hit::ModuleCollapseToggle { node: layout.id };
+            }
+        }
         if layout.kind == NodeKind::Module
+            && !layout.collapsed
             && pointer.y > rect_screen.min.y + PLUGIN_HEADER_H * view.zoom
         {
             return Hit::ModuleWidget { node: layout.id };
@@ -4047,6 +4154,46 @@ fn paint_node(
             );
     }
 
+    // Compact toggle to collapse/expand a built-in module card (hides controls and animations).
+    if let Some(toggle) = layout.collapse_toggle {
+        let toggle_screen = rect_to_screen(origin, view, toggle);
+        let toggle_hovered = pointer_screen.is_some_and(|p| toggle_screen.contains(p));
+        let fill = if toggle_hovered {
+            ACCENT_FILL
+        } else if layout.collapsed {
+            ACCENT_SHADE
+        } else {
+            VOID_BG
+        };
+        header_painter.rect_filled(toggle_screen, 4.0, fill);
+        header_painter.rect_stroke(
+            toggle_screen,
+            4.0,
+            Stroke::new(
+                1.0f32,
+                if toggle_hovered {
+                    ACCENT_SOFT
+                } else {
+                    BORDER_DIM
+                },
+            ),
+            StrokeKind::Inside,
+        );
+        let arrow = if layout.collapsed { "▸" } else { "▾" };
+        header_painter
+            .with_clip_rect(toggle_screen)
+            .text(
+                toggle_screen.center(),
+                Align2::CENTER_CENTER,
+                arrow,
+                FontId::proportional((10.0 * font_scale).clamp(7.0, 14.0)),
+                if layout.collapsed {
+                    TEXT_COLOR
+                } else {
+                    TEXT_SOFT
+                },
+            );
+    }
     match layout.kind {
         NodeKind::Plugin => {
             let (input_strip, output_strip, _) =
@@ -4304,6 +4451,11 @@ fn paint_node(
             let Some(kind) = node.module_kind else {
                 return;
             };
+            if layout.collapsed {
+                // Header-only card: skip the module display, labels and controls entirely so no
+                // animated curve is computed or painted.
+                return;
+            }
             let content_canvas = module_content_rect(node, layout.rect);
             let content = rect_to_screen(origin, view, content_canvas);
             if content.width() <= 4.0 || content.height() <= 4.0 {
@@ -8287,6 +8439,12 @@ fn handle_canvas_input(
                         toggle_node_outputs(canvas, graph, shared, node);
                         canvas.drag = Drag::None;
                     }
+                    Hit::ModuleCollapseToggle { node } => {
+                        canvas.selected_node = Some(node);
+                        canvas.selected_connection = None;
+                        toggle_node_module_collapsed(canvas, graph, shared, node);
+                        canvas.drag = Drag::None;
+                    }
                     Hit::MixerKnob { node } => {
                         canvas.selected_node = Some(node);
                         canvas.selected_connection = None;
@@ -8515,6 +8673,7 @@ fn handle_canvas_input(
                 let target = match hit {
                     Hit::Node(id)
                     | Hit::OutputToggle { node: id }
+                    | Hit::ModuleCollapseToggle { node: id }
                     | Hit::MixerKnob { node: id }
                     | Hit::MixerFader { node: id, .. }
                     | Hit::MixerButton { node: id, .. }
@@ -9092,6 +9251,14 @@ fn draw_canvas_inner(
         &mut state.capture_error,
         &overlay_rects,
     );
+    // A collapsed module hides its controls: drop any stale inline value editor on it.
+    if state
+        .module_value_edit
+        .as_ref()
+        .is_some_and(|edit| state.canvas.module_collapsed.contains(&edit.node))
+    {
+        state.module_value_edit = None;
+    }
 
     // Recompute view and layouts after input (zoom/pan/node drags may have changed).
     let view = CanvasView {
@@ -9160,6 +9327,8 @@ fn draw_canvas_inner(
     };
     let hovered_node = match hovered_hit {
         Some(Hit::Node(id))
+        | Some(Hit::OutputToggle { node: id })
+        | Some(Hit::ModuleCollapseToggle { node: id })
         | Some(Hit::MixerKnob { node: id })
         | Some(Hit::MixerFader { node: id, .. })
         | Some(Hit::MixerButton { node: id, .. })
@@ -9332,7 +9501,7 @@ fn draw_canvas_inner(
             let Some(node) = graph.nodes.iter().find(|node| node.id == layout.id) else {
                 continue;
             };
-            if node.kind != NodeKind::Module {
+            if node.kind != NodeKind::Module || layout.collapsed {
                 continue;
             }
             let (Some(kind), Some(control)) = (node.module_kind, node.module.as_ref()) else {
@@ -15445,18 +15614,7 @@ pub fn ui_update(
         .as_ref()
         .is_some_and(|graph| graph.nodes.iter().any(|node| node.kind == NodeKind::Mixer));
     let has_animated_module = status.graph.as_ref().is_some_and(|graph| {
-        graph.nodes.iter().any(|node| {
-            node.kind == NodeKind::Module
-                && matches!(
-                    node.module_kind,
-                    Some(
-                        ModuleKind::Lfo
-                            | ModuleKind::Envelope
-                            | ModuleKind::StepSequencer
-                            | ModuleKind::AudioSidechain
-                    )
-                )
-        })
+        has_visible_animated_module(graph, &state.canvas.module_collapsed)
     });
     let has_cc_assignments = status.graph.as_ref().is_some_and(|graph| {
         graph
@@ -18657,6 +18815,110 @@ mod tests {
     }
 
     #[test]
+    fn clicking_module_collapse_toggle_hides_controls_and_stops_animation_repaints() {
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), Arc::new(|_, _| {}));
+        slot.activate(48_000.0, 64);
+        let shared = Arc::clone(slot.shared());
+        let _ = wait_for_graph(&shared, |graph| graph.nodes.len() == 2);
+        shared.request_add_module_at(ModuleKind::Lfo, Some((120.0, 80.0)));
+        let graph = wait_for_graph(&shared, |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.module_kind == Some(ModuleKind::Lfo))
+        });
+        let lfo_id = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Lfo))
+            .expect("LFO node")
+            .id;
+        let status = SlotStatus {
+            graph: Some(graph),
+            loading: false,
+            error: None,
+            can_undo: false,
+            can_redo: false,
+        };
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        let graph = status.graph.as_ref().expect("graph");
+        let geometry = state.canvas_geometry.expect("geometry");
+        let layouts = build_layouts(&state.canvas, graph);
+        let lfo_layout = layouts
+            .iter()
+            .find(|layout| layout.id == lfo_id)
+            .expect("LFO layout");
+        assert!(!lfo_layout.collapsed);
+        let expanded_height = lfo_layout.rect.height();
+        assert!(has_visible_animated_module(
+            graph,
+            &state.canvas.module_collapsed
+        ));
+        let click = |ctx: &egui::Context, state: &mut UiState, position: Pos2| {
+            headless_canvas_frame(
+                ctx,
+                state,
+                &shared,
+                &status,
+                vec![
+                    egui::Event::PointerMoved(position),
+                    pointer_button_event(position, PointerButton::Primary, true),
+                ],
+            );
+            headless_canvas_frame(
+                ctx,
+                state,
+                &shared,
+                &status,
+                vec![pointer_button_event(position, PointerButton::Primary, false)],
+            );
+        };
+        let toggle = lfo_layout
+            .collapse_toggle
+            .expect("module collapse toggle");
+        let center = to_screen(geometry.origin, geometry.view, toggle.center());
+        click(&ctx, &mut state, center);
+        assert!(state.canvas.module_collapsed.contains(&lfo_id));
+        let collapsed_layouts = build_layouts(&state.canvas, graph);
+        let collapsed = collapsed_layouts
+            .iter()
+            .find(|layout| layout.id == lfo_id)
+            .expect("collapsed LFO layout");
+        assert!(collapsed.collapsed);
+        assert_eq!(collapsed.rect.width(), lfo_layout.rect.width());
+        assert!(
+            collapsed.rect.height() < expanded_height,
+            "collapsed card should shrink: {} vs {expanded_height}",
+            collapsed.rect.height()
+        );
+        assert!(
+            !has_visible_animated_module(graph, &state.canvas.module_collapsed),
+            "a collapsed animated module must stop the continuous 60 fps repaint"
+        );
+        // A collapsed card paints headlessly without its controls (no crash, no widget).
+        headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
+        let toggle_again = collapsed
+            .collapse_toggle
+            .expect("collapse toggle while collapsed");
+        let center_again = to_screen(geometry.origin, geometry.view, toggle_again.center());
+        click(&ctx, &mut state, center_again);
+        assert!(!state.canvas.module_collapsed.contains(&lfo_id));
+        let expanded = build_layouts(&state.canvas, graph);
+        let expanded_layout = expanded
+            .iter()
+            .find(|layout| layout.id == lfo_id)
+            .expect("expanded LFO layout");
+        assert!(!expanded_layout.collapsed);
+        assert_eq!(expanded_layout.rect.height(), expanded_height);
+        assert!(has_visible_animated_module(graph, &HashSet::new()));
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
     fn connection_info_labels_gain_helpers_and_overlap_resolution() {
         let mut graph = graph_with_parameters(
             |_| Vec::new(),
@@ -20519,6 +20781,21 @@ mod tests {
             let size = node_size(&node, false);
             assert_eq!(size, vec2(module_node_size(kind).0, module_node_size(kind).1));
             let node_rect = Rect::from_min_size(Pos2::ZERO, size);
+            // Every built-in module can be collapsed to its header: same width, smaller height,
+            // with a collapse toggle inside the header.
+            let collapsed_size = node_size_for(&node, false, true);
+            assert_eq!(collapsed_size.x, size.x);
+            assert!(
+                collapsed_size.y < size.y,
+                "collapsed {kind:?} card should be shorter: {collapsed_size:?} vs {size:?}"
+            );
+            let collapse_toggle =
+                module_collapse_toggle_rect(&node, node_rect).expect("module collapse toggle");
+            assert!(node_rect.contains_rect(collapse_toggle));
+            assert!(
+                collapse_toggle.max.y <= node_rect.min.y + PLUGIN_HEADER_H,
+                "collapse toggle must sit in the module header"
+            );
             let content = module_content_rect(&node, node_rect);
             assert!(content.width() > 80.0 && content.height() > 60.0);
             let layout = module_control_layout(kind, content);
@@ -20589,6 +20866,10 @@ mod tests {
                 state.canvas.zoom = zoom;
                 headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
             }
+            // Drawing a collapsed module card headlessly skips its controls and animations.
+            state.canvas.zoom = 1.0;
+            state.canvas.module_collapsed.insert(3);
+            headless_canvas_frame(&ctx, &mut state, &shared, &status, Vec::new());
             // Every module kind exposes its real parameters as macro targets.
             assert_eq!(
                 control.parameter_count(),

@@ -212,6 +212,10 @@ in a CLAP DAW (REAPER, Bitwig, etc.).
   interface refreshes at **60 fps** on a 60 Hz display. When the editor is idle, frames are only
   produced on input events (hover, click, keyboard, tooltips) and a slow 2 Hz footer CPU/RAM
   refresh, so a static window leaves the GPU almost idle instead of redrawing it 60 times a second.
+  Every built-in module card can be collapsed from its header (`▾`/`▸`) to hide its controls and
+  animation: collapsed animated modules (LFO, Envelope, Step Sequencer, Audio Sidechain) no longer
+  keep the editor in continuous 60 fps refresh, so collapsing them all returns the editor to the
+  slow idle refresh and saves GPU resources while the modules keep running on the audio thread.
   The audio thread is unaffected.
 - The local patched crates in `vendor/` keep their permissive licenses: `egui-baseview` (MIT, with
   the Windows `wgpu` handle fix and backend selection update) and `gpu-allocator` (MIT/Apache-2.0,
@@ -380,6 +384,12 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
   Sidechain) and the 128 sources `MIDI CC 0` to `MIDI CC 127`; learn mode lets you arm a macro or
   modulator (selector in the parameter browser or click on a macro) then touch a target parameter,
   and switches itself off once the assignment succeeds.
+- **Collapsible module cards**: every built-in module (LFO, Envelope, Step Sequencer, Audio
+  Sidechain, Filter, Utility, Mid/Side Splitter, MIDI Channel Selector, MIDI Splitter, MIDI
+  Transpose/Velocity, Arpeggiator) has a `▾`/`▸` button in its header. A collapsed card shrinks to
+  its header and ports, hides all its controls and animated displays, and skips their painting and
+  computation; expanding it moves the card to the nearest free spot if needed so cards never
+  overlap. Module audio/MIDI processing and modulation are unaffected.
 - **Uniform gray background**: all built-in modules use the global theme gray (`PANEL_BG`) instead
   of the black well, with light gray display areas (`CONTROL_BG`).
 - **Assignment visualization in the graph**: a module parameter assigned to a macro or modulator
