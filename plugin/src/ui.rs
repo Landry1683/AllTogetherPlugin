@@ -2640,8 +2640,9 @@ fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout
             }
         }
         ModuleKind::Granular => {
-            // Reference layout: waveform display, two 6-column knob rows and a bottom row with
-            // Loop start/end knobs, Phase align/Warm start switches and the Grain sync dropdown.
+            // Reference layout: waveform display, two 6-column knob rows, a row with Velocity,
+            // Width and Loop start/end, a row with the Phase align/Warm start switches and the
+            // Grain sync dropdown, then the AMPLITUDE ENVELOPE section at the bottom.
             layout.sample_load = Some(Rect::from_min_max(
                 pos2(x0, y0),
                 pos2(x0 + w * 0.56 - 3.0, y0 + 24.0),
@@ -2657,38 +2658,45 @@ fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout
             let col = w / 6.0;
             let column_cx = |index: usize| x0 + (index as f32 + 0.5) * col;
             let row1 = y0 + 151.0;
-            for (index, id) in [3u32, 4, 1, 2, 8, 6].into_iter().enumerate() {
+            for (index, id) in [3u32, 4, 1, 2, 12, 6].into_iter().enumerate() {
                 layout.knobs.push((id, knob(column_cx(index), row1)));
             }
             let row2 = y0 + 217.0;
-            for (index, id) in [10u32, 7, 12, 11, 13, 14].into_iter().enumerate() {
+            for (index, id) in [8u32, 10, 7, 11, 13, 14].into_iter().enumerate() {
                 layout.knobs.push((id, knob(column_cx(index), row2)));
             }
             let row3 = y0 + 283.0;
-            for (index, id) in [15u32, 16].into_iter().enumerate() {
-                layout.knobs.push((id, knob(column_cx(index), row3)));
+            for (index, id) in [18u32, 19, 15, 16].into_iter().enumerate() {
+                let cx = x0 + w * [0.125, 0.375, 0.625, 0.875][index];
+                layout.knobs.push((id, knob(cx, row3)));
             }
+            let row4 = y0 + 349.0;
             layout.toggles.push((
                 5,
                 Rect::from_min_max(
-                    pos2(x0 + w * 0.36, row3 - 12.0),
-                    pos2(x0 + w * 0.53, row3 + 12.0),
+                    pos2(x0, row4 - 12.0),
+                    pos2(x0 + w * 0.30, row4 + 12.0),
                 ),
             ));
             layout.toggles.push((
                 9,
                 Rect::from_min_max(
-                    pos2(x0 + w * 0.55, row3 - 12.0),
-                    pos2(x0 + w * 0.72, row3 + 12.0),
+                    pos2(x0 + w * 0.35, row4 - 12.0),
+                    pos2(x0 + w * 0.65, row4 + 12.0),
                 ),
             ));
             layout.choices.push((
                 17,
                 Rect::from_min_max(
-                    pos2(x0 + w * 0.74, row3 - 12.0),
-                    pos2(x0 + w, row3 + 12.0),
+                    pos2(x0 + w * 0.70, row4 - 12.0),
+                    pos2(x0 + w, row4 + 12.0),
                 ),
             ));
+            let envelope_row = y0 + 444.0;
+            for (index, id) in [20u32, 21, 22, 23].into_iter().enumerate() {
+                let cx = x0 + w * [0.125, 0.375, 0.625, 0.875][index];
+                layout.knobs.push((id, knob(cx, envelope_row)));
+            }
         }
     }
     layout
@@ -2763,10 +2771,22 @@ fn paint_granular_module_labels(
     view: CanvasView,
     zoom: f32,
     control: &ModuleControl,
+    content: Rect,
     layout: &ModuleControlLayout,
 ) {
     let label_font = FontId::proportional((7.5 * zoom).max(1.0));
     let value_font = FontId::proportional((8.5 * zoom).max(1.0));
+    if let Some((_, amp_knob)) = layout.knobs.iter().find(|(id, _)| *id == 20) {
+        let knob_screen = rect_to_screen(origin, view, *amp_knob);
+        let content_screen = rect_to_screen(origin, view, content);
+        painter.text(
+            pos2(content_screen.min.x, knob_screen.min.y - 42.0 * zoom),
+            Align2::LEFT_CENTER,
+            tr("AMPLITUDE ENVELOPE", "ENVELOPPE D'AMPLITUDE"),
+            FontId::proportional((8.5 * zoom).max(1.0)),
+            TEXT_DIM,
+        );
+    }
     for (id, knob) in &layout.knobs {
         let Some(descriptor) = module_parameter_descriptor(ModuleKind::Granular, *id) else {
             continue;
@@ -6664,6 +6684,7 @@ fn paint_node(
                         view,
                         zoom,
                         control,
+                        content_canvas,
                         &module_layout,
                     );
                 } else {
@@ -31691,25 +31712,38 @@ mod tests {
             "Scan speed",
             "Grain size",
             "Grain rate",
-            "Position scatter",
+            "Position Random",
             "Pitch",
-            "Pitch scatter",
-            "Reverse chance",
+            "Pitch random",
+            "Reverse Random",
             "Pan",
-            "Stereo scatter",
+            "Stereo Random",
             "Level",
             "Root note",
+            "Velocity",
+            "Width",
             "Loop start",
             "Loop end",
             "Phase align",
             "Warm start",
             "Grain sync",
+            "AMPLITUDE ENVELOPE",
+            "Amp attack",
+            "Amp decay",
+            "Amp sustain",
+            "Amp release",
             "OFF",
             "1/8",
             "30.00",
             "45.00",
             "85.00",
             "C3",
+            "70.00",
+            "100.00",
+            "15.00",
+            "500",
+            "75.00",
+            "650",
         ] {
             assert!(
                 rendered_text_center(&initial, label).is_some(),
@@ -31746,6 +31780,28 @@ mod tests {
             pan: Vec2::ZERO,
             zoom: state.canvas.zoom,
         };
+        let knob_rect = |id: u32| {
+            layout
+                .knobs
+                .iter()
+                .find(|(knob_id, _)| *knob_id == id)
+                .map(|(_, rect)| *rect)
+                .expect("granular knob")
+        };
+        let pan = knob_rect(12);
+        let pitch = knob_rect(6);
+        let position_random = knob_rect(8);
+        let pitch_random = knob_rect(10);
+        assert!(
+            (pan.center().y - pitch.center().y).abs() < 0.01
+                && pan.center().x < pitch.center().x,
+            "Pan must sit next to Pitch on the same row"
+        );
+        assert!(
+            (position_random.center().y - pitch_random.center().y).abs() < 0.01
+                && (position_random.center().y - pan.center().y).abs() > 10.0,
+            "Position Random must sit with the other random knobs"
+        );
         let toggle_center = |id: u32| {
             layout
                 .toggles

@@ -289,8 +289,8 @@ impl ModuleKind {
                 "Sampler stéréo : jusqu'à 8 échantillons (unique, round robin, aléatoire), zones de lecture/boucle, glide mono, one-shot ou boucle (avant, inversé, ping-pong), pitch, finetune, varispeed et timestretch Signalsmith Stretch",
             ),
             ModuleKind::Granular => tr(
-                "Real-time granular synth: position, scan speed, grain size/rate, scatter, reverse chance, pitch, pan, level, root note, loop region, phase align, warm start and grain sync",
-                "Synthèse granulaire en temps réel : position, vitesse de balayage, taille/fréquence des grains, dispersion, chance inverse, hauteur, pan, niveau, note racine, boucle, alignement de phase, warm start et synchronisation des grains",
+                "Real-time granular synth: position, scan speed, grain size/rate, random group, velocity, stereo width, amplitude envelope, pitch, pan, root note, loop region, phase align, warm start and grain sync",
+                "Synthèse granulaire en temps réel : position, vitesse de balayage, taille/fréquence des grains, groupe aléatoire, vélocité, largeur stéréo, enveloppe d'amplitude, hauteur, pan, note racine, boucle, alignement de phase, warm start et synchronisation des grains",
             ),
         }
     }
@@ -3002,7 +3002,7 @@ const GRANULAR_SYNC_LABELS: EnumLabels = EnumLabels {
     fr: &["Libre", "1/1", "1/2", "1/4", "1/8", "1/16", "1/32", "1/8T", "1/16T"],
 };
 
-const GRANULAR_PARAMS: [ModuleParamDescriptor; 17] = [
+const GRANULAR_PARAMS: [ModuleParamDescriptor; 23] = [
     ModuleParamDescriptor {
         id: 1,
         key: "grain_size",
@@ -3096,10 +3096,10 @@ const GRANULAR_PARAMS: [ModuleParamDescriptor; 17] = [
     ModuleParamDescriptor {
         id: 7,
         key: "reverse_chance",
-        title_en: "Reverse chance",
-        title_fr: "Chance de lecture inversée",
-        short_title_en: "Reverse chance",
-        short_title_fr: "Chance inverse",
+        title_en: "Reverse Random",
+        title_fr: "Inversion aléatoire",
+        short_title_en: "Reverse Random",
+        short_title_fr: "Reverse aléa.",
         units: "%",
         default_normalized: 0.0,
         step_count: 0,
@@ -3111,10 +3111,10 @@ const GRANULAR_PARAMS: [ModuleParamDescriptor; 17] = [
     ModuleParamDescriptor {
         id: 8,
         key: "position_scatter",
-        title_en: "Position scatter",
-        title_fr: "Dispersion de position",
-        short_title_en: "Position scatter",
-        short_title_fr: "Dispersion pos.",
+        title_en: "Position Random",
+        title_fr: "Position aléatoire",
+        short_title_en: "Position Random",
+        short_title_fr: "Position aléa.",
         units: "%",
         default_normalized: 0.15,
         step_count: 0,
@@ -3141,10 +3141,10 @@ const GRANULAR_PARAMS: [ModuleParamDescriptor; 17] = [
     ModuleParamDescriptor {
         id: 10,
         key: "pitch_scatter",
-        title_en: "Pitch scatter",
-        title_fr: "Dispersion de hauteur",
-        short_title_en: "Pitch scatter",
-        short_title_fr: "Dispersion hauteur",
+        title_en: "Pitch random",
+        title_fr: "Hauteur aléatoire",
+        short_title_en: "Pitch random",
+        short_title_fr: "Pitch aléa.",
         units: "st",
         default_normalized: 0.006_666_667,
         step_count: 0,
@@ -3156,10 +3156,10 @@ const GRANULAR_PARAMS: [ModuleParamDescriptor; 17] = [
     ModuleParamDescriptor {
         id: 11,
         key: "stereo_scatter",
-        title_en: "Stereo scatter",
-        title_fr: "Dispersion stéréo",
-        short_title_en: "Stereo scatter",
-        short_title_fr: "Dispersion stéréo",
+        title_en: "Stereo Random",
+        title_fr: "Stéréo aléatoire",
+        short_title_en: "Stereo Random",
+        short_title_fr: "Stereo aléa.",
         units: "%",
         default_normalized: 0.65,
         step_count: 0,
@@ -3257,6 +3257,96 @@ const GRANULAR_PARAMS: [ModuleParamDescriptor; 17] = [
         max_plain: 8.0,
         scale: ModuleParamScale::Linear,
         format: ModuleParamFormat::Enum(&GRANULAR_SYNC_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 18,
+        key: "velocity",
+        title_en: "Velocity",
+        title_fr: "Vélocité",
+        short_title_en: "Velocity",
+        short_title_fr: "Vélocité",
+        units: "%",
+        default_normalized: 0.7,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 100.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Decimal,
+    },
+    ModuleParamDescriptor {
+        id: 19,
+        key: "width",
+        title_en: "Width",
+        title_fr: "Largeur",
+        short_title_en: "Width",
+        short_title_fr: "Largeur",
+        units: "%",
+        default_normalized: 0.5,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 200.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Decimal,
+    },
+    ModuleParamDescriptor {
+        id: 20,
+        key: "amp_attack",
+        title_en: "Amp attack",
+        title_fr: "Attaque amp.",
+        short_title_en: "Amp attack",
+        short_title_fr: "Attaque amp.",
+        units: "ms",
+        default_normalized: 0.317_951_01,
+        step_count: 0,
+        min_plain: 1.0,
+        max_plain: 5000.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Decimal,
+    },
+    ModuleParamDescriptor {
+        id: 21,
+        key: "amp_decay",
+        title_en: "Amp decay",
+        title_fr: "Déclin amp.",
+        short_title_en: "Amp decay",
+        short_title_fr: "Déclin amp.",
+        units: "ms",
+        default_normalized: 0.729_654_5,
+        step_count: 0,
+        min_plain: 1.0,
+        max_plain: 5000.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Integer,
+    },
+    ModuleParamDescriptor {
+        id: 22,
+        key: "amp_sustain",
+        title_en: "Amp sustain",
+        title_fr: "Maintien amp.",
+        short_title_en: "Amp sustain",
+        short_title_fr: "Maintien amp.",
+        units: "%",
+        default_normalized: 0.75,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 100.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Decimal,
+    },
+    ModuleParamDescriptor {
+        id: 23,
+        key: "amp_release",
+        title_en: "Amp release",
+        title_fr: "Relâch. amp.",
+        short_title_en: "Amp release",
+        short_title_fr: "Relâch. amp.",
+        units: "ms",
+        default_normalized: 0.760_458_5,
+        step_count: 0,
+        min_plain: 1.0,
+        max_plain: 5000.0,
+        scale: ModuleParamScale::Logarithmic,
+        format: ModuleParamFormat::Integer,
     },
 ];
 
@@ -9710,6 +9800,10 @@ const GRANULAR_MAX_GRAINS: usize = 192;
 const GRANULAR_MAX_NOTES: usize = 8;
 /// Hard upper bound for one grain length (seconds).
 const GRANULAR_MAX_GRAIN_SECONDS: f32 = 1.0;
+const GRANULAR_ENV_ATTACK: u8 = 1;
+const GRANULAR_ENV_DECAY: u8 = 2;
+const GRANULAR_ENV_SUSTAIN: u8 = 3;
+const GRANULAR_ENV_RELEASE: u8 = 4;
 
 /// Musical length in quarter-note beats of one Grain sync mode (0 = Free / Hz).
 fn granular_sync_beats(mode: usize) -> Option<f32> {
@@ -9747,6 +9841,8 @@ struct GranularGrain {
     gain_left: f32,
     gain_right: f32,
     amplitude: f32,
+    note_slot: u8,
+    note_age: u64,
 }
 
 impl GranularGrain {
@@ -9759,6 +9855,8 @@ impl GranularGrain {
         gain_left: 0.0,
         gain_right: 0.0,
         amplitude: 0.0,
+        note_slot: 0,
+        note_age: 0,
     };
 }
 
@@ -9768,21 +9866,29 @@ impl GranularGrain {
 #[derive(Clone, Copy)]
 struct GranularNote {
     active: bool,
+    held: bool,
     key: u8,
     velocity: f32,
     age: u64,
     spawn_accum: f32,
     warm_started: bool,
+    envelope_level: f32,
+    envelope_stage: u8,
+    release_step: f32,
 }
 
 impl GranularNote {
     const IDLE: Self = Self {
         active: false,
+        held: false,
         key: 60,
         velocity: 0.0,
         age: 0,
         spawn_accum: 0.0,
         warm_started: false,
+        envelope_level: 0.0,
+        envelope_stage: 0,
+        release_step: 0.0,
     };
 }
 
@@ -9802,6 +9908,68 @@ struct GranularRuntime {
     phase_align: bool,
     region_start: usize,
     region_frames: usize,
+    velocity_sensitivity: f32,
+    width: f32,
+    amp_attack_sec: f32,
+    amp_decay_sec: f32,
+    amp_sustain: f32,
+    amp_release_sec: f32,
+}
+
+/// Advances the per-note amplitude ADSR envelope by one output sample. Release starts when the
+/// note is no longer held; the note stays active until the release ramp reaches silence so its
+/// grains can keep sounding during the release.
+fn advance_granular_envelope(
+    note: &mut GranularNote,
+    rt: &GranularRuntime,
+    sample_rate: f32,
+) {
+    if !note.active {
+        return;
+    }
+    if !note.held && note.envelope_stage != GRANULAR_ENV_RELEASE && note.envelope_stage != 0 {
+        note.envelope_stage = GRANULAR_ENV_RELEASE;
+        let release_samples = (rt.amp_release_sec.max(0.001) * sample_rate).max(1.0);
+        note.release_step = note.envelope_level / release_samples;
+    }
+    match note.envelope_stage {
+        GRANULAR_ENV_ATTACK => {
+            let attack_samples = (rt.amp_attack_sec.max(0.001) * sample_rate).max(1.0);
+            note.envelope_level += 1.0 / attack_samples;
+            if note.envelope_level >= 1.0 {
+                note.envelope_level = 1.0;
+                note.envelope_stage = GRANULAR_ENV_DECAY;
+            }
+        }
+        GRANULAR_ENV_DECAY => {
+            let decay_samples = (rt.amp_decay_sec.max(0.001) * sample_rate).max(1.0);
+            let sustain = rt.amp_sustain.clamp(0.0, 1.0);
+            let step = (1.0 - sustain).max(0.0) / decay_samples;
+            note.envelope_level -= step;
+            if note.envelope_level <= sustain {
+                note.envelope_level = sustain;
+                note.envelope_stage = GRANULAR_ENV_SUSTAIN;
+            }
+        }
+        GRANULAR_ENV_SUSTAIN => {
+            let sustain = rt.amp_sustain.clamp(0.0, 1.0);
+            note.envelope_level += (sustain - note.envelope_level) * 0.005;
+            if (sustain - note.envelope_level).abs() < 1e-4 {
+                note.envelope_level = sustain;
+            }
+        }
+        GRANULAR_ENV_RELEASE => {
+            note.envelope_level -= note.release_step;
+            if note.envelope_level <= 0.0 {
+                note.envelope_level = 0.0;
+                note.active = false;
+                note.held = false;
+                note.envelope_stage = 0;
+                note.release_step = 0.0;
+            }
+        }
+        _ => {}
+    }
 }
 
 struct GranularModule {
@@ -9855,11 +10023,11 @@ impl GranularModule {
             self.note_off(key);
             return;
         }
-        let slot = if let Some(index) = self
+        let existing = self
             .notes
             .iter()
-            .position(|note| note.active && note.key == key)
-        {
+            .position(|note| note.active && note.key == key);
+        let slot = if let Some(index) = existing {
             index
         } else if let Some(index) = self.notes.iter().position(|note| !note.active) {
             index
@@ -9871,22 +10039,34 @@ impl GranularModule {
                 .map(|(index, _)| index)
                 .unwrap_or(0)
         };
+        let age = existing
+            .map(|index| self.notes[index].age)
+            .unwrap_or(self.next_age);
+        let start_level = existing
+            .map(|index| self.notes[index].envelope_level)
+            .unwrap_or(0.0);
+        if existing.is_none() {
+            self.next_age = self.next_age.wrapping_add(1);
+        }
         self.notes[slot] = GranularNote {
             active: true,
+            held: true,
             key,
             velocity,
-            age: self.next_age,
+            age,
             // First grain is spawned immediately on the note-on sample.
             spawn_accum: 1.0,
             warm_started: false,
+            envelope_level: start_level.clamp(0.0, 1.0),
+            envelope_stage: GRANULAR_ENV_ATTACK,
+            release_step: 0.0,
         };
-        self.next_age = self.next_age.wrapping_add(1);
     }
 
     fn note_off(&mut self, key: u8) {
         for note in &mut self.notes {
-            if note.active && note.key == key {
-                note.active = false;
+            if note.active && note.held && note.key == key {
+                note.held = false;
                 note.spawn_accum = 0.0;
             }
         }
@@ -9921,7 +10101,7 @@ impl GranularModule {
             return;
         }
         let note = self.notes[note_slot];
-        if !note.active {
+        if !note.active || !note.held {
             return;
         }
         let sample_rate = self.sample_rate as f32;
@@ -9963,10 +10143,10 @@ impl GranularModule {
         let active_notes = self
             .notes
             .iter()
-            .filter(|note| note.active)
+            .filter(|note| note.active && note.held)
             .count()
             .max(1) as f32;
-        let velocity_gain = 0.3 + 0.7 * note.velocity;
+        let velocity_gain = 1.0 - rt.velocity_sensitivity * (1.0 - note.velocity);
         let amplitude = 0.8 * rt.level * velocity_gain / (overlap * active_notes).sqrt();
         let slot = self
             .grains
@@ -9993,6 +10173,8 @@ impl GranularModule {
             gain_left: angle.cos(),
             gain_right: angle.sin(),
             amplitude,
+            note_slot: note_slot as u8,
+            note_age: note.age,
         };
     }
 }
@@ -10062,6 +10244,12 @@ impl BuiltinModule for GranularModule {
         let grain_sync_mode = granular_plain(17).round().max(0.0) as usize;
         let sync_grid_hz = granular_sync_grid_hz(grain_sync_mode, context.transport.tempo);
         let spawn_rate_hz = grain_rate_hz.max(sync_grid_hz.unwrap_or(0.0));
+        let velocity_sensitivity = (granular_plain(18) / 100.0).clamp(0.0, 1.0);
+        let width = (granular_plain(19) / 100.0).clamp(0.0, 2.0);
+        let amp_attack_sec = (granular_plain(20) / 1000.0).clamp(0.001, 5.0);
+        let amp_decay_sec = (granular_plain(21) / 1000.0).clamp(0.001, 5.0);
+        let amp_sustain = (granular_plain(22) / 100.0).clamp(0.0, 1.0);
+        let amp_release_sec = (granular_plain(23) / 1000.0).clamp(0.001, 5.0);
         let recording = self.control.recording_enabled();
         record_module_input(&self.recorder, recording, context);
 
@@ -10124,6 +10312,12 @@ impl BuiltinModule for GranularModule {
             phase_align,
             region_start,
             region_frames,
+            velocity_sensitivity,
+            width,
+            amp_attack_sec,
+            amp_decay_sec,
+            amp_sustain,
+            amp_release_sec,
         };
         let spawn_increment = grain_rate_hz / sample_rate_f32;
         let mut event_index = 0usize;
@@ -10131,6 +10325,11 @@ impl BuiltinModule for GranularModule {
             while event_index < events.len() && events[event_index].offset() as usize <= index {
                 self.handle_event(events[event_index]);
                 event_index += 1;
+            }
+            for note in &mut self.notes {
+                if note.active {
+                    advance_granular_envelope(note, &rt, sample_rate_f32);
+                }
             }
             let sync_trigger = if let Some(grid_hz) = rt.sync_grid_hz {
                 self.sync_phase += grid_hz / sample_rate_f32;
@@ -10146,7 +10345,7 @@ impl BuiltinModule for GranularModule {
             // Every held MIDI note drives its own grain stream at the effective grain rate,
             // pitched relative to Root note by its note number.
             for note_slot in 0..GRANULAR_MAX_NOTES {
-                if !self.notes[note_slot].active {
+                if !self.notes[note_slot].active || !self.notes[note_slot].held {
                     continue;
                 }
                 if !self.notes[note_slot].warm_started {
@@ -10188,18 +10387,33 @@ impl BuiltinModule for GranularModule {
                         grain.active = false;
                         continue;
                     }
+                    let note_env = match self.notes.get(grain.note_slot as usize) {
+                        Some(note) if note.active && note.age == grain.note_age => {
+                            note.envelope_level
+                        }
+                        _ => {
+                            grain.active = false;
+                            continue;
+                        }
+                    };
                     let t = grain.progress / grain.length;
                     let window = 0.5 * (1.0 - (std::f32::consts::TAU * t).cos());
                     let local = grain.position.rem_euclid(rt.region_frames as f32);
                     let read_position = rt.region_start as f32 + local;
                     let l = self.sample.sample_wrapped(0, read_position);
                     let r = self.sample.sample_wrapped(1, read_position);
-                    let amp = window * grain.amplitude;
+                    let amp = window * grain.amplitude * note_env;
                     out_left += l * amp * grain.gain_left;
                     out_right += r * amp * grain.gain_right;
                     grain.progress += 1.0;
                     grain.position += grain.increment;
                 }
+            }
+            if right.is_some() && (rt.width - 1.0).abs() > 1e-6 {
+                let mid = 0.5 * (out_left + out_right);
+                let side = 0.5 * (out_left - out_right) * rt.width;
+                out_left = mid + side;
+                out_right = mid - side;
             }
             left[index] = module_sanitize(out_left);
             if let Some(buffer) = right.as_deref_mut() {
@@ -13529,6 +13743,12 @@ mod tests {
             (15, "0.00"),
             (16, "100"),
             (17, "1/8"),
+            (18, "70.00"),
+            (19, "100.00"),
+            (20, "15.00"),
+            (21, "500"),
+            (22, "75.00"),
+            (23, "650"),
         ];
         for (id, display) in expected {
             assert_eq!(
@@ -13544,6 +13764,22 @@ mod tests {
             48.0,
             "Root note defaults to C3"
         );
+        for (id, label) in [
+            (7, "Reverse Random"),
+            (8, "Position Random"),
+            (10, "Pitch random"),
+            (11, "Stereo Random"),
+            (18, "Velocity"),
+            (19, "Width"),
+            (20, "Amp attack"),
+            (21, "Amp decay"),
+            (22, "Amp sustain"),
+            (23, "Amp release"),
+        ] {
+            let descriptor =
+                module_parameter_descriptor(ModuleKind::Granular, id).expect("granular param");
+            assert_eq!(descriptor.short_title_en, label);
+        }
     }
 
     #[test]
@@ -13764,6 +14000,172 @@ mod tests {
         empty.configure(48_000.0, 256).expect("configure");
         let (left, _) = stereo_block(&mut *empty, &empty_state.params, &note_on(60, 1.0), 256);
         assert!(peak_of(&left) < 1e-6);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn granular_amplitude_envelope_velocity_and_width() {
+        let path = write_test_sample("granular-env", 48_000);
+        let mut state = ModuleState::default_for(ModuleKind::Granular);
+        state.sample = path.to_string_lossy().into_owned();
+        let note_on = |key: u8, velocity: f32| {
+            vec![vec![MidiEvent::NoteOn {
+                offset: 0,
+                channel: 0,
+                key,
+                velocity,
+                note_id: None,
+            }]]
+        };
+        let note_off = |key: u8| {
+            vec![vec![MidiEvent::NoteOff {
+                offset: 0,
+                channel: 0,
+                key,
+                velocity: 0.0,
+                note_id: None,
+            }]]
+        };
+        let set_plain = |params: &mut Vec<f32>, id: u32, plain: f64| {
+            params[id as usize - 1] =
+                module_parameter_normalized(ModuleKind::Granular, id, plain);
+        };
+        let base_params = || {
+            let mut params = state.params.clone();
+            set_plain(&mut params, 1, 20.0); // 20 ms grains
+            set_plain(&mut params, 2, 45.0); // free grain rate
+            set_plain(&mut params, 3, 50.0); // centre position
+            set_plain(&mut params, 8, 0.0); // no position random
+            set_plain(&mut params, 10, 0.0); // no pitch random
+            set_plain(&mut params, 11, 0.0); // no stereo random
+            params[16] = 0.0; // Grain sync = Free
+            params
+        };
+
+        // Amplitude envelope: slow attack ramps up, decay settles at sustain, note-off releases.
+        let mut env_params = base_params();
+        set_plain(&mut env_params, 20, 200.0); // Amp attack 200 ms
+        set_plain(&mut env_params, 21, 50.0); // Amp decay 50 ms
+        set_plain(&mut env_params, 22, 20.0); // Amp sustain 20 %
+        set_plain(&mut env_params, 23, 100.0); // Amp release 100 ms
+        let env_control = Arc::new(ModuleControl::new(&state));
+        let mut env_module = GranularModule::new(Arc::clone(&env_control));
+        env_module.configure(48_000.0, 256).expect("configure");
+        let _ = stereo_block(&mut env_module, &env_params, &note_on(60, 1.0), 256);
+        let held_note = env_module
+            .notes
+            .iter()
+            .find(|note| note.active && note.held)
+            .expect("held granular note");
+        let after_attack_start = held_note.envelope_level;
+        assert!(
+            after_attack_start > 0.0 && after_attack_start < 0.1,
+            "attack must start softly: {after_attack_start}"
+        );
+        assert_eq!(held_note.envelope_stage, GRANULAR_ENV_ATTACK);
+        for _ in 0..60 {
+            let _ = stereo_block(&mut env_module, &env_params, &[], 256);
+        }
+        let held_note = env_module
+            .notes
+            .iter()
+            .find(|note| note.active && note.held)
+            .expect("held granular note");
+        assert!(
+            (held_note.envelope_level - 0.2).abs() < 0.02,
+            "envelope must settle at sustain 20 %: {}",
+            held_note.envelope_level
+        );
+        let _ = stereo_block(&mut env_module, &env_params, &note_off(60), 256);
+        for _ in 0..30 {
+            let _ = stereo_block(&mut env_module, &env_params, &[], 256);
+        }
+        assert!(
+            env_module
+                .notes
+                .iter()
+                .all(|note| !note.active && note.envelope_level == 0.0),
+            "release must let the granular note reach silence"
+        );
+
+        // Velocity knob scales the velocity sensitivity: 100 % gives a clear soft/loud difference,
+        // 0 % makes both velocities identical.
+        let render_velocity = |sensitivity: f64, velocity: f32| -> f32 {
+            let mut params = base_params();
+            set_plain(&mut params, 18, sensitivity);
+            set_plain(&mut params, 20, 1.0);
+            set_plain(&mut params, 21, 1.0);
+            set_plain(&mut params, 22, 100.0);
+            set_plain(&mut params, 23, 10.0);
+            let control = Arc::new(ModuleControl::new(&state));
+            let mut module = GranularModule::new(Arc::clone(&control));
+            module.configure(48_000.0, 256).expect("configure");
+            let mut peak = 0.0f32;
+            for block in 0..12 {
+                let midi = if block == 0 {
+                    note_on(60, velocity)
+                } else {
+                    Vec::new()
+                };
+                let (left, _) = stereo_block(&mut module, &params, &midi, 256);
+                peak = peak.max(peak_of(&left));
+            }
+            peak
+        };
+        let full_soft = render_velocity(100.0, 0.2);
+        let full_loud = render_velocity(100.0, 1.0);
+        let zero_soft = render_velocity(0.0, 0.2);
+        let zero_loud = render_velocity(0.0, 1.0);
+        assert!(
+            full_loud > 0.01 && full_soft < full_loud * 0.35,
+            "Velocity 100 % must scale soft notes: soft {full_soft}, loud {full_loud}"
+        );
+        assert!(
+            (zero_soft - zero_loud).abs() < zero_loud * 0.05 + 1e-5,
+            "Velocity 0 % must ignore note velocity: soft {zero_soft}, loud {zero_loud}"
+        );
+
+        // Width stereo expander: 0 % collapses to mono, 200 % doubles the side signal versus 100 %.
+        let render_width = |width: f64| -> (f32, f32) {
+            let mut params = base_params();
+            set_plain(&mut params, 19, width);
+            set_plain(&mut params, 11, 100.0); // Stereo Random 100 % to create side energy
+            set_plain(&mut params, 20, 1.0);
+            set_plain(&mut params, 21, 1.0);
+            set_plain(&mut params, 22, 100.0);
+            set_plain(&mut params, 23, 10.0);
+            let control = Arc::new(ModuleControl::new(&state));
+            let mut module = GranularModule::new(Arc::clone(&control));
+            module.configure(48_000.0, 256).expect("configure");
+            let mut side_energy = 0.0f32;
+            let mut total = 0usize;
+            for block in 0..16 {
+                let midi = if block == 0 {
+                    note_on(60, 0.9)
+                } else {
+                    Vec::new()
+                };
+                let (left, right) = stereo_block(&mut module, &params, &midi, 256);
+                for (l, r) in left.iter().zip(right.iter()) {
+                    let side = l - r;
+                    side_energy += side * side;
+                }
+                total += left.len();
+            }
+            (side_energy / total.max(1) as f32, total as f32)
+        };
+        let (side_mono, _) = render_width(0.0);
+        let (side_normal, _) = render_width(100.0);
+        let (side_wide, _) = render_width(200.0);
+        assert!(side_normal > 1e-4, "test signal must have stereo side energy");
+        assert!(
+            side_mono < 1e-8,
+            "Width 0 % must collapse the stereo image to mono: {side_mono}"
+        );
+        assert!(
+            (side_wide / side_normal - 4.0).abs() < 0.2,
+            "Width 200 % must double the side amplitude (4x energy): {side_wide} vs {side_normal}"
+        );
         let _ = std::fs::remove_file(path);
     }
 }

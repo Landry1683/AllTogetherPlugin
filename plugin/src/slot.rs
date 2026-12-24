@@ -2188,7 +2188,7 @@ pub(crate) fn module_node_size(kind: ModuleKind) -> (f32, f32) {
         ModuleKind::Wavetable => (360.0, 900.0),
         ModuleKind::Oscillator => (320.0, 380.0),
         ModuleKind::Sampler => (360.0, 640.0),
-        ModuleKind::Granular => (360.0, 420.0),
+        ModuleKind::Granular => (360.0, 560.0),
     }
 }
 
@@ -11569,7 +11569,7 @@ mod tests {
             })
             .expect("restored granular");
         assert_eq!(restored.kind, ModuleKind::Granular);
-        assert_eq!(restored.state.params.len(), 17);
+        assert_eq!(restored.state.params.len(), 23);
         assert!((restored.state.params[0] - 0.4).abs() < 1e-6);
         assert!((restored.state.params[2] - 0.6).abs() < 1e-6);
         // Old Freeze stopped the scan: it migrates to Scan speed 0 instead of Phase align.
@@ -11578,6 +11578,12 @@ mod tests {
         assert!((restored.state.params[8] - defaults[8]).abs() < 1e-6);
         assert!((restored.state.params[13] - defaults[13]).abs() < 1e-6);
         assert!((restored.state.params[16] - defaults[16]).abs() < 1e-6);
+        for index in 17..23 {
+            assert!(
+                (restored.state.params[index] - defaults[index]).abs() < 1e-6,
+                "new Granular parameter {index} must default"
+            );
+        }
     }
 
     #[test]

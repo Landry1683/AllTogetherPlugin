@@ -52,7 +52,9 @@ use crate::slot::{HostParamState, LoaderCommand, SlotShared, EXPOSED_PARAMETER_C
 /// older 3-entry values (`On notes` / `Overlap`) migrate to `Glide On`.
 /// Version 16 updates the Granular module: 17 parameters with Root note, Loop start/end,
 /// Phase align, Warm start and Grain sync; legacy 13-parameter patches are migrated.
-pub const PATCH_FORMAT_VERSION: u32 = 16;
+/// Version 17 appends Granular Velocity, Width and the Amplitude Envelope (Attack/Decay/Sustain/
+/// Release) parameters; older patches load with their defaults.
+pub const PATCH_FORMAT_VERSION: u32 = 17;
 
 /// Complete saved patch: title, nodes, connections, macros and internal bookkeeping.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

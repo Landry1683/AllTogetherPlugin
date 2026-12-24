@@ -590,27 +590,40 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
   recorded audio is cut into Hann-windowed micro-grains placed around a scanning position, and
   **MIDI notes drive the cloud**: a held note starts spawning grains immediately and keeps its
   own grain stream at the `Grain rate`, pitched relative to `Root note` (default `C3`; plus
-  `Pitch`, MIDI pitch bend ±2 semitones and `Pitch scatter`), velocity scaling its grains
-  (0.3 + 0.7 × velocity), up to 8 simultaneous notes (oldest note stolen beyond); note-off stops
-  spawning and the running grains fade out through their Hann window with no click. Without a
-  held MIDI note the module is silent; like the other modules with a MIDI input it receives the
-  DAW MIDI stream from the Input node automatically when no explicit MIDI cable is connected.
-  CC 120/123 panic stops all notes and grains.
-  - **Layout and defaults** (reference values): row 1 `Position` 30.00, `Scan speed` 0.00,
-    `Grain size` 90.00 (ms), `Grain rate` 45.00 (Hz), `Position scatter` 15.00 (%), `Pitch`
-    0.00 (st); row 2 `Pitch scatter` 0.08 (st), `Reverse chance` 0.00 (%), `Pan` 0.00,
-    `Stereo scatter` 65.00 (%), `Level` 85.00 (%), `Root note` `C3`; row 3 `Loop start`
-    0.00 (%), `Loop end` 100 (%), `Phase align` OFF, `Warm start` OFF, `Grain sync` `1/8`.
-    Knob titles sit above the knobs and live values below them; the two switches display
-    `OFF`/`ON` and the sync mode is a dropdown.
+  `Pitch`, MIDI pitch bend ±2 semitones and `Pitch random`), shaped by the per-note
+  **Amplitude Envelope** (`Amp attack` / `Amp decay` / `Amp sustain` / `Amp release`),
+  scaled by MIDI velocity according to the `Velocity` sensitivity (100 % gives 0.2× to 1×
+  gain for velocity 0.2 to 1.0; 0 % ignores velocity), up to 8 simultaneous notes (oldest note
+  stolen beyond); note-off stops spawning and the running grains fade through the release stage
+  and their Hann window with no click. Without a held MIDI note the module is silent; like the
+  other modules with a MIDI input it receives the DAW MIDI stream from the Input node
+  automatically when no explicit MIDI cable is connected. CC 120/123 panic stops all notes and
+  grains.
+  - **Layout and defaults**: row 1 `Position` 30.00, `Scan speed` 0.00, `Grain size` 90.00
+    (ms), `Grain rate` 45.00 (Hz), `Pan` 0.00 next to `Pitch` 0.00 (st); row 2 the random
+    group `Position Random` 15.00 (%), `Pitch random` 0.08 (st), `Reverse Random` 0.00 (%),
+    `Stereo Random` 65.00 (%), then `Level` 85.00 (%) and `Root note` `C3`; row 3
+    `Velocity` 70.00 (%), `Width` 100.00 (%), `Loop start` 0.00 (%), `Loop end` 100 (%);
+    row 4 `Phase align` OFF, `Warm start` OFF and `Grain sync` `1/8`; bottom section
+    **AMPLITUDE ENVELOPE** with `Amp attack` 15.00 (ms), `Amp decay` 500 (ms), `Amp sustain`
+    75.00 (%), `Amp release` 650 (ms). Knob titles sit above the knobs and live values below
+    them; the two switches display `OFF`/`ON` and the sync mode is a dropdown.
   - **Playback and grain shape**: `Position` (0–100 % of the loop region), `Scan speed`
     (-4 to +4 region lengths per second, negative scans backwards), `Grain size` (5–500 ms),
     `Grain rate` (0.5–60 free-running grains/s per note), `Pitch` (-24 to +24 semitones),
-    `Reverse chance` (probability that each grain plays backwards), `Pan` and `Level`.
-  - **Stochastic scatter and loop region**: `Position scatter` spreads each grain around the
-    playhead, `Pitch scatter` detunes each grain up to ±12 semitones, `Stereo scatter` pans
-    each grain randomly, and `Loop start`/`Loop end` restrict the scanned and played region
-    (the read position wraps inside the loop region).
+    `Reverse Random` (probability that each grain plays backwards), `Pan` and `Level`.
+  - **Stochastic random group and loop region**: `Position Random` spreads each grain around
+    the playhead, `Pitch random` detunes each grain up to ±12 semitones, `Stereo Random` pans
+    each grain randomly, `Reverse Random` sets the backwards probability, and
+    `Loop start`/`Loop end` restrict the scanned and played region (the read position wraps
+    inside the loop region).
+  - **Velocity and Width**: `Velocity` sets the MIDI velocity sensitivity (0 % = constant
+    level, 100 % = full 0.2–1.0 range); `Width` is a mid/side stereo expander from 0 % (mono)
+    through 100 % (normal) to 200 % (wide, side signal doubled).
+  - **Amplitude Envelope**: `Amp attack` (1–5000 ms), `Amp decay` (1–5000 ms), `Amp sustain`
+    (0–100 %) and `Amp release` (1–5000 ms) shape each MIDI note; the envelope is applied per
+    sample to every grain of the note, note-off enters the release stage and grains keep
+    sounding until both the release and their grain window finish.
   - **Root note, Phase align, Warm start and Grain sync**: `Root note` is the MIDI note that
     plays the sample at its original pitch (note name with octave); `Phase align` snaps grain
     start positions to the root-note cycle so overlapping grains stay in phase; `Warm start`
@@ -621,7 +634,8 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
   - Up to 192 grains are summed per block from a fixed-size pool (no allocation on the audio
     thread), with overlap- and polyphony-compensated amplitude and sanitized output. Patching
     older than version 16 migrates the former Granular Freeze to Scan speed 0 and resets the
-    repurposed Phase align/Warm start controls.
+    repurposed Phase align/Warm start controls; version 17 appends Velocity, Width and the
+    Amplitude Envelope parameters with their defaults.
 - **Matrix**: the "Source" column lists macros, modulators (LFO, envelopes, step sequencer, Audio
   Sidechain), the two aftertouch sources (`Aftertouch`, `Poly Aftertouch`) and the 128 sources
   `MIDI CC 0` to `MIDI CC 127`; learn mode lets you arm a macro or
