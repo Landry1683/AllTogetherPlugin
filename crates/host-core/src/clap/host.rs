@@ -24,11 +24,11 @@ pub(crate) struct ClapHostControl {
     pub(crate) hwnd: Arc<AtomicIsize>,
     restart_requested: AtomicBool,
     process_requested: AtomicBool,
-    callback_requested: AtomicBool,
+    callback_requested: Arc<AtomicBool>,
     flush_requested: AtomicBool,
     pub(crate) latency_changed: Arc<AtomicBool>,
     state_dirty: AtomicBool,
-    params_rescanned: AtomicBool,
+    params_rescanned: Arc<AtomicBool>,
     audio_ports_rescanned: AtomicBool,
 }
 
@@ -38,13 +38,24 @@ impl ClapHostControl {
             hwnd: Arc::new(AtomicIsize::new(0)),
             restart_requested: AtomicBool::new(false),
             process_requested: AtomicBool::new(false),
-            callback_requested: AtomicBool::new(false),
+            callback_requested: Arc::new(AtomicBool::new(false)),
             flush_requested: AtomicBool::new(false),
             latency_changed: Arc::new(AtomicBool::new(false)),
             state_dirty: AtomicBool::new(false),
-            params_rescanned: AtomicBool::new(false),
+            params_rescanned: Arc::new(AtomicBool::new(false)),
             audio_ports_rescanned: AtomicBool::new(false),
         }
+    }
+
+    /// Shared flag set by the plugin when it requests `on_main_thread` (serviced by the loader
+    /// thread while audio is paused).
+    pub(crate) fn callback_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.callback_requested)
+    }
+
+    /// Shared flag set when the plugin asks the host to rescan its parameter list.
+    pub(crate) fn params_rescanned_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.params_rescanned)
     }
 }
 

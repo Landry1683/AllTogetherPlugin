@@ -176,6 +176,37 @@ fn parse_wt(bytes: &[u8]) -> Result<Wavetable, String> {
         .ok_or_else(|| "invalid .wt wavetable dimensions".to_string())
 }
 
+/// Converts an IEEE-754 binary16 (half-float) bit pattern to `f32`.
+fn half_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exponent = u32::from((bits >> 10) & 0x1F);
+    let mantissa = u32::from(bits & 0x03FF);
+    match exponent {
+        0 if mantissa == 0 => f32::from_bits(sign),
+        0 => {
+            // Subnormal half: normalize into a normal f32.
+            let mut mantissa = mantissa;
+            let mut exponent = -14i32;
+            while mantissa & 0x0400 == 0 {
+                mantissa <<= 1;
+                exponent -= 1;
+            }
+            mantissa &= 0x03FF;
+            let exponent_bits = ((exponent + 127) as u32) << 23;
+            f32::from_bits(sign | exponent_bits | (mantissa << 13))
+        }
+        0x1F => {
+            // Infinity or NaN.
+            let mantissa_bits = if mantissa == 0 { 0 } else { 0x0040_0000 };
+            f32::from_bits(sign | 0x7F80_0000 | mantissa_bits)
+        }
+        _ => {
+            let exponent_bits = (exponent + 127 - 15) << 23;
+            f32::from_bits(sign | exponent_bits | (mantissa << 13))
+        }
+    }
+}
+
 fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
     let slice = bytes.get(offset..offset + 2)?;
     Some(u16::from_le_bytes([slice[0], slice[1]]))
@@ -280,10 +311,7 @@ fn parse_wav(bytes: &[u8]) -> Result<Wavetable, String> {
             }
             (1, 32) => i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f32
                 / 2_147_483_648.0,
-            (3, 16) => {
-                let raw = u16::from_le_bytes([chunk[0], chunk[1]]);
-                f32::from_bits(u32::from(raw) << 16)
-            }
+            (3, 16) => half_to_f32(u16::from_le_bytes([chunk[0], chunk[1]])),
             (3, 32) => f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
             (3, 64) => {
                 let value = f64::from_le_bytes([

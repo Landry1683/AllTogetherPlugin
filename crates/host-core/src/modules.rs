@@ -3879,7 +3879,11 @@ impl ModuleControl {
     }
 
     pub fn splitter_rest_enabled(&self) -> bool {
-        self.splitter_rest_enabled.load(Ordering::Acquire)
+        if self.kind == ModuleKind::MidiSplitter {
+            self.parameter(1) >= 0.5
+        } else {
+            self.splitter_rest_enabled.load(Ordering::Acquire)
+        }
     }
 
     pub fn set_splitter_rest_enabled(&self, enabled: bool) {
@@ -4250,7 +4254,7 @@ pub trait BuiltinModule: Send {
 }
 
 fn validate_configure(sample_rate: f64, max_block_size: usize) -> Result<()> {
-    if !sample_rate.is_finite() || sample_rate <= 0.0 {
+    if !sample_rate.is_finite() || sample_rate < 1_000.0 {
         return Err(HostError::InvalidState("invalid sample rate for built-in module"));
     }
     if max_block_size == 0 || max_block_size > (1 << 20) {
@@ -4945,8 +4949,9 @@ impl BiquadState {
     #[inline]
     fn process(&mut self, coeffs: &BiquadCoeffs, input: f32) -> f32 {
         let output = coeffs.b0 * input + self.z1;
-        self.z1 = coeffs.b1 * input - coeffs.a1 * output + self.z2;
-        self.z2 = coeffs.b2 * input - coeffs.a2 * output;
+        // Flush subnormal state to zero so recursive filters never accumulate denormals.
+        self.z1 = module_sanitize(coeffs.b1 * input - coeffs.a1 * output + self.z2);
+        self.z2 = module_sanitize(coeffs.b2 * input - coeffs.a2 * output);
         output
     }
 }
@@ -5836,8 +5841,8 @@ impl BuiltinModule for UtilityModule {
                 right = summed;
             }
             // Bass mono low-band split. The filter always runs so toggling is click-free.
-            self.bass_low_l += bass_coeff * (left - self.bass_low_l);
-            self.bass_low_r += bass_coeff * (right - self.bass_low_r);
+            self.bass_low_l = module_sanitize(self.bass_low_l + bass_coeff * (left - self.bass_low_l));
+            self.bass_low_r = module_sanitize(self.bass_low_r + bass_coeff * (right - self.bass_low_r));
             if bass_audition {
                 let low_mid = (self.bass_low_l + self.bass_low_r) * 0.5;
                 left = low_mid;
@@ -6267,11 +6272,17 @@ impl BuiltinModule for MidiTransposeVelocityModule {
                     let channel = channel.min(15);
                     let input_key = i32::from(key.min(127));
                     let slot = usize::from(channel) * 128 + input_key as usize;
-                    let Some(new_key) = transpose_key(input_key) else {
-                        self.active[slot] = MIDI_NOTE_TABLE_INACTIVE;
+                    let Some(transposed_key) = transpose_key(input_key) else {
+                        // Filtered duplicate NoteOn: leave any held mapping intact so its
+                        // later NoteOff can still release the downstream note.
                         continue;
                     };
-                    self.active[slot] = new_key;
+                    let new_key = if self.active[slot] != MIDI_NOTE_TABLE_INACTIVE {
+                        self.active[slot]
+                    } else {
+                        self.active[slot] = transposed_key;
+                        transposed_key
+                    };
                     let velocity = if velocity.is_finite() {
                         velocity.clamp(0.0, 1.0)
                     } else {
@@ -7241,6 +7252,11 @@ impl ArpModule {
             base_velocity * (1.0 + velocity_scale)
         }
         .clamp(0.0, 1.0);
+        if scaled_velocity <= 0.0 {
+            // MIDI NoteOn velocity 0 means NoteOff: skip the step instead of emitting a fake
+            // note-on with zero velocity.
+            return;
+        }
         let gate =
             (params.gate + self.random_unit() * params.gate_random).clamp(0.01, 4.0);
         let step_samples = timing.step_samples(params);
@@ -7765,13 +7781,14 @@ impl BuiltinModule for AudioSidechainModule {
             } else {
                 release_coeff
             };
-            envelope += coeff * (target - envelope);
-            if !envelope.is_finite() || envelope < 0.0 {
+            envelope = module_sanitize(envelope + coeff * (target - envelope));
+            if envelope < 0.0 || !envelope.is_finite() {
                 envelope = 0.0;
             } else if envelope > 1.0 {
                 envelope = 1.0;
             }
-            if !rms_power.is_finite() || rms_power < 0.0 {
+            rms_power = module_sanitize(rms_power);
+            if rms_power < 0.0 || !rms_power.is_finite() {
                 rms_power = 0.0;
             } else if rms_power > 16.0 {
                 rms_power = 16.0;
@@ -8055,7 +8072,8 @@ impl WavetableModule {
                 self.pitch_bend[slot] = normalized * 2.0;
             }
             MidiEvent::ControlChange {
-                controller: 123, ..
+                controller: 120 | 123,
+                ..
             } => self.all_notes_off(),
             _ => {}
         }
@@ -8425,6 +8443,15 @@ impl OscillatorModule {
     }
 
     fn push_held(&mut self, key: u8) {
+        // A duplicate NoteOn for an already-held key must not add a second copy: the matching
+        // NoteOff would remove only one and leave the oscillator sounding forever.
+        if let Some(index) = self.held[..self.held_count]
+            .iter()
+            .rposition(|held| *held == key)
+        {
+            self.held.copy_within(index + 1..self.held_count, index);
+            self.held_count -= 1;
+        }
         if self.held_count >= OSCILLATOR_HELD_NOTES {
             self.held.copy_within(1.., 0);
             self.held_count = OSCILLATOR_HELD_NOTES - 1;
@@ -8519,6 +8546,12 @@ impl BuiltinModule for OscillatorModule {
         let sample_rate = context.sample_rate as f32;
         let waveform = discrete(context.parameters, 1, 4);
         let pitch = -24.0 + 48.0 * param(context.parameters, 2);
+        if self.held_count > 0 {
+            // Follow live Pitch changes / modulation on held notes instead of only applying the
+            // pitch sampled at the last note event.
+            self.target_semis =
+                self.held[self.held_count - 1] as f32 - 69.0 + pitch;
+        }
         let glide_requested = param(context.parameters, 3) * 2.0;
         let bend_range = param(context.parameters, 4) * 24.0;
         let fm_depth = param(context.parameters, 5);
@@ -8658,9 +8691,6 @@ const SAMPLER_RATIO_MAX: f32 = 4.0;
 /// Preallocated Signalsmith input buffer size relative to the maximum block size (varispeed max
 /// 4x divided by the minimum stretch ratio 0.25x).
 const SAMPLER_STRETCH_INPUT_FACTOR: usize = 16;
-/// Number of extra blocks fed as silence after a one-shot sample ended in timestretch mode, so
-/// the Stretch engine can flush its internal window.
-const SAMPLER_STRETCH_TAIL_BLOCKS: u8 = 3;
 
 const SAMPLER_ADSR_ATTACK: u8 = 0;
 const SAMPLER_ADSR_DECAY: u8 = 1;
@@ -8763,6 +8793,7 @@ fn sampler_bounds(frames: usize, rt: &SamplerRuntime) -> SamplerBounds {
 struct SamplerVoice {
     active: bool,
     key: u8,
+    channel: u8,
     velocity: f32,
     target_velocity: f32,
     releasing: bool,
@@ -8771,9 +8802,10 @@ struct SamplerVoice {
     position: f64,
     /// Ping-pong direction (`+1.0` or `-1.0`).
     ping_dir: f64,
-    /// One-shot source exhausted (stretch mode keeps rendering a short silent tail).
+    /// One-shot source exhausted (stretch mode keeps rendering a silent tail).
     finished: bool,
-    tail_blocks: u8,
+    /// Remaining output frames of silence fed to the Stretch engine after a one-shot ended.
+    tail_output_frames: usize,
     age: u64,
     /// Sample slot used by this voice.
     sample_index: usize,
@@ -8805,6 +8837,7 @@ impl SamplerVoice {
         Self {
             active: false,
             key: 60,
+            channel: 0,
             velocity: 1.0,
             target_velocity: 1.0,
             releasing: false,
@@ -8812,7 +8845,7 @@ impl SamplerVoice {
             position: 0.0,
             ping_dir: 1.0,
             finished: false,
-            tail_blocks: 0,
+            tail_output_frames: 0,
             age: 0,
             sample_index: 0,
             current_key: 60.0,
@@ -8837,6 +8870,7 @@ impl SamplerVoice {
     fn reset_playback(
         &mut self,
         key: u8,
+        channel: u8,
         velocity: f32,
         age: u64,
         reverse: bool,
@@ -8847,12 +8881,13 @@ impl SamplerVoice {
         let bounds = sampler_bounds(sample.frames(), rt);
         self.active = true;
         self.key = key;
+        self.channel = channel & 0x0F;
         self.velocity = velocity;
         self.target_velocity = velocity;
         self.releasing = false;
         self.release_gain = 1.0;
         self.finished = false;
-        self.tail_blocks = 0;
+        self.tail_output_frames = 0;
         self.age = age;
         self.ping_dir = 1.0;
         self.sample_index = sample_index;
@@ -9090,7 +9125,14 @@ impl SamplerModule {
         }
     }
 
-    fn start_voice(&mut self, key: u8, velocity: f32, rt: &SamplerRuntime, reverse: bool) {
+    fn start_voice(
+        &mut self,
+        key: u8,
+        channel: u8,
+        velocity: f32,
+        rt: &SamplerRuntime,
+        reverse: bool,
+    ) {
         let Some(sample_index) = self.pick_sample(rt) else {
             return;
         };
@@ -9124,7 +9166,7 @@ impl SamplerModule {
         let Some(sample) = samples.get(sample_index) else {
             return;
         };
-        voice.reset_playback(key, velocity, age, reverse, sample_index, sample, rt);
+        voice.reset_playback(key, channel, velocity, age, reverse, sample_index, sample, rt);
     }
 
     fn glide_voice_index(&self) -> Option<usize> {
@@ -9171,7 +9213,8 @@ impl SamplerModule {
         }
     }
 
-    fn release_notes(&mut self, key: u8, rt: &SamplerRuntime, all: bool) {
+    fn release_notes(&mut self, key: u8, channel: u8, rt: &SamplerRuntime, all: bool) {
+        let channel = channel & 0x0F;
         for voice in &mut self.voices {
             if !voice.active {
                 continue;
@@ -9186,7 +9229,7 @@ impl SamplerModule {
                 }
                 continue;
             }
-            if voice.key != key {
+            if voice.key != key || voice.channel != channel {
                 continue;
             }
             if rt.adsr {
@@ -9206,10 +9249,12 @@ impl SamplerModule {
     fn handle_event(&mut self, event: MidiEvent, rt: &SamplerRuntime) {
         match event {
             MidiEvent::NoteOn {
+                channel,
                 key,
                 velocity,
                 ..
             } if velocity > 0.0 => {
+                let channel = channel.min(15);
                 if rt.mono {
                     let overlapping = self.mono_held_len > 0;
                     self.push_mono_held(key);
@@ -9226,6 +9271,7 @@ impl SamplerModule {
                             };
                             let voice = &mut self.voices[index];
                             voice.key = key;
+                            voice.channel = channel;
                             voice.target_key = key as f32;
                             voice.target_velocity = velocity;
                             voice.releasing = false;
@@ -9241,12 +9287,13 @@ impl SamplerModule {
                     self.mono_started = true;
                     self.mono_note_started = true;
                     self.fade_out_mono_voices();
-                    self.start_voice(key, velocity, rt, rt.direction == 1);
+                    self.start_voice(key, channel, velocity, rt, rt.direction == 1);
                 } else {
-                    self.start_voice(key, velocity, rt, rt.direction == 1);
+                    self.start_voice(key, channel, velocity, rt, rt.direction == 1);
                 }
             }
-            MidiEvent::NoteOn { key, .. } | MidiEvent::NoteOff { key, .. } => {
+            MidiEvent::NoteOn { channel, key, .. } | MidiEvent::NoteOff { channel, key, .. } => {
+                let channel = channel.min(15);
                 if rt.mono {
                     self.remove_mono_held(key);
                     if self.mono_note_started && self.mono_held_len == 0 {
@@ -9269,13 +9316,14 @@ impl SamplerModule {
                             self.mono_key = last;
                             let voice = &mut self.voices[index];
                             voice.key = last;
+                            voice.channel = channel;
                             voice.target_key = last as f32;
                             voice.releasing = false;
                             voice.release_gain = 1.0;
                         }
                     }
                 } else {
-                    self.release_notes(key, rt, false);
+                    self.release_notes(key, channel, rt, false);
                 }
             }
             MidiEvent::PitchBend { value, .. } => {
@@ -9288,11 +9336,13 @@ impl SamplerModule {
             } => {
                 if rt.mono {
                     self.panic();
-                    self.mono_started = false;
+                    // Keep the mono free-running voice stopped until the next explicit NoteOn
+                    // (otherwise All Sound Off / panic would immediately restart the sample).
+                    self.mono_started = true;
                     self.mono_note_started = false;
                     self.mono_held_len = 0;
                 } else {
-                    self.release_notes(0, rt, true);
+                    self.release_notes(0, 0, rt, true);
                 }
             }
             _ => {}
@@ -9303,7 +9353,7 @@ impl SamplerModule {
         if sample.is_empty() {
             return 0.0;
         }
-        sample.sample_linear(channel, position as f32)
+        sample.sample_linear_f64(channel, position)
     }
 
     /// Advances `position` for one source read and returns `true` when a one-shot playback
@@ -9431,6 +9481,7 @@ impl BuiltinModule for SamplerModule {
         if !context.sample_rate.is_finite()
             || context.sample_rate <= 0.0
             || context.parameters.len() < SAMPLER_PARAMS.len()
+            || n > self.max_block_size
         {
             return false;
         }
@@ -9555,7 +9606,7 @@ impl BuiltinModule for SamplerModule {
         if mono && !self.mono_started {
             self.mono_started = true;
             self.mono_key = root.round().clamp(0.0, 127.0) as u8;
-            self.start_voice(self.mono_key, 1.0, &rt, rt.direction == 1);
+            self.start_voice(self.mono_key, 0, 1.0, &rt, rt.direction == 1);
         }
 
         if timestretch {
@@ -9599,7 +9650,14 @@ impl BuiltinModule for SamplerModule {
                         );
                         if finished {
                             voice.finished = true;
-                            voice.tail_blocks = SAMPLER_STRETCH_TAIL_BLOCKS;
+                            // Flush the Stretch engine for a sample budget tied to its window
+                            // instead of a fixed number of blocks (which truncated the tail at
+                            // small host block sizes).
+                            voice.tail_output_frames = voice
+                                .stretch
+                                .output_latency()
+                                .saturating_mul(2)
+                                .max(8192);
                             for rest in frame + 1..input_frames {
                                 voice.stretch_input[rest * 2] = 0.0;
                                 voice.stretch_input[rest * 2 + 1] = 0.0;
@@ -9611,13 +9669,6 @@ impl BuiltinModule for SamplerModule {
                 if tail {
                     for slot in voice.stretch_input[..input_frames * 2].iter_mut() {
                         *slot = 0.0;
-                    }
-                }
-                if rt.adsr {
-                    advance_adsr(voice, adsr_runtime, sample_rate_f32, n as f32);
-                    if voice.adsr_level <= 0.0 {
-                        voice.active = false;
-                        continue;
                     }
                 }
                 if voice.current_key != voice.target_key {
@@ -9648,22 +9699,41 @@ impl BuiltinModule for SamplerModule {
                         &voice.stretch_input[..process_input * 2],
                         &mut voice.stretch_output[..n * 2],
                     );
-                let gain = rt.level * voice.velocity * voice.adsr_level;
+                let base_gain = rt.level * voice.velocity;
+                let mut adsr_silent = false;
                 for frame in 0..n {
                     if voice.releasing {
                         voice.release_gain = (voice.release_gain - release_step).max(0.0);
                     }
+                    if rt.adsr {
+                        // Advance the envelope per output sample so short releases stay smooth
+                        // even though the stretch engine renders whole blocks.
+                        advance_adsr(voice, adsr_runtime, sample_rate_f32, 1.0);
+                        if voice.adsr_level <= 0.0 {
+                            adsr_silent = true;
+                            break;
+                        }
+                    }
                     let fade = voice.release_gain;
+                    let gain = base_gain * voice.adsr_level;
                     let l = voice.stretch_output[frame * 2] * gain * fade * rt.pan_left;
                     let r = voice.stretch_output[frame * 2 + 1] * gain * fade * rt.pan_right;
-                    left[frame] = module_sanitize(left[frame] + l);
+                    if let Some(slot) = left.get_mut(frame) {
+                        *slot = module_sanitize(*slot + l);
+                    }
                     if let Some(buffer) = right.as_deref_mut() {
-                        buffer[frame] = module_sanitize(buffer[frame] + r);
+                        if let Some(slot) = buffer.get_mut(frame) {
+                            *slot = module_sanitize(*slot + r);
+                        }
                     }
                 }
+                if adsr_silent {
+                    voice.active = false;
+                    continue;
+                }
                 if voice.finished && !voice.releasing {
-                    voice.tail_blocks = voice.tail_blocks.saturating_sub(1);
-                    if voice.tail_blocks == 0 {
+                    voice.tail_output_frames = voice.tail_output_frames.saturating_sub(n);
+                    if voice.tail_output_frames == 0 {
                         voice.active = false;
                     }
                 }
@@ -9691,7 +9761,6 @@ impl BuiltinModule for SamplerModule {
         } else {
             let mut event_index = 0usize;
             let mut last_phase = 0.0f32;
-            let pitch_bend = self.pitch_bend * 2.0;
             for index in 0..n {
                 while event_index < events.len() && events[event_index].offset() as usize <= index {
                     self.handle_event(events[event_index], &rt);
@@ -9725,7 +9794,7 @@ impl BuiltinModule for SamplerModule {
                     let semis = voice.current_key - rt.root
                         + rt.pitch_semis
                         + rt.finetune_semis
-                        + pitch_bend;
+                        + self.pitch_bend * 2.0;
                     let semis_ratio = 2.0f32.powf(semis / 12.0);
                     let sample_ratio = sample.sample_rate() / sample_rate;
                     let step = f64::from(semis_ratio * rt.varispeed) * sample_ratio;
@@ -9771,9 +9840,13 @@ impl BuiltinModule for SamplerModule {
                         voice.active = false;
                     }
                 }
-                left[index] = module_sanitize(out_left);
+                if let Some(slot) = left.get_mut(index) {
+                    *slot = module_sanitize(out_left);
+                }
                 if let Some(buffer) = right.as_deref_mut() {
-                    buffer[index] = module_sanitize(out_right);
+                    if let Some(slot) = buffer.get_mut(index) {
+                        *slot = module_sanitize(out_right);
+                    }
                 }
             }
             self.control.set_phase(last_phase);
@@ -9783,7 +9856,8 @@ impl BuiltinModule for SamplerModule {
 
     fn all_notes_off(&mut self) {
         self.panic();
-        self.mono_started = false;
+        // Keep the mono free-running voice stopped until the next NoteOn after a panic/stop.
+        self.mono_started = true;
         self.mono_note_started = false;
         self.mono_held_len = 0;
         self.pitch_bend = 0.0;
@@ -9868,6 +9942,7 @@ struct GranularNote {
     active: bool,
     held: bool,
     key: u8,
+    channel: u8,
     velocity: f32,
     age: u64,
     spawn_accum: f32,
@@ -9882,6 +9957,7 @@ impl GranularNote {
         active: false,
         held: false,
         key: 60,
+        channel: 0,
         velocity: 0.0,
         age: 0,
         spawn_accum: 0.0,
@@ -9976,6 +10052,7 @@ struct GranularModule {
     control: Arc<ModuleControl>,
     sample: Arc<SampleBuffer>,
     sample_rate: f64,
+    max_block_size: usize,
     grains: [GranularGrain; GRANULAR_MAX_GRAINS],
     notes: [GranularNote; GRANULAR_MAX_NOTES],
     next_age: u64,
@@ -9994,6 +10071,7 @@ impl GranularModule {
             control,
             sample,
             sample_rate: 48_000.0,
+            max_block_size: 2048,
             grains: [GranularGrain::SILENT; GRANULAR_MAX_GRAINS],
             notes: [GranularNote::IDLE; GRANULAR_MAX_NOTES],
             next_age: 1,
@@ -10013,20 +10091,21 @@ impl GranularModule {
         ((self.rng >> 40) as u32) as f32 / (1u32 << 24) as f32
     }
 
-    fn note_on(&mut self, key: u8, velocity: f32) {
+    fn note_on(&mut self, channel: u8, key: u8, velocity: f32) {
+        let channel = channel & 0x0F;
         let velocity = if velocity.is_finite() {
             velocity.clamp(0.0, 1.0)
         } else {
             0.0
         };
         if velocity <= 0.0 {
-            self.note_off(key);
+            self.note_off(channel, key);
             return;
         }
         let existing = self
             .notes
             .iter()
-            .position(|note| note.active && note.key == key);
+            .position(|note| note.active && note.key == key && note.channel == channel);
         let slot = if let Some(index) = existing {
             index
         } else if let Some(index) = self.notes.iter().position(|note| !note.active) {
@@ -10052,6 +10131,7 @@ impl GranularModule {
             active: true,
             held: true,
             key,
+            channel,
             velocity,
             age,
             // First grain is spawned immediately on the note-on sample.
@@ -10063,9 +10143,10 @@ impl GranularModule {
         };
     }
 
-    fn note_off(&mut self, key: u8) {
+    fn note_off(&mut self, channel: u8, key: u8) {
+        let channel = channel & 0x0F;
         for note in &mut self.notes {
-            if note.active && note.held && note.key == key {
+            if note.active && note.held && note.key == key && note.channel == channel {
                 // Keep spawning grains during the amplitude release stage; only stop spawning
                 // once the envelope reaches silence and marks the note inactive.
                 note.held = false;
@@ -10076,9 +10157,17 @@ impl GranularModule {
     fn handle_event(&mut self, event: MidiEvent) {
         match event {
             MidiEvent::NoteOn {
-                key, velocity, ..
-            } if velocity > 0.0 => self.note_on(key, velocity),
-            MidiEvent::NoteOn { key, .. } | MidiEvent::NoteOff { key, .. } => self.note_off(key),
+                channel,
+                key,
+                velocity,
+                ..
+            } if velocity > 0.0 => self.note_on(channel, key, velocity),
+            MidiEvent::NoteOn {
+                channel, key, ..
+            }
+            | MidiEvent::NoteOff {
+                channel, key, ..
+            } => self.note_off(channel, key),
             MidiEvent::PitchBend { value, .. } => {
                 self.pitch_bend =
                     ((f32::from(value.min(16_383)) - 8192.0) / 8192.0).clamp(-1.0, 1.0);
@@ -10200,6 +10289,7 @@ impl BuiltinModule for GranularModule {
     fn configure(&mut self, sample_rate: f64, max_block_size: usize) -> Result<()> {
         validate_configure(sample_rate, max_block_size)?;
         self.sample_rate = sample_rate;
+        self.max_block_size = max_block_size;
         self.grains = [GranularGrain::SILENT; GRANULAR_MAX_GRAINS];
         self.notes = [GranularNote::IDLE; GRANULAR_MAX_NOTES];
         self.next_age = 1;
@@ -10219,6 +10309,7 @@ impl BuiltinModule for GranularModule {
         if !context.sample_rate.is_finite()
             || context.sample_rate <= 0.0
             || context.parameters.len() < GRANULAR_PARAMS.len()
+            || n > self.max_block_size
         {
             return false;
         }
@@ -10405,14 +10496,15 @@ impl BuiltinModule for GranularModule {
                     let t = grain.progress / grain.length;
                     let window = 0.5 * (1.0 - (std::f32::consts::TAU * t).cos());
                     let local = grain.position.rem_euclid(rt.region_frames as f32);
-                    let read_position = rt.region_start as f32 + local;
-                    let l = self.sample.sample_wrapped(0, read_position);
-                    let r = self.sample.sample_wrapped(1, read_position);
+                    let read_position = rt.region_start as f64 + f64::from(local);
+                    let l = self.sample.sample_wrapped_f64(0, read_position);
+                    let r = self.sample.sample_wrapped_f64(1, read_position);
                     let amp = window * grain.amplitude * note_env;
                     out_left += l * amp * grain.gain_left;
                     out_right += r * amp * grain.gain_right;
                     grain.progress += 1.0;
-                    grain.position += grain.increment;
+                    grain.position =
+                        (grain.position + grain.increment).rem_euclid(rt.region_frames as f32);
                 }
             }
             if right.is_some() && (rt.width - 1.0).abs() > 1e-6 {
@@ -10421,9 +10513,13 @@ impl BuiltinModule for GranularModule {
                 out_left = mid + side;
                 out_right = mid - side;
             }
-            left[index] = module_sanitize(out_left);
+            if let Some(slot) = left.get_mut(index) {
+                *slot = module_sanitize(out_left);
+            }
             if let Some(buffer) = right.as_deref_mut() {
-                buffer[index] = module_sanitize(out_right);
+                if let Some(slot) = buffer.get_mut(index) {
+                    *slot = module_sanitize(out_right);
+                }
             }
         }
         true

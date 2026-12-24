@@ -359,13 +359,12 @@ impl HostParamState {
         mask
     }
 
-    /// Marks as touched every parameter whose bit is set in `mask` (used when restoring saved
-    /// state: a parameter saved at its default value does not trigger nih-plug's callback).
+    /// Restores the exact touched flags from `mask` (used when restoring older saved state
+    /// that only carries the touched mask: a parameter saved at its default value does not
+    /// trigger nih-plug's callback, and stale flags from a previous patch must be cleared).
     pub fn restore_touched_mask(&self, mask: u32) {
         for (index, flag) in self.touched.iter().enumerate() {
-            if mask & (1u32 << index) != 0 {
-                flag.store(true, Ordering::Release);
-            }
+            flag.store(mask & (1u32 << index) != 0, Ordering::Release);
         }
     }
 
@@ -587,6 +586,15 @@ impl HostedParamMapping {
     }
 }
 
+/// One note currently held by a hosted plugin, including its optional voice/note id so a panic
+/// flush can release overlapping notes on the same channel/key accurately.
+#[derive(Clone, Copy)]
+struct HeldHostedNote {
+    channel: u8,
+    key: u8,
+    note_id: Option<i32>,
+}
+
 /// Mutable processing state of a hosted plugin instance. It is accessed exclusively by the audio
 /// thread while the compiled graph containing it is active, and by the loader thread only when no
 /// graph using it is active (creation, state capture while paused/inactive, final drop).
@@ -595,8 +603,8 @@ struct HostedPluginInner {
     max_block_size: usize,
     /// Scratch for MIDI output events used while flushing note-offs (preallocated).
     midi_out: Vec<MidiEvent>,
-    /// Notes currently held by the plugin, one 128-bit mask per MIDI channel (bit = key).
-    active_notes: [u128; 16],
+    /// Notes currently held by the plugin (preallocated capacity, no audio-thread allocation).
+    active_notes: Vec<HeldHostedNote>,
     /// Preallocated `NoteOff` list sent when flushing held notes.
     panic_events: Vec<MidiEvent>,
     /// One-sample silence buffers for every input channel, used when flushing note-offs.
@@ -609,6 +617,17 @@ struct HostedPluginInner {
 }
 
 impl HostedPluginInner {
+    fn release_active_note(&mut self, channel: u8, key: u8, note_id: Option<i32>) {
+        match note_id {
+            Some(note_id) => self.active_notes.retain(|note| {
+                !(note.channel == channel && note.key == key && note.note_id == Some(note_id))
+            }),
+            None => self
+                .active_notes
+                .retain(|note| !(note.channel == channel && note.key == key)),
+        }
+    }
+
     /// Updates the active-note table from the MIDI events sent to this plugin.
     fn update_active_notes(&mut self, midi_in: &[MidiEvent]) {
         for event in midi_in {
@@ -617,28 +636,43 @@ impl HostedPluginInner {
                     channel,
                     key,
                     velocity,
+                    note_id,
                     ..
                 } => {
-                    let channel = channel.min(15) as usize;
+                    let channel = channel.min(15);
                     let key = key.min(127);
                     if velocity > 0.0 {
-                        self.active_notes[channel] |= 1u128 << key;
+                        if !self
+                            .active_notes
+                            .iter()
+                            .any(|note| note.channel == channel && note.key == key && note.note_id == note_id)
+                            && self.active_notes.len() < self.active_notes.capacity()
+                        {
+                            self.active_notes.push(HeldHostedNote {
+                                channel,
+                                key,
+                                note_id,
+                            });
+                        }
                     } else {
-                        self.active_notes[channel] &= !(1u128 << key);
+                        self.release_active_note(channel, key, note_id);
                     }
                 }
-                MidiEvent::NoteOff { channel, key, .. } => {
-                    let channel = channel.min(15) as usize;
-                    let key = key.min(127);
-                    self.active_notes[channel] &= !(1u128 << key);
+                MidiEvent::NoteOff {
+                    channel,
+                    key,
+                    note_id,
+                    ..
+                } => {
+                    self.release_active_note(channel.min(15), key.min(127), note_id);
                 }
                 MidiEvent::ControlChange {
                     channel,
                     controller: 120 | 123,
                     ..
                 } => {
-                    let channel = channel.min(15) as usize;
-                    self.active_notes[channel] = 0;
+                    let channel = channel.min(15);
+                    self.active_notes.retain(|note| note.channel != channel);
                 }
                 _ => {}
             }
@@ -697,15 +731,15 @@ impl HostedPluginInner {
             ..
         } = self;
         panic_events.clear();
-        for (channel, mask) in active_notes.iter_mut().enumerate() {
-            let mut notes = *mask;
-            *mask = 0;
-            while notes != 0 {
-                let key = notes.trailing_zeros() as u8;
-                notes &= notes - 1;
-                if panic_events.len() < panic_events.capacity() {
-                    panic_events.push(MidiEvent::note_off(0, channel as u8, key));
-                }
+        for held in active_notes.drain(..) {
+            if panic_events.len() < panic_events.capacity() {
+                panic_events.push(MidiEvent::NoteOff {
+                    offset: 0,
+                    channel: held.channel,
+                    key: held.key,
+                    velocity: 0.0,
+                    note_id: held.note_id,
+                });
             }
         }
         if panic_events.is_empty() {
@@ -800,6 +834,14 @@ struct HostedPluginCore {
     inner: UnsafeCell<HostedPluginInner>,
     /// Lock-free flag shared with the plugin backend, set when the plugin signals a latency change.
     latency_change_flag: Option<Arc<AtomicBool>>,
+    /// Lock-free flag set by a CLAP plugin requesting its main-thread callback.
+    host_callback_flag: Option<Arc<AtomicBool>>,
+    /// Thread-safe main-thread callback service (uses the CLAP main handle, never the audio
+    /// instance) so callbacks do not require pausing audio processing.
+    host_callback_service: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Set by the loader when this core is retained in the next compiled graph: the old graph's
+    /// swap callback then preserves held notes instead of flushing them.
+    preserve_notes_for_swap: AtomicBool,
 }
 
 // SAFETY: `HostedPluginCore` is shared between the loader thread (which only clones/removes the
@@ -831,13 +873,18 @@ impl HostedPluginCore {
         let total_in: usize = input_bus_channel_counts.iter().sum();
         let total_out: usize = output_bus_channel_counts.iter().sum();
         let latency_change_flag = plugin.latency_change_flag();
+        let host_callback_flag = plugin.host_callback_flag();
+        let host_callback_service = plugin.host_callback_service();
         Ok(Self {
             latency_change_flag,
+            host_callback_flag,
+            host_callback_service,
+            preserve_notes_for_swap: AtomicBool::new(false),
             inner: UnsafeCell::new(HostedPluginInner {
                 plugin,
                 max_block_size,
                 midi_out: Vec::with_capacity(MIDI_BLOCK_CAPACITY),
-                active_notes: [0u128; 16],
+                active_notes: Vec::with_capacity(16 * 128),
                 panic_events: Vec::with_capacity(16 * 128),
                 panic_in_channels: (0..total_in).map(|_| vec![0.0f32; 1]).collect(),
                 panic_out_channels: (0..total_out).map(|_| vec![0.0f32; 1]).collect(),
@@ -886,11 +933,30 @@ impl HostedPluginCore {
             .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
+    /// Whether the plugin requested its main-thread callback (lock-free flag read).
+    fn host_callback_pending(&self) -> bool {
+        self.host_callback_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    /// Services the plugin main-thread callback without touching the audio instance.
+    fn service_host_callback(&self) {
+        if let Some(service) = &self.host_callback_service {
+            service();
+        }
+    }
+
     /// Clears the latency-change notification flag. Loader thread only.
     fn take_latency_changed(&self) -> bool {
         self.latency_change_flag
             .as_ref()
             .is_some_and(|flag| flag.swap(false, Ordering::AcqRel))
+    }
+
+    /// Consumes the "retained in next graph" flag on the audio thread during a graph swap.
+    fn take_preserve_notes_for_swap(&self) -> bool {
+        self.preserve_notes_for_swap.swap(false, Ordering::AcqRel)
     }
 
     /// Re-reads the plugin latency. Loader thread only, and only while the audio thread is paused
@@ -1052,8 +1118,11 @@ impl HostedPlugin {
                 continue;
             };
             if self.macro_target_active(binding.hosted_id) {
-                // The macro drives this parameter for now; mark the generic delivery as unknown
-                // so disabling the macro later resends the touched host value.
+                // The macro drives this parameter for now; mark both the wrapper's and the
+                // shared mapping's generic delivery as unknown so disabling or removing the
+                // macro later always resends the generic host value (even when that value did
+                // not change while the macro was overriding it).
+                self.host_last[index] = f32::NAN;
                 self.mapping
                     .set_host_last_for(index, binding.hosted_id, f32::NAN);
                 continue;
@@ -1092,7 +1161,14 @@ impl HostedPlugin {
         macros: NodeMacroContext<'a>,
         transport: host_core::modules::TransportState,
     ) -> bool {
-        self.fill_param_changes(control_values, macros);
+        if self.bypass {
+            // A bypassed node never calls the hosted plugin, so generic/macro parameter
+            // changes must not be recorded as delivered: the shared mapping keeps the last
+            // values actually sent to the plugin so unbypassing resends the current ones.
+            self.param_changes.clear();
+        } else {
+            self.fill_param_changes(control_values, macros);
+        }
         let Self {
             core,
             param_changes,
@@ -1148,6 +1224,12 @@ impl GraphPluginNode for HostedPlugin {
 
     fn all_notes_off(&mut self) {
         HostedPlugin::all_notes_off(self);
+    }
+
+    fn all_notes_off_on_graph_replace(&mut self) {
+        if !self.core.take_preserve_notes_for_swap() {
+            self.core.inner_mut().flush_notes_off();
+        }
     }
 
     fn stop_node(&mut self) {
@@ -1880,12 +1962,18 @@ impl SlotShared {
         self.audio_paused.store(false, Ordering::Release);
         self.pause_requested.store(true, Ordering::Release);
         let started = Instant::now();
+        let mut spins = 0u32;
         while !self.audio_paused.load(Ordering::Acquire) {
             if started.elapsed() >= timeout {
                 self.pause_requested.store(false, Ordering::Release);
                 return false;
             }
-            std::thread::sleep(Duration::from_millis(1));
+            if spins < 2048 {
+                spins += 1;
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         true
     }
@@ -3743,6 +3831,11 @@ impl Loader {
                             && self.shared.status().graph.is_some()
                     });
                 let same_config = self.host_active && self.config == Some(new_config);
+                if self.host_active && !same_config && !self.live_plugins.is_empty() {
+                    // A configuration change reloads fresh plugin instances: capture their live
+                    // state into the plan before rebuilding for the new sample rate/block size.
+                    self.capture_live_states();
+                }
                 self.host_active = true;
                 self.config = Some(new_config);
                 let lenient = std::mem::take(&mut self.lenient_next_rebuild);
@@ -4130,6 +4223,9 @@ impl Loader {
                 self.persist_plan();
             }
             LoaderCommand::RemoveNode { node } => {
+                // Capture live plugin states into the plan first so the undo snapshot contains
+                // the current state of a removed (or adjacent) plugin before its core is dropped.
+                self.capture_live_states();
                 self.mutate_plan(|plan| {
                     let Some(plan_node) = plan.node(node) else {
                         return Err(tr_fmt!("Unknown node {node}", "Nœud {node} inconnu"));
@@ -4777,6 +4873,8 @@ impl Loader {
             }
             LoaderCommand::RestorePatch(saved) => {
                 let (restored, warnings) = GraphPlan::from_saved_patch(&saved);
+                let backup_plan = self.plan.clone();
+                let backup_built_plan = self.built_plan.clone();
                 let previous_macro_values: Vec<Arc<AtomicU32>> = self
                     .plan
                     .macros
@@ -4794,22 +4892,30 @@ impl Loader {
                 // old slot pointer just before the rerouting.
                 self.route_macro_pool();
                 self.macro_router.retire(previous_macro_values);
-                self.undo_stack.clear();
-                self.redo_stack.clear();
                 self.built_plan = None;
                 self.pending_warnings = warnings;
+                let mut restored_ok = true;
                 if self.host_active && self.config.is_some() {
                     self.shared.update_status(|status| {
                         status.loading = true;
                         status.error = None;
                     });
                     if let Err(message) = self.rebuild(true, false) {
+                        restored_ok = false;
+                        self.plan = backup_plan;
+                        self.built_plan = backup_built_plan;
+                        self.accept_host_snapshot = false;
                         self.pending_warnings.clear();
+                        self.route_macro_pool();
                         self.report_error(message);
                     }
                 } else {
                     self.lenient_next_rebuild = true;
                     self.persist_plan();
+                }
+                if restored_ok {
+                    self.undo_stack.clear();
+                    self.redo_stack.clear();
                 }
                 self.update_history_flags();
             }
@@ -4947,6 +5053,9 @@ impl Loader {
         let Some(previous) = self.undo_stack.pop() else {
             return;
         };
+        // Persist the live plugin states into the current plan so the redo snapshot (and any
+        // removed node restored later) carries the latest plugin state.
+        self.capture_live_states();
         self.last_macro_update = None;
         self.last_connection_gain = None;
         self.last_module_update = None;
@@ -4960,6 +5069,7 @@ impl Loader {
         let Some(next) = self.redo_stack.pop() else {
             return;
         };
+        self.capture_live_states();
         self.last_macro_update = None;
         self.last_connection_gain = None;
         self.last_module_update = None;
@@ -5021,11 +5131,20 @@ impl Loader {
             match &plan_node.kind {
                 PlanKind::Mixer { lanes, settings } => {
                     mixer_ids.push(plan_node.id);
-                    let control = self
+                    let control = match self
                         .mixer_controls
-                        .entry(plan_node.id)
-                        .or_insert_with(|| Arc::new(MixerControl::new(*lanes)))
-                        .clone();
+                        .get(&plan_node.id)
+                        .filter(|control| control.lane_count() == *lanes)
+                        .cloned()
+                    {
+                        Some(control) => control,
+                        None => {
+                            let control = Arc::new(MixerControl::new(*lanes));
+                            self.mixer_controls
+                                .insert(plan_node.id, Arc::clone(&control));
+                            control
+                        }
+                    };
                     control.set_all(settings);
                 }
                 PlanKind::Module(module) => {
@@ -5131,11 +5250,31 @@ impl Loader {
                     })
             })
             .collect();
+        // Bump the graph generation only when a module parameter value changed (module undo/redo)
+        // so the UI resynchronizes generic host parameters; pure moves/title/mixer edits keep the
+        // same generation and do not force a host-parameter sync.
+        let module_params_changed = self.shared.status().graph.as_ref().is_some_and(|graph| {
+            graph.params.iter().any(|entry| {
+                let (Some(node_id), Some(hosted_id)) = (entry.node_id, entry.hosted_id) else {
+                    return false;
+                };
+                module_params
+                    .get(&(node_id, hosted_id))
+                    .is_some_and(|(_, value)| {
+                        (entry.current_value - f64::from(*value)).abs() > 1e-9
+                    })
+            })
+        });
+        if module_params_changed {
+            self.generation = self.generation.saturating_add(1);
+        }
+        let generation = self.generation;
         self.shared.update_status(|status| {
             status.loading = false;
             status.error = None;
             if let Some(graph) = status.graph.as_mut() {
                 graph.title = title;
+                graph.generation = generation;
                 graph.connection_gains = connection_gains;
                 graph.connection_midi_filters = connection_midi_filters;
                 for node in &mut graph.nodes {
@@ -5164,6 +5303,7 @@ impl Loader {
                 }
             }
         });
+        self.built_plan = Some(self.plan.clone());
     }
 
     /// Re-reads hosted plugin latency when a plugin signalled a latency change (VST3
@@ -5174,6 +5314,13 @@ impl Loader {
     fn poll_latency_changes(&mut self) {
         if !self.host_active || self.live_plugins.is_empty() {
             return;
+        }
+        // Main-thread callbacks use the CLAP main handle and do not need the audio thread to be
+        // paused, so service them immediately without disturbing processing.
+        for live in self.live_plugins.values() {
+            if live.core.host_callback_pending() {
+                live.core.service_host_callback();
+            }
         }
         if !self
             .live_plugins
@@ -6048,11 +6195,22 @@ impl Loader {
                     *ports,
                 ),
                 PlanKind::Mixer { lanes, settings } => {
-                    let control = self
+                    // A restored patch may reuse a node id with a different lane count: only reuse
+                    // the live control when it has the same number of lanes.
+                    let control = match self
                         .mixer_controls
-                        .entry(plan_node.id)
-                        .or_insert_with(|| Arc::new(MixerControl::new(*lanes)))
-                        .clone();
+                        .get(&plan_node.id)
+                        .filter(|control| control.lane_count() == *lanes)
+                        .cloned()
+                    {
+                        Some(control) => control,
+                        None => {
+                            let control = Arc::new(MixerControl::new(*lanes));
+                            self.mixer_controls
+                                .insert(plan_node.id, Arc::clone(&control));
+                            control
+                        }
+                    };
                     control.set_all(settings);
                     GraphNode::mixer(plan_node.id, plan_node.name.clone(), control)
                 }
@@ -6352,6 +6510,17 @@ impl Loader {
         // the new mapping.
         self.route_macro_pool();
         self.shared.set_latency_samples(total_latency_samples);
+        // Tell the old graph's wrappers which cores survive into the new graph so a swap
+        // preserves their held notes; removed/reloaded cores flush their notes as before.
+        for (node_id, old_live) in &self.live_plugins {
+            let retained = new_live
+                .get(node_id)
+                .is_some_and(|new_live| Arc::ptr_eq(&old_live.core, &new_live.core));
+            old_live
+                .core
+                .preserve_notes_for_swap
+                .store(retained, Ordering::Release);
+        }
         self.shared.publish(compiled);
         self.live_plugins = new_live;
         self.plan.connections = kept_connections;
@@ -6390,6 +6559,9 @@ pub struct PluginSlot {
     fade: WetFade,
     /// Audio thread only: a staged graph was seen and the current one is fading out before swap.
     pending_swap: bool,
+    /// Audio thread only: a loader state capture requested a pause; the output fades to dry
+    /// before acknowledging so pausing never clicks.
+    pause_fading: bool,
     loader: Option<JoinHandle<()>>,
     /// Preallocated copy of the DAW dry input (2 main channels) used for the crossfade and to
     /// restore the dry signal if the graph fails.
@@ -6467,6 +6639,7 @@ impl PluginSlot {
             shared,
             fade: WetFade::new(),
             pending_swap: false,
+            pause_fading: false,
             loader,
             dry_scratch: [Vec::new(), Vec::new()],
             sidechain_scratch: [Vec::new(), Vec::new()],
@@ -6572,6 +6745,7 @@ impl PluginSlot {
         }
         self.shared.send(LoaderCommand::Deactivate);
         self.pending_swap = false;
+        self.pause_fading = false;
         self.pending_all_notes_off = false;
         self.shared
             .midi_panic_requested
@@ -6678,6 +6852,7 @@ impl PluginSlot {
             shared,
             fade,
             pending_swap,
+            pause_fading,
             dry_scratch,
             sidechain_scratch,
             midi_in_buf,
@@ -6686,13 +6861,21 @@ impl PluginSlot {
             ..
         } = self;
 
-        // Loader state capture: stop touching hosted plugins and let the DAW input pass through
-        // (nih-plug already copied it into the output buffer). No allocation, lock or log here.
-        if shared.pause_requested.load(Ordering::Acquire) {
-            shared.audio_paused.store(true, Ordering::Release);
-            return;
+        // Loader state capture: fade the wet output to the dry input before acknowledging so
+        // pausing never clicks, then stop touching hosted plugins. No allocation, lock or log.
+        let pause_requested = shared.pause_requested.load(Ordering::Acquire);
+        if pause_requested {
+            *pause_fading = true;
+            fade.target = 0.0;
+        } else {
+            if *pause_fading {
+                *pause_fading = false;
+                if !*pending_swap {
+                    fade.target = 1.0;
+                }
+            }
+            shared.audio_paused.store(false, Ordering::Release);
         }
-        shared.audio_paused.store(false, Ordering::Release);
 
         if num_samples == 0 || channels.is_empty() {
             return;
@@ -6737,7 +6920,7 @@ impl PluginSlot {
                 // it for the new one; the old graph goes to `retired`.
                 // SAFETY: `active_ptr` is the currently installed graph owned by this audio thread.
                 unsafe {
-                    (&mut *active_ptr).all_notes_off();
+                    (&mut *active_ptr).release_notes_for_graph_replace();
                 }
                 if shared.try_install() {
                     fade.reset();
@@ -6763,7 +6946,10 @@ impl PluginSlot {
             return;
         }
         if fade.gain <= 0.0 && fade.target <= 0.0 {
-            // Waiting for the retired slot to be free; dry output until the swap can happen.
+            // Waiting for the retired slot or state-capture pause; dry output meanwhile.
+            if shared.pause_requested.load(Ordering::Acquire) {
+                shared.audio_paused.store(true, Ordering::Release);
+            }
             return;
         }
 
@@ -6886,6 +7072,9 @@ impl PluginSlot {
         // Advance the ramp even if the graph returned an error so the state machine (fade-out
         // then swap) still makes progress.
         fade.advance(num_samples);
+        if *pause_fading && fade.gain <= 0.0 && shared.pause_requested.load(Ordering::Acquire) {
+            shared.audio_paused.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -9035,6 +9224,14 @@ mod tests {
         assert!(restored.is_touched(31));
         assert!(!restored.is_touched(0));
         assert_eq!(restored.touched_mask(), mask);
+        // Restoring an older mask must clear stale touched flags from a previous patch.
+        let stale = HostParamState::new();
+        stale.store(0, 0.8, true);
+        stale.store(3, 0.5, true);
+        stale.restore_touched_mask(1 << 3);
+        assert!(!stale.is_touched(0), "untouched slot from the old patch must be cleared");
+        assert!(stale.is_touched(3));
+        assert_eq!(stale.touched_mask(), 1 << 3);
     }
 
     #[test]
@@ -13150,6 +13347,184 @@ mod tests {
                 info.current_value
             );
         }
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn disabling_macro_resends_generic_host_value_to_plugin() {
+        let Some(gain_path) = bundled_path("gain.vst3") else {
+            return;
+        };
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), noop_edit());
+        slot.activate(48_000.0, 64);
+        let _ = wait_graph(&slot, "default graph", |graph| graph.nodes.len() == 2);
+        slot.shared().request_add_plugin(gain_path);
+        let graph = wait_graph(&slot, "gain added", |graph| graph.nodes.len() == 3);
+        let gain_id = node_id_by_format(&graph, "VST3");
+        let gain = macro_param_id(&graph, gain_id, "Gain");
+        let gain_slot = param_index(&graph, gain_id);
+        slot.shared().request_disconnect(
+            PortRef { node: INPUT_NODE_ID, port: 0 },
+            PortRef { node: OUTPUT_NODE_ID, port: 0 },
+            PortType::Audio,
+        );
+        for (from, to) in [(INPUT_NODE_ID, gain_id), (gain_id, OUTPUT_NODE_ID)] {
+            slot.shared().request_connect(
+                PortRef { node: from, port: 0 },
+                PortRef { node: to, port: 0 },
+                PortType::Audio,
+            );
+        }
+        let _ = wait_graph(&slot, "gain wired", |graph| {
+            graph
+                .connections
+                .iter()
+                .any(|connection| connection.to.node == OUTPUT_NODE_ID)
+        });
+
+        // Baseline: host generic parameter drives Gain to 0.25.
+        host_params.store(gain_slot, 0.25, true);
+        let host_values = host_values_from(&host_params);
+        let mut baseline = 0.0f32;
+        for _ in 0..80 {
+            baseline = process_peak(&mut slot, 64, 0.1, &host_values);
+        }
+        let expected_low = 0.1f32 * 0.061307;
+        assert!(
+            (baseline - expected_low).abs() < 2e-3,
+            "host parameter 0.25 should set gain to 0.061307: got {baseline}"
+        );
+
+        // Macro 1 overrides Gain with a constant 0.75.
+        slot.shared().request_add_macro_assignment(1, gain_id, gain);
+        let graph = wait_graph(&slot, "macro assignment added", |graph| {
+            graph.macro_assignments.len() == 1
+        });
+        let assignment_id = graph.macro_assignments[0].id;
+        let mut forced = graph.macro_assignments[0].clone();
+        forced.min = 0.75;
+        forced.max = 0.75;
+        slot.shared().request_update_macro_assignment(forced);
+        let _ = wait_graph(&slot, "macro range applied", |graph| {
+            graph
+                .macro_assignments
+                .iter()
+                .any(|assignment| assignment.id == assignment_id
+                    && (assignment.min - 0.75).abs() < 1e-6)
+        });
+        let mut driven = 0.0f32;
+        for _ in 0..80 {
+            driven = process_peak(&mut slot, 64, 0.1, &host_values);
+        }
+        let expected_high = 0.1f32 * 7.468619;
+        assert!(
+            (driven - expected_high).abs() < 3e-2,
+            "active macro should drive Gain to 0.75: got {driven}"
+        );
+
+        // Disabling the assignment must restore the generic host value (0.25), even though the
+        // host value itself did not change while the macro was overriding it.
+        let current = slot.shared().status().graph.unwrap();
+        let mut disabled = current
+            .macro_assignments
+            .iter()
+            .find(|assignment| assignment.id == assignment_id)
+            .unwrap()
+            .clone();
+        disabled.enabled = false;
+        slot.shared().request_update_macro_assignment(disabled);
+        let _ = wait_graph(&slot, "assignment disabled", |graph| {
+            graph
+                .macro_assignments
+                .iter()
+                .any(|assignment| assignment.id == assignment_id && !assignment.enabled)
+        });
+        let mut restored = 0.0f32;
+        for _ in 0..80 {
+            restored = process_peak(&mut slot, 64, 0.1, &host_values);
+        }
+        assert!(
+            (restored - expected_low).abs() < 2e-3,
+            "disabling the macro must restore the host value 0.25 (got {restored}, expected {expected_low})"
+        );
+        slot.deactivate();
+        drop(slot);
+    }
+
+    #[test]
+    fn host_parameter_changes_made_while_bypassed_apply_after_unbypass() {
+        let Some(gain_path) = bundled_path("gain.vst3") else {
+            return;
+        };
+        let host_params = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host_params), noop_edit());
+        slot.activate(48_000.0, 64);
+        let _ = wait_graph(&slot, "default graph", |graph| graph.nodes.len() == 2);
+        slot.shared().request_add_plugin(gain_path);
+        let graph = wait_graph(&slot, "gain added", |graph| graph.nodes.len() == 3);
+        let gain_id = node_id_by_format(&graph, "VST3");
+        let gain_slot = param_index(&graph, gain_id);
+        slot.shared().request_disconnect(
+            PortRef { node: INPUT_NODE_ID, port: 0 },
+            PortRef { node: OUTPUT_NODE_ID, port: 0 },
+            PortType::Audio,
+        );
+        for (from, to) in [(INPUT_NODE_ID, gain_id), (gain_id, OUTPUT_NODE_ID)] {
+            slot.shared().request_connect(
+                PortRef { node: from, port: 0 },
+                PortRef { node: to, port: 0 },
+                PortType::Audio,
+            );
+        }
+        let _ = wait_graph(&slot, "gain wired", |graph| {
+            graph
+                .connections
+                .iter()
+                .any(|connection| connection.to.node == OUTPUT_NODE_ID)
+        });
+
+        host_params.store(gain_slot, 0.25, true);
+        let host_values = host_values_from(&host_params);
+        let mut peak = 0.0f32;
+        for _ in 0..80 {
+            peak = process_peak(&mut slot, 64, 0.1, &host_values);
+        }
+        let expected_low = 0.1f32 * 0.061307;
+        assert!(
+            (peak - expected_low).abs() < 2e-3,
+            "initial host value 0.25 should attenuate the plugin: got {peak}"
+        );
+
+        // Bypass the node, change the generic host parameter while bypassed, then unbypass.
+        slot.shared().request_set_bypass(gain_id, true);
+        let _ = wait_graph(&slot, "node bypassed", |graph| {
+            graph.nodes.iter().any(|node| node.id == gain_id && node.bypass)
+        });
+        host_params.store(gain_slot, 0.75, true);
+        let host_values = host_values_from(&host_params);
+        let mut dry = 0.0f32;
+        for _ in 0..8 {
+            dry = process_peak(&mut slot, 64, 0.1, &host_values);
+        }
+        assert!(
+            (dry - 0.1).abs() < 2e-3,
+            "bypassed node should pass dry audio: got {dry}"
+        );
+        slot.shared().request_set_bypass(gain_id, false);
+        let _ = wait_graph(&slot, "node unbypassed", |graph| {
+            graph.nodes.iter().any(|node| node.id == gain_id && !node.bypass)
+        });
+        let mut restored = 0.0f32;
+        for _ in 0..80 {
+            restored = process_peak(&mut slot, 64, 0.1, &host_values);
+        }
+        let expected_high = 0.1f32 * 7.468619;
+        assert!(
+            (restored - expected_high).abs() < 3e-2,
+            "host value changed while bypassed (0.75) must apply after unbypass: got {restored}, expected {expected_high}"
+        );
         slot.deactivate();
         drop(slot);
     }

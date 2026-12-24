@@ -1357,6 +1357,13 @@ impl Graph {
             let midi_output_buffers = (0..node.midi_outputs)
                 .map(|_| Vec::with_capacity(MIDI_BLOCK_CAPACITY))
                 .collect();
+            let fault_delay = if node_latency > 0 {
+                (0..output_channel_count)
+                    .map(|_| DelayLine::new(node_latency as usize))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             nodes.push(CompiledNode {
                 id: node.id,
                 name: node.name.clone(),
@@ -1372,6 +1379,7 @@ impl Graph {
                 incoming: Vec::new(),
                 latency_samples: node_latency,
                 faulted: false,
+                fault_delay,
                 midi_input_buffers,
                 midi_output_buffers,
                 midi_discard: Vec::new(),
@@ -1508,6 +1516,7 @@ impl Graph {
             latency_samples: total_latency_samples,
             faulted_notice: None,
             macros,
+            stopped: false,
         })
     }
 }
@@ -1616,8 +1625,15 @@ pub trait GraphPluginNode: Send {
     ) -> bool;
 
     /// Sends `NoteOff` events for every note currently held by the plugin (called on the audio
-    /// thread when the playback stops or a graph is replaced/unloaded). Must not allocate.
+    /// thread when the playback stops or a graph is unloaded). Must not allocate.
     fn all_notes_off(&mut self);
+
+    /// Called on the audio thread when the whole graph is replaced by a new compiled graph.
+    /// Defaults to releasing every held note; a node whose live core is retained in the new graph
+    /// can override this to preserve its held notes across unrelated graph edits.
+    fn all_notes_off_on_graph_replace(&mut self) {
+        self.all_notes_off();
+    }
 
     /// Stops and releases the plugin. Called on the loader thread only.
     fn stop_node(&mut self);
@@ -1674,6 +1690,9 @@ struct CompiledNode {
     /// True once a plugin node returned an error during processing; the node is then isolated
     /// (pass-through) and never called again for this compiled graph.
     faulted: bool,
+    /// Per-output-channel delay lines reproducing the node's reported latency while a faulty
+    /// plugin is bypassed as pass-through (empty for zero-latency nodes).
+    fault_delay: Vec<DelayLine>,
     /// Preallocated MIDI event buffers, one per MIDI input port.
     midi_input_buffers: Vec<Vec<MidiEvent>>,
     /// Preallocated MIDI event buffers, one per MIDI output port.
@@ -1705,6 +1724,8 @@ pub struct CompiledGraph {
     faulted_notice: Option<NodeId>,
     /// Compiled macro assignments and shared macro-value atomics for this graph.
     macros: CompiledMacros,
+    /// True once `stop()` has stopped every plugin processor (idempotent stop, Drop safety).
+    stopped: bool,
 }
 
 impl CompiledGraph {
@@ -1730,8 +1751,13 @@ impl CompiledGraph {
         self.output_node_index < self.nodes.len()
     }
 
-    /// Stops every hosted plugin processor (loader thread only).
+    /// Stops every hosted plugin processor (loader thread only). Idempotent: later calls and
+    /// `Drop` do nothing once every processor has been stopped.
     pub fn stop(&mut self) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
         for node in &mut self.nodes {
             if let CompiledKind::Plugin { processor } = &mut node.kind {
                 processor.stop_node();
@@ -1740,12 +1766,34 @@ impl CompiledGraph {
     }
 
     /// Sends `NoteOff` events for every note held by every hosted plugin in this graph (audio
-    /// thread: playback stop, graph replacement or unload). Also resets module transient state.
+    /// thread: playback stop or unload). Also resets module transient state.
     /// Clears the graph MIDI buffers too; no allocation, lock or log.
     pub fn all_notes_off(&mut self) {
         for node in &mut self.nodes {
             match &mut node.kind {
                 CompiledKind::Plugin { processor } => processor.all_notes_off(),
+                CompiledKind::Module { module, .. } => module.all_notes_off(),
+                _ => {}
+            }
+            for buffer in &mut node.midi_input_buffers {
+                buffer.clear();
+            }
+            for buffer in &mut node.midi_output_buffers {
+                buffer.clear();
+            }
+            node.midi_discard.clear();
+        }
+    }
+
+    /// Called on the audio thread just before this graph is replaced by a newly published one.
+    /// Plugin nodes whose live core is retained in the new graph preserve their held notes; the
+    /// other nodes release their notes as in `all_notes_off`.
+    pub fn release_notes_for_graph_replace(&mut self) {
+        for node in &mut self.nodes {
+            match &mut node.kind {
+                CompiledKind::Plugin { processor } => {
+                    processor.all_notes_off_on_graph_replace()
+                }
                 CompiledKind::Module { module, .. } => module.all_notes_off(),
                 _ => {}
             }
@@ -1862,7 +1910,10 @@ impl CompiledGraph {
             let node = &mut rest[0];
 
             // Accumulate MIDI inputs from every incoming MIDI connection, then sort by sample
-            // offset (stable, in-place insertion sort: no allocation).
+            // offset (stable, in-place insertion sort: no allocation). Clamp event offsets to the
+            // block so a hosted plugin emitting an event past the block end stays in this block
+            // and reaches downstream modules/plugins on time.
+            let max_midi_offset = n.saturating_sub(1).min(u32::MAX as usize) as u32;
             for buffer in node.midi_input_buffers.iter_mut() {
                 buffer.clear();
             }
@@ -1891,7 +1942,7 @@ impl CompiledGraph {
                     {
                         break;
                     }
-                    destination.push(event);
+                    destination.push(event.clamped_offset(max_midi_offset));
                 }
             }
             for buffer in node.midi_input_buffers.iter_mut() {
@@ -1914,6 +1965,7 @@ impl CompiledGraph {
                 output_channel_count,
                 incoming,
                 faulted,
+                fault_delay,
                 midi_input_buffers,
                 midi_output_buffers,
                 midi_discard,
@@ -2103,6 +2155,7 @@ impl CompiledGraph {
                         pass_through_failed_plugin(
                             &input_buffers[in_start..in_start + in_count],
                             &mut output_buffers[out_start..out_start + out_count],
+                            fault_delay,
                             n,
                             midi_input_buffers,
                             midi_output_buffers,
@@ -2206,6 +2259,7 @@ impl CompiledGraph {
                         pass_through_failed_plugin(
                             &input_buffers[in_start..in_start + in_count],
                             &mut output_buffers[out_start..out_start + out_count],
+                            fault_delay,
                             n,
                             midi_input_buffers,
                             midi_output_buffers,
@@ -2222,6 +2276,7 @@ impl CompiledGraph {
                         pass_through_failed_plugin(
                             &input_buffers[in_start..in_start + in_count],
                             &mut output_buffers[out_start..out_start + out_count],
+                            fault_delay,
                             n,
                             midi_input_buffers,
                             midi_output_buffers,
@@ -2335,6 +2390,7 @@ impl CompiledGraph {
                         pass_through_failed_plugin(
                             &input_buffers[in_start..in_start + in_count],
                             &mut output_buffers[out_start..out_start + out_count],
+                            fault_delay,
                             n,
                             midi_input_buffers,
                             midi_output_buffers,
@@ -2353,25 +2409,45 @@ impl CompiledGraph {
 fn pass_through_failed_plugin(
     inputs: &[Vec<f32>],
     outputs: &mut [Vec<f32>],
+    delays: &mut [DelayLine],
     num_samples: usize,
     midi_input_buffers: &[Vec<MidiEvent>],
     midi_output_buffers: &mut [Vec<MidiEvent>],
     midi_discard: &mut Vec<MidiEvent>,
 ) {
-    let shared = inputs.len().min(outputs.len());
-    for index in 0..shared {
-        if let (Some(src), Some(dst)) = (
-            inputs.get(index).and_then(|buffer| buffer.get(..num_samples)),
-            outputs
-                .get_mut(index)
-                .and_then(|buffer| buffer.get_mut(..num_samples)),
-        ) {
-            dst.copy_from_slice(src);
-        }
-    }
-    for output in outputs.iter_mut().skip(shared) {
-        if let Some(dst) = output.get_mut(..num_samples) {
+    for (index, output) in outputs.iter_mut().enumerate() {
+        let Some(dst) = output.get_mut(..num_samples) else {
+            continue;
+        };
+        let Some(src) = inputs
+            .get(index)
+            .and_then(|buffer| buffer.get(..num_samples))
+        else {
             dst.fill(0.0);
+            continue;
+        };
+        match delays.get_mut(index).filter(|delay| !delay.buffer.is_empty()) {
+            Some(delay) => {
+                // Preserve the failed plugin's reported latency so parallel branches stay
+                // sample-aligned and the graph's announced PDC remains accurate.
+                let len = delay.buffer.len();
+                let mut write = delay.write;
+                for (destination, &source) in dst.iter_mut().zip(src.iter()) {
+                    let delayed = delay.buffer[write];
+                    delay.buffer[write] = source;
+                    write += 1;
+                    if write == len {
+                        write = 0;
+                    }
+                    *destination = sanitize(delayed);
+                }
+                delay.write = write;
+            }
+            None => {
+                for (destination, &source) in dst.iter_mut().zip(src.iter()) {
+                    *destination = sanitize(source);
+                }
+            }
         }
     }
     let midi_out = match midi_output_buffers.first_mut() {

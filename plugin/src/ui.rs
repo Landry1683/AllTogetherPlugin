@@ -11674,8 +11674,14 @@ fn draw_module_controls(
                     .selected(active),
                 );
                 if !pointer_over_overlay && response.clicked() {
+                    let value = if active { 0.0 } else { 1.0 };
                     module_state.splitter_rest_enabled = !active;
-                    module_state.set_parameter(1, if active { 0.0 } else { 1.0 });
+                    module_state.set_parameter(1, value);
+                    if let Some((params, setter)) = host_sync {
+                        sync_module_host_param(graph, params, setter, node.id, 1, value);
+                    }
+                    record_touched_parameter(state, node.id, 1);
+                    learn_touch_parameter(state, shared, graph, node.id, 1);
                     changed = true;
                 }
                 let _ = response.on_hover_text(
@@ -11703,6 +11709,7 @@ fn handle_canvas_input(
     editor_error: &mut Option<String>,
     capture_error: &mut Option<String>,
     overlay_rects: &[Rect],
+    modal_open: bool,
 ) {
     let origin = canvas_rect.min;
     let pointer_screen = ui.input(|input| input.pointer.latest_pos());
@@ -11713,15 +11720,17 @@ fn handle_canvas_input(
     let over_overlay = popup_open
         || pointer_screen.is_some_and(|p| overlay_rects.iter().any(|rect| rect.contains(p)));
 
-    // Keyboard shortcuts (ignored while a text field has focus, e.g. the patch title).
+    // Keyboard shortcuts (ignored while a text field has focus, e.g. the patch title, or while
+    // a floating window/menu is open above the canvas).
     let text_focus = ui.ctx().wants_keyboard_input();
+    let keyboard_blocked = text_focus || modal_open;
     let escape_pressed = ui.input(|input| input.key_pressed(Key::Escape));
-    let delete_pressed = !text_focus
+    let delete_pressed = !keyboard_blocked
         && ui.input(|input| input.key_pressed(Key::Delete) || input.key_pressed(Key::Backspace));
     let mut undo_shortcut = false;
     let mut redo_shortcut = false;
     let mut duplicate_shortcut = false;
-    if !text_focus {
+    if !keyboard_blocked {
         ui.ctx().input_mut(|input| {
             // Alt combinations are not bound by REAPER by default and serve as a fallback when
             // the low-level hook cannot take Ctrl+Z/Ctrl+Y away from the host.
@@ -13136,6 +13145,13 @@ fn draw_canvas_inner(
     .into_iter()
     .flatten()
     .collect();
+    let modal_open = state.show_presets
+        || state.show_scanner
+        || state.show_info
+        || state.canvas.menu.is_some()
+        || state.macro_menu.is_some()
+        || state.macro_rename.is_some()
+        || state.browser_show_new_folder;
     handle_canvas_input(
         ui,
         canvas_rect,
@@ -13148,6 +13164,7 @@ fn draw_canvas_inner(
         &mut state.editor_error,
         &mut state.capture_error,
         &overlay_rects,
+        modal_open,
     );
     // A collapsed module hides its controls: drop any stale inline value editor on it.
     if state
@@ -17558,10 +17575,34 @@ fn poll_preset_task(
             state.local_error = None;
             state.editor_error = None;
             state.capture_error = None;
-            // Node/parameter ids may be reused by the loaded patch: drop references to the old one.
+            // Node/parameter ids may be reused by the loaded patch: drop every UI reference
+            // keyed by the old node/macro ids so stale selections, collapsed cards or dialogs do
+            // not leak onto the newly loaded graph.
             state.recent_touched.clear();
             state.param_browser_selected = None;
+            state.param_browser_collapsed_nodes.clear();
             state.module_value_edit = None;
+            state.canvas.selected_node = None;
+            state.canvas.selected_connection = None;
+            state.canvas.drag = Drag::None;
+            state.canvas.hidden_outputs.clear();
+            state.canvas.module_collapsed.clear();
+            state.canvas.sequencer_pages.clear();
+            state.canvas.oscillator_animations.clear();
+            state.canvas.menu = None;
+            state.canvas.menu_rect = None;
+            state.canvas.positions.clear();
+            state.canvas.known_status_positions.clear();
+            state.macro_menu = None;
+            state.macro_menu_rect = None;
+            state.macro_rename = None;
+            state.macro_rename_rect = None;
+            state.learn_macro = None;
+            state.learn_mode = false;
+            state.learn_midi_cc_mode = false;
+            state.learn_aftertouch_mode = false;
+            state.wavetable_dropdown_node = None;
+            state.sample_dialog_target = None;
         }
         Ok(PresetTaskOutcome::Saved { name }) => {
             state.preset_status = Some((tr_fmt!("Preset saved: {name}", "Preset enregistré : {name}"), false));
@@ -19467,7 +19508,8 @@ fn draw_standalone_audio_settings(ui: &mut Ui, state: &mut UiState) {
 
     // Apply / refresh / defaults.
     ui.horizontal(|ui| {
-        let can_apply = draft != &snapshot.requested || !snapshot.running;
+        let can_apply =
+            draft != &snapshot.requested || !snapshot.running || snapshot.error.is_some();
         let apply = ui.add_enabled(
             !snapshot.pending && can_apply,
             egui::Button::new(tr("Apply", "Appliquer")),

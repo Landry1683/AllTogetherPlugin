@@ -11,8 +11,8 @@ use vst3::{ComPtr, ComWrapper, Steinberg::Vst::*, Steinberg::*};
 use crate::error::{HostError, Result};
 use crate::i18n::tr;
 use crate::instance::{
-    AudioBusInfo, InstanceInfo, MidiPortInfo, ParamId, ParameterEditCallback, PluginEditor,
-    PluginFormat, PluginInstance, PluginParamInfo, ProcessBuffers,
+    AudioBusInfo, InstanceInfo, MidiPortInfo, ParamChange, ParamId, ParameterEditCallback,
+    PluginEditor, PluginFormat, PluginInstance, PluginParamInfo, ProcessBuffers,
 };
 use crate::midi::MidiEvent;
 use crate::paths::resolve_vst3_binary;
@@ -24,6 +24,10 @@ use super::host::{
 };
 use super::library::{create_object, read_classes, LoadedLibrary, Vst3ClassInfo};
 use super::util::{tuid_to_bytes, wstr_to_string};
+
+/// Number of VST3 MIDI controller slots cached from `IMidiMapping` (CCs 0..=127 plus aftertouch
+/// 128, pitch bend 129, program change 130 and poly pressure 131).
+const VST3_MIDI_CONTROLLER_COUNT: usize = 132;
 
 /// A loaded VST3 plugin instance (component, controller, audio processor and the DLL itself).
 pub struct Vst3Instance {
@@ -60,6 +64,13 @@ pub struct Vst3Instance {
     midi_input_ports: Vec<MidiPortInfo>,
     midi_output_ports: Vec<MidiPortInfo>,
     midi_mapping: Option<ComPtr<IMidiMapping>>,
+    /// Cached `IMidiMapping` controller-to-parameter table (`ParamId::MAX` = unmapped),
+    /// refreshed on non-audio threads so `process()` never calls into the edit controller.
+    midi_controller_map: [[ParamId; VST3_MIDI_CONTROLLER_COUNT]; 16],
+    /// Parameter changes applied through `set_parameter()` on a non-audio thread and delivered
+    /// to the audio processor through `ProcessData::inputParameterChanges` on the next block
+    /// (needed for separated component/controller plugins).
+    pending_param_changes: Vec<ParamChange>,
     param_cache: Vec<PluginParamInfo>,
     max_block_size: Option<usize>,
     sample_rate: f64,
@@ -258,6 +269,8 @@ impl Vst3Instance {
             midi_input_ports: Vec::new(),
             midi_output_ports: Vec::new(),
             midi_mapping: None,
+            midi_controller_map: [[ParamId::MAX; VST3_MIDI_CONTROLLER_COUNT]; 16],
+            pending_param_changes: Vec::with_capacity(HOST_PARAM_QUEUE_CAPACITY),
             param_cache: Vec::new(),
             max_block_size: None,
             sample_rate: 48_000.0,
@@ -402,7 +415,38 @@ impl Vst3Instance {
             self.info.name.clone(),
             preloaded_externally,
         )));
+        self.refresh_midi_mapping();
         Ok(())
+    }
+
+    /// Queries the plugin's `IMidiMapping` table once on a non-audio thread (load/configure/
+    /// restore). `process()` only reads the cached table, so the edit controller is never called
+    /// from the audio thread.
+    fn refresh_midi_mapping(&mut self) {
+        let mut table = [[ParamId::MAX; VST3_MIDI_CONTROLLER_COUNT]; 16];
+        if let Some(mapping) = self.midi_mapping.as_ref() {
+            for channel in 0..16i16 {
+                for controller in 0..VST3_MIDI_CONTROLLER_COUNT as i16 {
+                    let mut param_id: ParamID = 0;
+                    // SAFETY: `mapping` is a valid COM pointer owned by this instance;
+                    // `param_id` is writable for one value.
+                    let res = unsafe {
+                        mapping.getMidiControllerAssignment(
+                            0,
+                            channel,
+                            controller as i16,
+                            &mut param_id,
+                        )
+                    };
+                    if res == kResultOk
+                        && self.param_cache.iter().any(|param| param.id == param_id)
+                    {
+                        table[channel as usize][controller as usize] = param_id;
+                    }
+                }
+            }
+        }
+        self.midi_controller_map = table;
     }
 
     /// Re-reads the audio bus layout from the plugin and derives the exposed (non-zero-channel)
@@ -696,9 +740,8 @@ fn midi_event_to_vst3_event(event: &MidiEvent, num_samples: usize) -> Option<Eve
 /// pitch bend events). Returns the parameter id and normalized value to send as a parameter change.
 fn midi_event_to_mapping(
     event: &MidiEvent,
-    mapping: Option<&ComPtr<IMidiMapping>>,
+    mapping: &[[ParamId; VST3_MIDI_CONTROLLER_COUNT]; 16],
 ) -> Option<(ParamID, f64)> {
-    let mapping = mapping?;
     let (channel, controller, value) = match *event {
         MidiEvent::ControlChange {
             channel,
@@ -735,16 +778,13 @@ fn midi_event_to_mapping(
         ),
         _ => return None,
     };
-    let mut param_id: ParamID = 0;
-    // SAFETY: `mapping` is a valid COM pointer owned by this instance; `param_id` is writable.
-    let res = unsafe {
-        mapping.getMidiControllerAssignment(0, channel as i16, controller, &mut param_id)
-    };
-    if res == kResultOk {
-        Some((param_id, value.clamp(0.0, 1.0)))
-    } else {
-        None
+    let param_id = *mapping
+        .get(channel as usize)
+        .and_then(|row| row.get(controller as usize))?;
+    if param_id == ParamId::MAX {
+        return None;
     }
+    Some((param_id, value.clamp(0.0, 1.0)))
 }
 
 /// Converts a VST3 output event emitted by the plugin back to the internal `MidiEvent` type.
@@ -913,6 +953,43 @@ where
         return Err(HostError::vst3(call, res));
     }
     Ok(())
+}
+
+/// Optional controller state callbacks (separated components) may legally return
+/// `kNotImplemented` or `kResultFalse`; treat those as an empty/no-op state.
+fn capture_optional_stream<F>(call: &'static str, write: F) -> Result<Vec<u8>>
+where
+    F: FnOnce(*mut IBStream) -> tresult,
+{
+    let wrapper = ComWrapper::new(MemoryStream::new(Vec::new()));
+    let stream = wrapper
+        .to_com_ptr::<IBStream>()
+        .ok_or_else(|| HostError::Other("failed to build IBStream".into()))?;
+    let res = write(stream.as_ptr());
+    drop(stream);
+    if res == kResultOk {
+        Ok(wrapper.bytes())
+    } else if res == kNotImplemented || res == kResultFalse {
+        Ok(Vec::new())
+    } else {
+        Err(HostError::vst3(call, res))
+    }
+}
+
+fn restore_optional_stream<F>(data: Vec<u8>, call: &'static str, apply: F) -> Result<()>
+where
+    F: FnOnce(*mut IBStream) -> tresult,
+{
+    let wrapper = ComWrapper::new(MemoryStream::new(data));
+    let stream = wrapper
+        .to_com_ptr::<IBStream>()
+        .ok_or_else(|| HostError::Other("failed to build IBStream".into()))?;
+    let res = apply(stream.as_ptr());
+    if res == kResultOk || res == kNotImplemented || res == kResultFalse {
+        Ok(())
+    } else {
+        Err(HostError::vst3(call, res))
+    }
 }
 
 fn sanitize_outputs(buffers: &mut ProcessBuffers<'_>, num_samples: usize) {
@@ -1114,6 +1191,7 @@ impl PluginInstance for Vst3Instance {
         }
         self.active = true;
         self.max_block_size = Some(max_block_size);
+        self.refresh_midi_mapping();
         Ok(())
     }
 
@@ -1208,7 +1286,8 @@ impl PluginInstance for Vst3Instance {
             processor,
             scratch,
             param_cache,
-            midi_mapping,
+            pending_param_changes,
+            midi_controller_map,
             midi_output_ports,
             input_buses,
             output_buses,
@@ -1233,6 +1312,13 @@ impl PluginInstance for Vst3Instance {
         // parameter ids and non-finite values are dropped silently; no allocation happens here.
         if let Some(changes) = scratch.parameter_changes.as_ref() {
             changes.reset();
+            // Deliver parameter values set through `set_parameter()` before the first block
+            // (including restored host parameters on separated component/controller plugins).
+            for change in pending_param_changes.drain(..) {
+                if param_cache.iter().any(|param| param.id == change.id) {
+                    let _ = changes.push(change.id, change.normalized, 0, num_samples);
+                }
+            }
             for change in param_changes {
                 if param_cache.iter().any(|param| param.id == change.id) {
                     let _ = changes.push(
@@ -1253,7 +1339,7 @@ impl PluginInstance for Vst3Instance {
                 if let Some(vst_event) = midi_event_to_vst3_event(event, num_samples) {
                     let _ = events.push(vst_event);
                 } else if let Some((id, value)) =
-                    midi_event_to_mapping(event, midi_mapping.as_ref())
+                    midi_event_to_mapping(event, midi_controller_map)
                 {
                     if param_cache.iter().any(|param| param.id == id) {
                         if let Some(changes) = scratch.parameter_changes.as_ref() {
@@ -1475,6 +1561,19 @@ impl PluginInstance for Vst3Instance {
         if res != kResultOk {
             return Err(HostError::vst3("IEditController::setParamNormalized", res));
         }
+        if let Some(entry) = self
+            .pending_param_changes
+            .iter_mut()
+            .find(|change| change.id == id)
+        {
+            entry.normalized = normalized;
+        } else if self.pending_param_changes.len() < self.pending_param_changes.capacity() {
+            self.pending_param_changes.push(ParamChange {
+                id,
+                normalized,
+                sample_offset: 0,
+            });
+        }
         Ok(())
     }
 
@@ -1526,7 +1625,7 @@ impl PluginInstance for Vst3Instance {
             return Ok(component_state);
         }
         let controller = self.require_controller()?;
-        let controller_state = capture_stream("IEditController::getState", |stream| {
+        let controller_state = capture_optional_stream("IEditController::getState", |stream| {
             // SAFETY: stream is a valid IBStream pointer for the duration of this call.
             unsafe { controller.getState(stream) }
         })?;
@@ -1538,12 +1637,15 @@ impl PluginInstance for Vst3Instance {
     }
 
     fn set_state(&mut self, data: &[u8]) -> Result<()> {
+        self.pending_param_changes.clear();
         let component = self.require_component()?.clone();
         if !self.controller_is_separate {
-            return restore_stream(data.to_vec(), "IComponent::setState", |stream| {
+            restore_stream(data.to_vec(), "IComponent::setState", |stream| {
                 // SAFETY: stream is a valid IBStream pointer for the duration of this call.
                 unsafe { component.setState(stream) }
-            });
+            })?;
+            self.refresh_midi_mapping();
+            return Ok(());
         }
 
         let length_bytes: [u8; 4] = data
@@ -1571,7 +1673,7 @@ impl PluginInstance for Vst3Instance {
             },
         )?;
         let controller = self.require_controller()?.clone();
-        restore_stream(
+        restore_optional_stream(
             component_bytes.to_vec(),
             "IEditController::setComponentState",
             |stream| {
@@ -1579,7 +1681,7 @@ impl PluginInstance for Vst3Instance {
                 unsafe { controller.setComponentState(stream) }
             },
         )?;
-        restore_stream(
+        restore_optional_stream(
             controller_bytes.to_vec(),
             "IEditController::setState",
             |stream| {
@@ -1587,6 +1689,7 @@ impl PluginInstance for Vst3Instance {
                 unsafe { controller.setState(stream) }
             },
         )?;
+        self.refresh_midi_mapping();
         Ok(())
     }
 

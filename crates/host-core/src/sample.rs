@@ -96,9 +96,44 @@ impl SampleBuffer {
             return 0.0;
         }
         let clamped = frame.clamp(0.0, (frames - 1) as f32);
-        let index0 = clamped.floor() as usize;
+        // For very long samples (> 2^24 frames) `(frames - 1) as f32` can round up to
+        // `frames`, so clamp the integer index as well to avoid an out-of-bounds read.
+        let index0 = (clamped.floor() as usize).min(frames - 1);
         let index1 = (index0 + 1).min(frames - 1);
         let mix = clamped - index0 as f32;
+        let data = self.channel(channel);
+        data[index0] + (data[index1] - data[index0]) * mix
+    }
+
+    /// Linearly interpolated sample at fractional frame `frame` using f64 math (avoids
+    /// single-precision frame quantization on long samples).
+    pub fn sample_linear_f64(&self, channel: usize, frame: f64) -> f32 {
+        let frames = self.frames();
+        if frames == 0 || !frame.is_finite() {
+            return 0.0;
+        }
+        let clamped = frame.clamp(0.0, (frames - 1) as f64);
+        let index0 = (clamped.floor() as usize).min(frames - 1);
+        let index1 = (index0 + 1).min(frames - 1);
+        let mix = (clamped - index0 as f64) as f32;
+        let data = self.channel(channel);
+        data[index0] + (data[index1] - data[index0]) * mix
+    }
+
+    /// Wrap-around sample read at fractional frame `frame` using f64 math (Granular / loops).
+    pub fn sample_wrapped_f64(&self, channel: usize, frame: f64) -> f32 {
+        let frames = self.frames();
+        if frames == 0 || !frame.is_finite() {
+            return 0.0;
+        }
+        let frames_f64 = frames as f64;
+        let mut wrapped = frame.rem_euclid(frames_f64);
+        if wrapped >= frames_f64 {
+            wrapped = 0.0;
+        }
+        let index0 = (wrapped.floor() as usize).min(frames - 1);
+        let index1 = (index0 + 1) % frames;
+        let mix = (wrapped - wrapped.floor()) as f32;
         let data = self.channel(channel);
         data[index0] + (data[index1] - data[index0]) * mix
     }
@@ -109,7 +144,13 @@ impl SampleBuffer {
         if frames == 0 || !frame.is_finite() {
             return 0.0;
         }
-        let wrapped = frame.rem_euclid(frames as f32);
+        let frames_f32 = frames as f32;
+        let mut wrapped = frame.rem_euclid(frames_f32);
+        // A tiny negative frame can round to `frames` in f32 after `rem_euclid`; wrap it
+        // back to 0 instead of reading the last sample with a zero mix.
+        if wrapped >= frames_f32 {
+            wrapped = 0.0;
+        }
         let index0 = (wrapped.floor() as usize).min(frames - 1);
         let index1 = (index0 + 1) % frames;
         let mix = wrapped - wrapped.floor();
@@ -453,7 +494,7 @@ impl RecorderBuffer {
     /// Allocates a recorder able to hold up to [`MAX_RECORD_SECONDS`] of stereo audio.
     pub fn new(sample_rate: f64) -> Self {
         let sample_rate = if sample_rate.is_finite() && sample_rate >= 1_000.0 {
-            sample_rate
+            sample_rate.clamp(1_000.0, 384_000.0)
         } else {
             48_000.0
         };

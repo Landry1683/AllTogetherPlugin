@@ -642,6 +642,19 @@ struct BrowserSettingsShared {
 
 enum BrowserSettingsCommand {
     Save(BrowserSettings),
+    /// Mutation requested before the initial file load finished: applied by the worker after
+    /// loading the real file so early UI actions cannot overwrite saved settings with defaults.
+    Update(Box<dyn FnOnce(&mut BrowserSettings) + Send>),
+}
+
+fn clamp_browser_settings(settings: &mut BrowserSettings) {
+    if let Some(width) = settings.panel_width.as_mut() {
+        if width.is_finite() {
+            *width = width.clamp(120.0, 800.0);
+        } else {
+            settings.panel_width = None;
+        }
+    }
 }
 
 /// Background store for browser settings (duplicate policy, grouping mode, organizer folders and
@@ -708,17 +721,28 @@ impl BrowserSettingsStore {
         }
     }
 
-    fn update_settings(&self, mutate: impl FnOnce(&mut BrowserSettings)) {
+    fn update_settings(&self, mutate: impl FnOnce(&mut BrowserSettings) + Send + 'static) {
         let settings = {
             let mut state = lock(&self.shared.state);
-            mutate(&mut state.settings);
-            if let Some(width) = state.settings.panel_width.as_mut() {
-                if width.is_finite() {
-                    *width = width.clamp(120.0, 800.0);
-                } else {
-                    state.settings.panel_width = None;
+            if !state.loaded {
+                // The worker loads the existing file before handling commands; queue the
+                // mutation so it is applied to the real loaded settings instead of defaults.
+                drop(state);
+                let send_failed = match lock(&self.sender).as_ref() {
+                    Some(sender) => sender
+                        .send(BrowserSettingsCommand::Update(Box::new(mutate)))
+                        .is_err(),
+                    None => true,
+                };
+                if send_failed {
+                    let mut state = lock(&self.shared.state);
+                    state.error = Some(tr("Could not save settings.", "Impossible d'enregistrer les réglages.").to_string());
+                    self.shared.revision.fetch_add(1, Ordering::Release);
                 }
+                return;
             }
+            mutate(&mut state.settings);
+            clamp_browser_settings(&mut state.settings);
             state.error = None;
             self.shared.revision.fetch_add(1, Ordering::Release);
             state.settings.clone()
@@ -738,12 +762,12 @@ impl BrowserSettingsStore {
 
     /// Updates the duplicate policy immediately in memory and saves it asynchronously.
     pub fn set_duplicate_policy(&self, policy: DuplicatePolicy) {
-        self.update_settings(|settings| settings.duplicate_policy = policy);
+        self.update_settings(move |settings| settings.duplicate_policy = policy);
     }
 
     /// Updates the grouping mode (vendors/folders) and persists it.
     pub fn set_group_mode(&self, mode: BrowserGroupMode) {
-        self.update_settings(|settings| settings.group_mode = mode);
+        self.update_settings(move |settings| settings.group_mode = mode);
     }
 
     /// Updates the organizer folders and plugin-to-folder assignments and persists them.
@@ -756,12 +780,12 @@ impl BrowserSettingsStore {
 
     /// Updates the preferred browser panel width and persists it.
     pub fn set_panel_width(&self, width: Option<f32>) {
-        self.update_settings(|settings| settings.panel_width = width);
+        self.update_settings(move |settings| settings.panel_width = width);
     }
 
     /// Updates the plugin user-interface language and persists it.
     pub fn set_language(&self, language: Language) {
-        self.update_settings(|settings| settings.language = language);
+        self.update_settings(move |settings| settings.language = language);
     }
 
     /// Updates the user wavetable folders scanned by the wavetable generator and persists them.
@@ -811,6 +835,20 @@ fn browser_settings_worker(
     while let Ok(command) = receiver.recv() {
         match command {
             BrowserSettingsCommand::Save(settings) => {
+                let result = save_browser_settings_file(&path, &settings);
+                let mut state = lock(&shared.state);
+                state.error = result.err();
+                shared.revision.fetch_add(1, Ordering::Release);
+            }
+            BrowserSettingsCommand::Update(mutate) => {
+                let settings = {
+                    let mut state = lock(&shared.state);
+                    mutate(&mut state.settings);
+                    clamp_browser_settings(&mut state.settings);
+                    state.error = None;
+                    shared.revision.fetch_add(1, Ordering::Release);
+                    state.settings.clone()
+                };
                 let result = save_browser_settings_file(&path, &settings);
                 let mut state = lock(&shared.state);
                 state.error = result.err();
@@ -914,6 +952,10 @@ impl FavoritesStore {
     pub fn toggle(&self, key: &str) -> bool {
         let (is_favorite, list) = {
             let mut state = lock(&self.shared.state);
+            if !state.loaded {
+                // Do not overwrite the favorites file with defaults before it was loaded.
+                return false;
+            }
             let now = if state.favorites.remove(key) {
                 false
             } else {

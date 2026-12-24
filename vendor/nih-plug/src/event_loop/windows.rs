@@ -10,7 +10,7 @@ use std::thread::{self, ThreadId};
 use windows::core::PCSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::{
-    LibraryLoader::GetModuleHandleA, Performance::QueryPerformanceCounter,
+    LibraryLoader::GetModuleHandleA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExA, DefWindowProcA, DestroyWindow, GetWindowLongPtrA, PostMessageA,
@@ -68,11 +68,16 @@ where
         let (tasks_sender, tasks_receiver) = channel::bounded(super::TASK_QUEUE_CAPACITY);
 
         // Window classes need to have unique names or else multiple plugins loaded into the same
-        // process will end up calling the other plugin's callbacks
-        let mut ticks = 0i64;
-        assert!(unsafe { QueryPerformanceCounter(&mut ticks).as_bool() });
-        let class_name = CString::new(format!("nih-event-loop-{ticks}"))
-            .expect("Where did these null bytes come from?");
+        // process will end up calling the other plugin's callbacks. A process-wide atomic counter
+        // avoids collisions when two instances initialize their event loop at the same tick.
+        static EVENT_LOOP_COUNTER: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let counter = EVENT_LOOP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let class_name = CString::new(format!(
+            "nih-event-loop-{}-{counter}",
+            std::process::id()
+        ))
+        .expect("Where did these null bytes come from?");
         let class_name_ptr = PCSTR(class_name.as_bytes_with_nul().as_ptr());
 
         let class = WNDCLASSEXA {

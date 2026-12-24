@@ -6,7 +6,7 @@
 //! which neither allocates nor locks.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use clack_extensions::audio_ports::{AudioPortFlags, AudioPortInfoBuffer, PluginAudioPorts};
@@ -21,7 +21,8 @@ use clack_host::events::event_types::{
     MidiEvent as ClapRawMidiEvent, NoteExpressionEvent, NoteExpressionType, NoteOffEvent,
     NoteOnEvent, ParamValueEvent, TransportEvent, TransportFlags,
 };
-use clack_host::events::{EventFlags, EventHeader};
+use clack_host::events::io::{OutputEventBuffer, TryPushError};
+use clack_host::events::{EventFlags, EventHeader, UnknownEvent};
 use clack_host::utils::{BeatTime, SecondsTime};
 use clack_host::events::spaces::CoreEventSpace;
 use clack_host::events::Match;
@@ -53,6 +54,44 @@ const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Maximum number of events written into the preallocated input/output event buffers per block.
 /// Any event beyond this limit is dropped instead of allocating on the audio thread.
 const EVENT_CAPACITY: usize = 512;
+
+/// Bounded wrapper around clack's `EventBuffer`: unlike its `OutputEventBuffer` implementation
+/// (which never reports `Full` and lets the backing `Vec` grow during `process()`), this drops
+/// excess output events once the preallocated event count is reached.
+struct BoundedOutputEvents {
+    buffer: EventBuffer,
+    max_events: usize,
+}
+
+impl BoundedOutputEvents {
+    fn with_capacity(events: usize) -> Self {
+        Self {
+            buffer: EventBuffer::with_capacity(events),
+            max_events: events,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.buffer.clear();
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &UnknownEvent> {
+        self.buffer.iter()
+    }
+}
+
+impl OutputEventBuffer for BoundedOutputEvents {
+    fn try_push(
+        &mut self,
+        event: &UnknownEvent,
+    ) -> std::result::Result<(), TryPushError> {
+        if self.buffer.len() as usize >= self.max_events {
+            return Err(TryPushError::new());
+        }
+        self.buffer.push(event);
+        Ok(())
+    }
+}
 
 /// Cached CLAP parameter metadata (plain value range + format-agnostic description).
 #[derive(Debug, Clone)]
@@ -103,12 +142,17 @@ fn param_value_event(
     id: ClapId,
     meta: &ClapParamMeta,
     plain: f64,
+    cookie_valid: bool,
 ) -> ParamValueEvent {
+    let event = ParamValueEvent::new(time, id, Pckn::match_all(), plain);
+    if !cookie_valid {
+        // A pending parameter rescan may have invalidated plugin-side cookies: send an empty
+        // cookie (explicitly allowed by the CLAP safety contract) instead of a dangling one.
+        return event;
+    }
     // SAFETY: see the function contract above; `meta.cookie` was read from `clap_plugin_params`
     // for this exact parameter id and the plugin has not been asked to rescan its parameters.
-    unsafe {
-        ParamValueEvent::new(time, id, Pckn::match_all(), plain).with_cookie(meta.cookie)
-    }
+    unsafe { event.with_cookie(meta.cookie) }
 }
 
 /// Audio processing lifecycle state of the plugin instance.
@@ -389,6 +433,8 @@ pub struct ClapInstance {
     main: Arc<ClapMain>,
     /// Set by the plugin through `clap_host_latency.changed()`; polled by the loader thread.
     latency_changed: Arc<AtomicBool>,
+    host_callback_flag: Arc<AtomicBool>,
+    params_rescanned: Arc<AtomicBool>,
     editor: Option<Arc<ClapEditor>>,
     processor: ProcessorState,
     max_block_size: usize,
@@ -400,7 +446,7 @@ pub struct ClapInstance {
     input_ports: AudioPorts,
     output_ports: AudioPorts,
     input_events: EventBuffer,
-    output_events: EventBuffer,
+    output_events: BoundedOutputEvents,
     /// Parameter values set with `set_parameter()` while the plugin is processing; sent as input
     /// events at offset 0 of the next `process()` call.
     pending_set: Vec<(u32, f64)>,
@@ -498,6 +544,8 @@ impl ClapInstance {
         let has_editor = query_has_editor(&mut plugin);
 
         let latency_changed = Arc::clone(&control.latency_changed);
+        let host_callback_flag = control.callback_flag();
+        let params_rescanned = control.params_rescanned_flag();
         let main = Arc::new(ClapMain::new(plugin));
         let editor = if has_editor {
             Some(Arc::new(ClapEditor::new(
@@ -526,6 +574,8 @@ impl ClapInstance {
             params,
             main,
             latency_changed,
+            host_callback_flag,
+            params_rescanned,
             editor,
             processor: ProcessorState::Inactive,
             max_block_size: 0,
@@ -537,7 +587,7 @@ impl ClapInstance {
             input_ports: AudioPorts::with_capacity(0, 0),
             output_ports: AudioPorts::with_capacity(0, 0),
             input_events: EventBuffer::new(),
-            output_events: EventBuffer::new(),
+            output_events: BoundedOutputEvents::with_capacity(EVENT_CAPACITY),
             pending_set: Vec::new(),
             edit_callback: None,
             stopped: false,
@@ -596,7 +646,7 @@ impl ClapInstance {
         self.input_ports = AudioPorts::with_capacity(0, 0);
         self.output_ports = AudioPorts::with_capacity(0, 0);
         self.input_events = EventBuffer::new();
-        self.output_events = EventBuffer::new();
+        self.output_events = BoundedOutputEvents::with_capacity(EVENT_CAPACITY);
     }
 }
 
@@ -952,8 +1002,9 @@ impl PluginInstanceTrait for ClapInstance {
             }
         }
 
-        // Refresh the audio port layout while the plugin is inactive.
-        let (input_buses, output_buses) = {
+        // Refresh the audio port layout and parameter metadata while the plugin is inactive
+        // (this also picks up a parameter rescan requested while the plugin was processing).
+        let (input_buses, output_buses, params) = {
             let mut guard = self.main.lock();
             let plugin = guard
                 .as_mut()
@@ -961,10 +1012,13 @@ impl PluginInstanceTrait for ClapInstance {
             (
                 query_audio_buses(plugin, true)?,
                 query_audio_buses(plugin, false)?,
+                query_parameters(plugin)?,
             )
         };
         self.input_buses = input_buses;
         self.output_buses = output_buses;
+        self.params = params;
+        self.params_rescanned.store(false, Ordering::Release);
 
         let input_channel_counts: Vec<usize> = self
             .input_buses
@@ -987,7 +1041,7 @@ impl PluginInstanceTrait for ClapInstance {
         self.input_ports = AudioPorts::with_capacity(total_in, input_channel_counts.len());
         self.output_ports = AudioPorts::with_capacity(total_out, output_channel_counts.len());
         self.input_events = EventBuffer::with_capacity(EVENT_CAPACITY);
-        self.output_events = EventBuffer::with_capacity(EVENT_CAPACITY);
+        self.output_events = BoundedOutputEvents::with_capacity(EVENT_CAPACITY);
         self.pending_set.clear();
         self.max_block_size = max_block_size;
         self.sample_rate = sample_rate;
@@ -1104,6 +1158,7 @@ impl PluginInstanceTrait for ClapInstance {
         }
 
         let sample_rate = self.sample_rate;
+        let cookies_valid = !self.params_rescanned.load(Ordering::Acquire);
         // Split borrows: distinct fields are borrowed independently so the audio thread never
         // touches the plugin mutex.
         let Self {
@@ -1150,7 +1205,7 @@ impl PluginInstanceTrait for ClapInstance {
                 continue;
             };
             if let Some(clap_id) = ClapId::from_raw(id) {
-                input_events.push(&param_value_event(0, clap_id, meta, plain));
+                input_events.push(&param_value_event(0, clap_id, meta, plain, cookies_valid));
             }
         }
         pending_set.clear();
@@ -1169,7 +1224,7 @@ impl PluginInstanceTrait for ClapInstance {
             };
             let plain = meta.denormalize(change.normalized);
             let time = (change.sample_offset as usize).min(num_samples - 1) as u32;
-            input_events.push(&param_value_event(time, clap_id, meta, plain));
+            input_events.push(&param_value_event(time, clap_id, meta, plain, cookies_valid));
         }
         let dialects = *midi_input_dialects;
         for event in buffers.midi_in {
@@ -1334,6 +1389,24 @@ impl PluginInstanceTrait for ClapInstance {
         Some(Arc::clone(&self.latency_changed))
     }
 
+    fn host_callback_flag(&self) -> Option<Arc<AtomicBool>> {
+        Some(Arc::clone(&self.host_callback_flag))
+    }
+
+    fn host_callback_service(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        let main = Arc::clone(&self.main);
+        let flag = Arc::clone(&self.host_callback_flag);
+        Some(Arc::new(move || {
+            if !flag.swap(false, Ordering::AcqRel) {
+                return;
+            }
+            let mut guard = main.lock();
+            if let Some(plugin) = guard.as_mut() {
+                plugin.call_on_main_thread_callback();
+            }
+        }))
+    }
+
     fn parameter_count(&self) -> usize {
         self.params.len()
     }
@@ -1385,7 +1458,8 @@ impl PluginInstanceTrait for ClapInstance {
             return Ok(());
         }
 
-        let events = [param_value_event(0, clap_id, meta, plain)];
+        let cookies_valid = !self.params_rescanned.load(Ordering::Acquire);
+        let events = [param_value_event(0, clap_id, meta, plain, cookies_valid)];
         let input_events = InputEvents::from_buffer(&events);
         let mut output_events = OutputEvents::void();
 
@@ -1548,7 +1622,7 @@ mod tests {
             cookie: Cookie::from_raw(cookie_pointer),
         };
         let id = ClapId::from_raw(48).expect("valid CLAP id");
-        let event = param_value_event(5, id, &meta, 0.25);
+        let event = param_value_event(5, id, &meta, 0.25, true);
         let unknown: &clack_host::events::UnknownEvent = event.as_ref();
         // SAFETY: `unknown` is a core ParamValue event created by `param_value_event`, whose raw
         // layout is `clap_event_param_value`.

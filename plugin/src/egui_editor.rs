@@ -246,7 +246,14 @@ where
                 // Resize the native window when the in-app resize corner requested a new size.
                 if let Some(new_size) = egui_state.requested_size.swap(None) {
                     if context.request_resize() {
-                        queue.resize(PhySize::new(new_size.0, new_size.1));
+                        // `requested_size` and `EguiState::size` are logical points, while
+                        // baseview's `Queue::resize` takes physical pixels.
+                        let scale = egui_ctx.pixels_per_point();
+                        let physical_width =
+                            (new_size.0 as f32 * scale).round().max(1.0) as u32;
+                        let physical_height =
+                            (new_size.1 as f32 * scale).round().max(1.0) as u32;
+                        queue.resize(PhySize::new(physical_width, physical_height));
                         egui_ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
                             egui::Vec2::new(new_size.0 as f32, new_size.1 as f32),
                         ));

@@ -415,15 +415,17 @@ impl<P: Plugin> Backend<P> for CpalMidir {
                 continue;
             }
 
-            // Stop the current stream before reconfiguring the plugin / opening a new stream.
-            active_audio = None;
-
             if settings.sample_rate == 0 || !(settings.sample_rate as f32).is_finite() {
                 let error = "Invalid sample rate".to_string();
+                // Keep the currently running stream alive when the requested rate is invalid.
+                let running = active_audio.is_some();
                 self.controller
-                    .set_apply_failed(last_good.clone(), false, error, midi_notice.take());
+                    .set_apply_failed(last_good.clone(), running, error, midi_notice.take());
                 continue;
             }
+
+            // Stop the current stream before reconfiguring the plugin / opening a new stream.
+            active_audio = None;
 
             let requested_rate = settings.sample_rate as f32;
             if (requested_rate - last_initialized_sample_rate).abs() > f32::EPSILON {
@@ -446,10 +448,38 @@ impl<P: Plugin> Backend<P> for CpalMidir {
                 Ok((stream, effective_settings)) => {
                     if let Err(error) = stream.play() {
                         let error_text = format!("Could not start audio output: {error}");
+                        let mut restored = false;
+                        if last_good != settings {
+                            let restore_rate = last_good.sample_rate as f32;
+                            if (restore_rate - last_initialized_sample_rate).abs() > f32::EPSILON {
+                                if let Some(reconfigure) = &self.reconfigure {
+                                    reconfigure(restore_rate, MAX_PLUGIN_BLOCK_SIZE as u32);
+                                }
+                                last_initialized_sample_rate = restore_rate;
+                            }
+                            if let Ok((restored_stream, _)) = build_output_stream::<P>(
+                                &self.config,
+                                &self.audio_io_layout,
+                                &last_good,
+                                Arc::clone(&process),
+                                midi_in_rx.clone(),
+                                midi_out_tx.clone(),
+                                self.controller.events.clone(),
+                                Arc::clone(&self.controller.tempo),
+                            ) {
+                                if restored_stream.play().is_ok() {
+                                    restored = true;
+                                    active_audio = Some(ActiveStream {
+                                        _stream: restored_stream,
+                                        settings: last_good.clone(),
+                                    });
+                                }
+                            }
+                        }
                         nih_error!("{error_text}");
                         self.controller.set_apply_failed(
                             last_good.clone(),
-                            false,
+                            restored,
                             error_text,
                             midi_notice.take(),
                         );

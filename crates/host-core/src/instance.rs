@@ -211,6 +211,18 @@ pub trait PluginInstance: Send {
         None
     }
 
+    /// Shared flag set by a CLAP plugin when it requests its `on_main_thread` callback. Polled
+    /// lock-free by the loader; `service_host_callback` is then called while audio is paused.
+    fn host_callback_flag(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
+
+    /// Returns a thread-safe closure servicing a pending `on_main_thread` request on the loader
+    /// thread without touching the audio-owned instance state (CLAP main-thread handle).
+    fn host_callback_service(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        None
+    }
+
     /// Number of exposed parameters.
     fn parameter_count(&self) -> usize;
 

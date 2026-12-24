@@ -47,16 +47,19 @@ pub fn sanitize_preset_name(name: &str) -> String {
     if cleaned.is_empty() {
         cleaned = "Preset".to_string();
     }
-    // Windows reserved device names cannot be used as file stems.
+    // Windows reserved device names cannot be used as file stems. The name is reserved even
+    // when followed by an extension (e.g. "CON.foo.json"), so check the part before the first dot
+    // and suffix that part with an underscore.
     const RESERVED: [&str; 22] = [
         "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
         "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
+    let stem_len = cleaned.split('.').next().map_or(0, str::len);
     if RESERVED
         .iter()
-        .any(|reserved| cleaned.eq_ignore_ascii_case(reserved))
+        .any(|reserved| cleaned[..stem_len].eq_ignore_ascii_case(reserved))
     {
-        cleaned.push('_');
+        cleaned.insert(stem_len, '_');
     }
     cleaned
 }
@@ -210,6 +213,7 @@ mod tests {
         assert_eq!(sanitize_preset_name("   "), "Preset");
         assert_eq!(sanitize_preset_name("con"), "con_");
         assert_eq!(sanitize_preset_name("LPT1"), "LPT1_");
+        assert_eq!(sanitize_preset_name("CON.foo"), "CON_.foo");
         let long = "a".repeat(120);
         assert_eq!(sanitize_preset_name(&long).chars().count(), 80);
         assert_eq!(ensure_preset_extension(PathBuf::from("a")), PathBuf::from("a.json"));
