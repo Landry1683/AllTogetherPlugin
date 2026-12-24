@@ -2590,8 +2590,8 @@ const OSCILLATOR_PARAMS: [ModuleParamDescriptor; 8] = [
 ];
 
 const SAMPLER_PLAY_MODE_LABELS: EnumLabels = EnumLabels {
-    en: &["One-shot", "Loop"],
-    fr: &["One-shot", "Boucle"],
+    en: &["One-shot", "Loop", "ADSR"],
+    fr: &["One-shot", "Boucle", "ADSR"],
 };
 
 const SAMPLER_LOOP_DIRECTION_LABELS: EnumLabels = EnumLabels {
@@ -2631,7 +2631,7 @@ const SAMPLER_SAMPLE_SLOT_LABELS: EnumLabels = EnumLabels {
     ],
 };
 
-const SAMPLER_PARAMS: [ModuleParamDescriptor; 19] = [
+const SAMPLER_PARAMS: [ModuleParamDescriptor; 24] = [
     ModuleParamDescriptor {
         id: 1,
         key: "play_mode",
@@ -2641,9 +2641,9 @@ const SAMPLER_PARAMS: [ModuleParamDescriptor; 19] = [
         short_title_fr: "Lecture",
         units: "",
         default_normalized: 0.0,
-        step_count: 1,
+        step_count: 2,
         min_plain: 0.0,
-        max_plain: 1.0,
+        max_plain: 2.0,
         scale: ModuleParamScale::Linear,
         format: ModuleParamFormat::Enum(&SAMPLER_PLAY_MODE_LABELS),
     },
@@ -2916,6 +2916,81 @@ const SAMPLER_PARAMS: [ModuleParamDescriptor; 19] = [
         max_plain: 7.0,
         scale: ModuleParamScale::Linear,
         format: ModuleParamFormat::Enum(&SAMPLER_SAMPLE_SLOT_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 20,
+        key: "crossfade",
+        title_en: "Crossfade",
+        title_fr: "Fondu enchaîné",
+        short_title_en: "XFade",
+        short_title_fr: "XFade",
+        units: "ms",
+        default_normalized: 0.005 / 0.2,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 0.2,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Seconds,
+    },
+    ModuleParamDescriptor {
+        id: 21,
+        key: "attack",
+        title_en: "Attack",
+        title_fr: "Attaque",
+        short_title_en: "Attack",
+        short_title_fr: "Attaque",
+        units: "s",
+        default_normalized: 0.005 / 5.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 5.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Seconds,
+    },
+    ModuleParamDescriptor {
+        id: 22,
+        key: "decay",
+        title_en: "Decay",
+        title_fr: "Décroissance",
+        short_title_en: "Decay",
+        short_title_fr: "Décroi.",
+        units: "s",
+        default_normalized: 0.1 / 5.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 5.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Seconds,
+    },
+    ModuleParamDescriptor {
+        id: 23,
+        key: "sustain",
+        title_en: "Sustain",
+        title_fr: "Maintien",
+        short_title_en: "Sustain",
+        short_title_fr: "Maintien",
+        units: "%",
+        default_normalized: 1.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 24,
+        key: "release",
+        title_en: "Release",
+        title_fr: "Relâchement",
+        short_title_en: "Release",
+        short_title_fr: "Relâch.",
+        units: "s",
+        default_normalized: 0.05 / 5.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 5.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Seconds,
     },
 ];
 
@@ -8429,9 +8504,27 @@ const SAMPLER_STRETCH_INPUT_FACTOR: usize = 16;
 /// the Stretch engine can flush its internal window.
 const SAMPLER_STRETCH_TAIL_BLOCKS: u8 = 3;
 
+const SAMPLER_ADSR_ATTACK: u8 = 0;
+const SAMPLER_ADSR_DECAY: u8 = 1;
+const SAMPLER_ADSR_SUSTAIN: u8 = 2;
+const SAMPLER_ADSR_RELEASE: u8 = 3;
+
+#[derive(Clone, Copy)]
+struct SamplerAdsr {
+    attack_step: f32,
+    decay_step: f32,
+    sustain: f32,
+    release_time: f32,
+}
+
 #[derive(Clone, Copy)]
 struct SamplerRuntime {
+    /// Non-looping mode (One-shot or ADSR): playback stops at the playback end.
     one_shot: bool,
+    /// ADSR play mode: amplitude is shaped by the ADSR envelope and note-off releases it.
+    adsr: bool,
+    /// Anti-click start/end fades and loop/note-off crossfade duration (seconds).
+    crossfade_sec: f32,
     /// 0 = forward, 1 = reverse, 2 = ping-pong.
     direction: usize,
     mono: bool,
@@ -8529,6 +8622,12 @@ struct SamplerVoice {
     current_key: f32,
     target_key: f32,
     bounds: SamplerBounds,
+    /// Crossfade fade-in already applied since note-on (`0..=1`).
+    fade_in: f32,
+    /// ADSR envelope stage, current level and release slope.
+    adsr_stage: u8,
+    adsr_level: f32,
+    adsr_release_step: f32,
     stretch: Stretch,
     stretch_input: Vec<f32>,
     stretch_output: Vec<f32>,
@@ -8564,6 +8663,10 @@ impl SamplerVoice {
                 loop_start: 0.0,
                 loop_end: 0.0,
             },
+            fade_in: 0.0,
+            adsr_stage: SAMPLER_ADSR_SUSTAIN,
+            adsr_level: 1.0,
+            adsr_release_step: 0.0,
             stretch,
             stretch_input: vec![0.0; max_block_size.saturating_mul(SAMPLER_STRETCH_INPUT_FACTOR).saturating_add(8) * 2],
             stretch_output: vec![0.0; max_block_size.saturating_add(8) * 2],
@@ -8595,6 +8698,15 @@ impl SamplerVoice {
         self.current_key = key as f32;
         self.target_key = key as f32;
         self.bounds = bounds;
+        self.fade_in = 0.0;
+        if rt.adsr {
+            self.adsr_stage = SAMPLER_ADSR_ATTACK;
+            self.adsr_level = 0.0;
+        } else {
+            self.adsr_stage = SAMPLER_ADSR_SUSTAIN;
+            self.adsr_level = 1.0;
+        }
+        self.adsr_release_step = 0.0;
         self.position = if reverse && sample.frames() > 0 {
             (bounds.end - 1.0).max(bounds.start)
         } else {
@@ -8602,6 +8714,121 @@ impl SamplerVoice {
         };
         self.stretch.reset();
     }
+}
+
+fn advance_adsr(
+    voice: &mut SamplerVoice,
+    adsr: SamplerAdsr,
+    sample_rate: f32,
+    frames: f32,
+) {
+    match voice.adsr_stage {
+        SAMPLER_ADSR_ATTACK => {
+            voice.adsr_level += adsr.attack_step * frames;
+            if voice.adsr_level >= 1.0 {
+                voice.adsr_level = 1.0;
+                voice.adsr_stage = SAMPLER_ADSR_DECAY;
+            }
+        }
+        SAMPLER_ADSR_DECAY => {
+            voice.adsr_level -= adsr.decay_step * frames;
+            if voice.adsr_level <= adsr.sustain {
+                voice.adsr_level = adsr.sustain;
+                voice.adsr_stage = SAMPLER_ADSR_SUSTAIN;
+            }
+        }
+        SAMPLER_ADSR_SUSTAIN => {
+            // Follow live sustain changes smoothly without a step click.
+            let coeff = (frames * 0.002).clamp(0.0, 1.0);
+            voice.adsr_level += (adsr.sustain - voice.adsr_level) * coeff;
+        }
+        SAMPLER_ADSR_RELEASE => {
+            if voice.adsr_release_step <= 0.0 {
+                let release_frames = (adsr.release_time * sample_rate).max(1.0);
+                voice.adsr_release_step = voice.adsr_level / release_frames;
+            }
+            voice.adsr_level -= voice.adsr_release_step * frames;
+            if voice.adsr_level <= 0.0 {
+                voice.adsr_level = 0.0;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn trigger_adsr_release(voice: &mut SamplerVoice) {
+    if voice.adsr_stage != SAMPLER_ADSR_RELEASE {
+        voice.adsr_stage = SAMPLER_ADSR_RELEASE;
+        voice.adsr_release_step = 0.0;
+    }
+}
+
+/// Source-frame length of the anti-click crossfade for one read step.
+fn crossfade_source_frames(rt: &SamplerRuntime, sample_rate: f64, step: f64) -> f64 {
+    f64::from(rt.crossfade_sec.max(0.0)) * sample_rate * step.abs()
+}
+
+/// Reads one sample frame with anti-click start/end fades and loop crossfade blending, and
+/// advances the voice's one-time start fade. Runs on the audio thread without allocation.
+fn read_voice_sample(
+    sample: &SampleBuffer,
+    voice: &mut SamplerVoice,
+    rt: &SamplerRuntime,
+    sample_rate: f64,
+    step: f64,
+) -> (f32, f32) {
+    let position = voice.position;
+    let mut left = SamplerModule::sample_frame(sample, 0, position);
+    let mut right = SamplerModule::sample_frame(sample, 1, position);
+    let xfade_source = crossfade_source_frames(rt, sample_rate, step);
+    if !rt.one_shot {
+        let loop_len = voice.bounds.loop_end - voice.bounds.loop_start;
+        let xfade = xfade_source.min(loop_len * 0.5);
+        if xfade > 1.0 {
+            match rt.direction {
+                0
+                    if position >= voice.bounds.loop_end - xfade
+                        && position < voice.bounds.loop_end =>
+                {
+                    let mix = ((position - (voice.bounds.loop_end - xfade)) / xfade)
+                        .clamp(0.0, 1.0) as f32;
+                    let head_position = voice.bounds.loop_start + f64::from(mix) * xfade;
+                    let head_left = SamplerModule::sample_frame(sample, 0, head_position);
+                    let head_right = SamplerModule::sample_frame(sample, 1, head_position);
+                    left = left * (1.0 - mix) + head_left * mix;
+                    right = right * (1.0 - mix) + head_right * mix;
+                }
+                1 if position < voice.bounds.loop_start + xfade => {
+                    let mix = ((voice.bounds.loop_start + xfade - position) / xfade)
+                        .clamp(0.0, 1.0) as f32;
+                    let head_position = voice.bounds.loop_end - f64::from(mix) * xfade;
+                    let head_left = SamplerModule::sample_frame(sample, 0, head_position);
+                    let head_right = SamplerModule::sample_frame(sample, 1, head_position);
+                    left = left * (1.0 - mix) + head_left * mix;
+                    right = right * (1.0 - mix) + head_right * mix;
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut fade = if xfade_source > 1.0 {
+        let fade_step = (1.0 / xfade_source) as f32;
+        let fade = voice.fade_in;
+        voice.fade_in = (voice.fade_in + fade_step).min(1.0);
+        fade
+    } else {
+        voice.fade_in = 1.0;
+        1.0
+    };
+    if rt.one_shot && xfade_source > 1.0 {
+        let end_fade = if rt.direction == 1 {
+            ((position - voice.bounds.start) / xfade_source).clamp(0.0, 1.0) as f32
+        } else {
+            (((voice.bounds.end - 1.0) - position) / xfade_source).clamp(0.0, 1.0) as f32
+        };
+        fade = fade.min(end_fade);
+    }
+    (left * fade, right * fade)
 }
 
 const SAMPLER_MONO_HELD_NOTES: usize = 16;
@@ -8776,18 +9003,26 @@ impl SamplerModule {
 
     fn release_notes(&mut self, key: u8, rt: &SamplerRuntime, all: bool) {
         for voice in &mut self.voices {
-            if !voice.active || voice.releasing {
+            if !voice.active {
                 continue;
             }
-            if all || voice.key == key {
-                if rt.one_shot {
-                    // One-shot samples always play to their end, except on panic/CC 123.
-                    if all {
-                        voice.active = false;
-                    }
+            if all {
+                if rt.adsr {
+                    trigger_adsr_release(voice);
+                } else if rt.one_shot {
+                    voice.active = false;
                 } else {
                     voice.releasing = true;
                 }
+                continue;
+            }
+            if voice.key != key {
+                continue;
+            }
+            if rt.adsr {
+                trigger_adsr_release(voice);
+            } else if !rt.one_shot && !voice.releasing {
+                voice.releasing = true;
             }
         }
     }
@@ -8829,6 +9064,10 @@ impl SamplerModule {
                             voice.velocity = velocity;
                             voice.releasing = false;
                             voice.release_gain = 1.0;
+                            if rt.adsr && voice.adsr_stage == SAMPLER_ADSR_RELEASE {
+                                voice.adsr_stage = SAMPLER_ADSR_ATTACK;
+                                voice.adsr_release_step = 0.0;
+                            }
                             return;
                         }
                     }
@@ -8844,7 +9083,21 @@ impl SamplerModule {
             MidiEvent::NoteOn { key, .. } | MidiEvent::NoteOff { key, .. } => {
                 if rt.mono {
                     self.remove_mono_held(key);
-                    if rt.glide_mode != 0 && self.mono_note_started && self.mono_held_len > 0 {
+                    if self.mono_note_started && self.mono_held_len == 0 {
+                        if rt.adsr || !rt.one_shot {
+                            if let Some(index) = self.glide_voice_index() {
+                                let voice = &mut self.voices[index];
+                                if rt.adsr {
+                                    trigger_adsr_release(voice);
+                                } else {
+                                    voice.releasing = true;
+                                }
+                            }
+                        }
+                    } else if rt.glide_mode != 0
+                        && self.mono_note_started
+                        && self.mono_held_len > 0
+                    {
                         let last = self.mono_held[self.mono_held_len - 1];
                         if let Some(index) = self.glide_voice_index() {
                             self.mono_key = last;
@@ -8889,11 +9142,13 @@ impl SamplerModule {
 
     /// Advances `position` for one source read and returns `true` when a one-shot playback
     /// reached the end of its playback region.
+    #[allow(clippy::too_many_arguments)]
     fn advance_source(
         position: &mut f64,
         ping_dir: &mut f64,
         step: f64,
         bounds: SamplerBounds,
+        loop_xfade: f64,
         rt: &SamplerRuntime,
     ) -> bool {
         if rt.one_shot {
@@ -8912,7 +9167,16 @@ impl SamplerModule {
                 1 => {
                     *position -= step;
                     if *position < loop_start {
-                        *position = loop_start + (*position - loop_start).rem_euclid(loop_len);
+                        let xfade = loop_xfade.min(loop_len * 0.5);
+                        if xfade > 1.0 && loop_len > xfade + 1.0 {
+                            let effective = loop_len - xfade;
+                            let overshoot = loop_start - *position;
+                            *position =
+                                (loop_end - xfade) - (overshoot % effective);
+                        } else {
+                            *position = loop_start
+                                + (*position - loop_start).rem_euclid(loop_len);
+                        }
                     }
                     false
                 }
@@ -8940,8 +9204,15 @@ impl SamplerModule {
                 _ => {
                     *position += step;
                     if *position >= loop_end {
-                        *position =
-                            loop_start + (*position - loop_start).rem_euclid(loop_len);
+                        let xfade = loop_xfade.min(loop_len * 0.5);
+                        if xfade > 1.0 && loop_len > xfade + 1.0 {
+                            let effective = loop_len - xfade;
+                            let overshoot = *position - loop_end;
+                            *position = loop_start + xfade + (overshoot % effective);
+                        } else {
+                            *position = loop_start
+                                + (*position - loop_start).rem_euclid(loop_len);
+                        }
                     }
                     false
                 }
@@ -8999,7 +9270,9 @@ impl BuiltinModule for SamplerModule {
         }
         let sample_rate = context.sample_rate;
         let sample_rate_f32 = sample_rate as f32;
-        let one_shot = discrete(context.parameters, 1, 2) == 0;
+        let play_mode = discrete(context.parameters, 1, 3);
+        let adsr = play_mode == 2;
+        let one_shot = play_mode != 1;
         let direction = discrete(context.parameters, 2, 3);
         let mono = discrete(context.parameters, 3, 2) == 1;
         let pitch_semis = -24.0 + 48.0 * param(context.parameters, 4);
@@ -9021,6 +9294,19 @@ impl BuiltinModule for SamplerModule {
         let glide_time = param(context.parameters, 17) * 2.0;
         let sample_mode = discrete(context.parameters, 18, 3);
         let selected_sample = discrete(context.parameters, 19, SAMPLER_SAMPLE_SLOTS);
+        let crossfade_sec = param(context.parameters, 20) * 0.2;
+        let attack_time = param(context.parameters, 21) * 5.0;
+        let decay_time = param(context.parameters, 22) * 5.0;
+        let sustain = param(context.parameters, 23).clamp(0.0, 1.0);
+        let release_time = param(context.parameters, 24) * 5.0;
+        let attack_step = 1.0 / (attack_time * sample_rate_f32).max(1.0);
+        let decay_step = (1.0 - sustain).max(0.0) / (decay_time * sample_rate_f32).max(1.0);
+        let adsr_runtime = SamplerAdsr {
+            attack_step,
+            decay_step,
+            sustain,
+            release_time,
+        };
         let glide_coeff = if glide_mode != 0 && glide_time > 0.00001 {
             1.0 - (-1.0 / (glide_time * sample_rate_f32)).exp()
         } else {
@@ -9033,6 +9319,8 @@ impl BuiltinModule for SamplerModule {
         };
         let rt = SamplerRuntime {
             one_shot,
+            adsr,
+            crossfade_sec,
             direction,
             mono,
             pitch_semis,
@@ -9090,9 +9378,10 @@ impl BuiltinModule for SamplerModule {
                 voice.stretch.reset();
             }
         }
-        let release_step = 1.0 / (0.005 * sample_rate_f32).max(1.0);
+        let release_step =
+            1.0 / (rt.crossfade_sec.max(0.001) * sample_rate_f32).max(1.0);
 
-        // Free-running monophonic mode starts on the first processed block and ignores note-offs.
+        // Free-running monophonic mode starts on the first processed block.
         if mono && !self.mono_started {
             self.mono_started = true;
             self.mono_key = root.round().clamp(0.0, 127.0) as u8;
@@ -9123,10 +9412,11 @@ impl BuiltinModule for SamplerModule {
                     ((n as f32 * rt.varispeed / rt.stretch).ceil() as usize)
                         .clamp(1, max_input_frames)
                 };
+                let loop_xfade = crossfade_source_frames(&rt, sample_rate, sample_ratio);
                 for frame in 0..input_frames {
                     if !voice.finished {
-                        let l = Self::sample_frame(sample, 0, voice.position);
-                        let r = Self::sample_frame(sample, 1, voice.position);
+                        let (l, r) =
+                            read_voice_sample(sample, voice, &rt, sample_rate, sample_ratio);
                         voice.stretch_input[frame * 2] = l;
                         voice.stretch_input[frame * 2 + 1] = r;
                         let finished = Self::advance_source(
@@ -9134,6 +9424,7 @@ impl BuiltinModule for SamplerModule {
                             &mut voice.ping_dir,
                             sample_ratio,
                             voice.bounds,
+                            loop_xfade,
                             &rt,
                         );
                         if finished {
@@ -9150,6 +9441,13 @@ impl BuiltinModule for SamplerModule {
                 if tail {
                     for slot in voice.stretch_input[..input_frames * 2].iter_mut() {
                         *slot = 0.0;
+                    }
+                }
+                if rt.adsr {
+                    advance_adsr(voice, adsr_runtime, sample_rate_f32, n as f32);
+                    if voice.adsr_level <= 0.0 {
+                        voice.active = false;
+                        continue;
                     }
                 }
                 if voice.current_key != voice.target_key {
@@ -9173,7 +9471,7 @@ impl BuiltinModule for SamplerModule {
                         &voice.stretch_input[..process_input * 2],
                         &mut voice.stretch_output[..n * 2],
                     );
-                let gain = rt.level * voice.velocity;
+                let gain = rt.level * voice.velocity * voice.adsr_level;
                 for frame in 0..n {
                     if voice.releasing {
                         voice.release_gain = (voice.release_gain - release_step).max(0.0);
@@ -9254,9 +9552,18 @@ impl BuiltinModule for SamplerModule {
                     let semis_ratio = 2.0f32.powf(semis / 12.0);
                     let sample_ratio = sample.sample_rate() / sample_rate;
                     let step = f64::from(semis_ratio * rt.varispeed) * sample_ratio;
-                    let l = Self::sample_frame(sample, 0, voice.position);
-                    let r = Self::sample_frame(sample, 1, voice.position);
-                    let gain = rt.level * voice.velocity * voice.release_gain;
+                    if rt.adsr {
+                        advance_adsr(voice, adsr_runtime, sample_rate_f32, 1.0);
+                        if voice.adsr_level <= 0.0 {
+                            voice.active = false;
+                            continue;
+                        }
+                    }
+                    let (l, r) = read_voice_sample(sample, voice, &rt, sample_rate, step);
+                    let gain = rt.level
+                        * voice.velocity
+                        * voice.release_gain
+                        * voice.adsr_level;
                     out_left += l * gain * rt.pan_left;
                     out_right += r * gain * rt.pan_right;
                     if voice.age >= newest_age {
@@ -9267,11 +9574,13 @@ impl BuiltinModule for SamplerModule {
                                 (voice.position as f32 / frames as f32).clamp(0.0, 1.0);
                         }
                     }
+                    let loop_xfade = crossfade_source_frames(&rt, sample_rate, step);
                     let finished = Self::advance_source(
                         &mut voice.position,
                         &mut voice.ping_dir,
                         step,
                         voice.bounds,
+                        loop_xfade,
                         &rt,
                     );
                     if finished {
@@ -12346,7 +12655,7 @@ mod tests {
 
         // Loop: keeps playing after the sample duration.
         let mut loop_state = state.clone();
-        loop_state.params[0] = 1.0; // Loop
+        loop_state.params[0] = 0.5; // Loop
         let (_, mut looper) = make_module(&loop_state);
         let mut loop_peak = 0.0f32;
         for _ in 0..30 {
@@ -12358,7 +12667,7 @@ mod tests {
         // Reverse loop and ping-pong loops also produce audio.
         for direction in [1usize, 2usize] {
             let mut dir_state = state.clone();
-            dir_state.params[0] = 1.0;
+            dir_state.params[0] = 0.5;
             dir_state.params[1] = direction as f32 / 2.0;
             let (_, mut module) = make_module(&dir_state);
             let mut peak = 0.0f32;
@@ -12371,7 +12680,7 @@ mod tests {
 
         // Monophonic free-running mode starts without any MIDI note.
         let mut free_state = state.clone();
-        free_state.params[0] = 1.0;
+        free_state.params[0] = 0.5;
         free_state.params[2] = 1.0; // Monophonic
         let (_, mut free_sampler) = make_module(&free_state);
         let mut free_peak = 0.0f32;
@@ -12424,7 +12733,7 @@ mod tests {
         );
         // Pitch shift through Stretch (no time change): still produces audio.
         let mut shifted_state = state.clone();
-        shifted_state.params[0] = 1.0; // Loop so the Stretch engine can ramp up
+        shifted_state.params[0] = 0.5; // Loop so the Stretch engine can ramp up
         shifted_state.params[6] = 1.0;
         shifted_state.params[3] = 0.75; // +12 semitones
         let (_, mut shifted) = make_module(&shifted_state);
@@ -12572,7 +12881,7 @@ mod tests {
         loop_state.sample = loop_path.to_string_lossy().into_owned();
         let (_, mut looper) = make_sampler(&loop_state);
         let mut loop_params = loop_state.params.clone();
-        loop_params[0] = 1.0; // Loop
+        loop_params[0] = 0.5; // Loop
         loop_params[13] = 0.75; // Loop start 75%
         loop_params[14] = 1.0; // Loop end 100%
         let (first_loop, _) = stereo_block(&mut looper, &loop_params, &note_on(60), 256);
@@ -12599,7 +12908,7 @@ mod tests {
 
         let (_, mut round_robin) = make_sampler(&multi_state);
         let mut rr_params = multi_state.params.clone();
-        rr_params[0] = 1.0; // Loop so voices stay alive between checks
+        rr_params[0] = 0.5; // Loop so voices stay alive between checks
         rr_params[17] = 0.5; // sample_mode = Round robin (index 1)
         let mut seen = Vec::new();
         for key in [60u8, 62, 64, 65] {
@@ -12650,7 +12959,7 @@ mod tests {
         // Monophonic glide on every note: pitch glides gradually from the old key to the new.
         let mut glide_state = ModuleState::default_for(ModuleKind::Sampler);
         glide_state.sample = sample_a_key.clone();
-        glide_state.params[0] = 1.0; // Loop
+        glide_state.params[0] = 0.5; // Loop
         glide_state.params[2] = 1.0; // Monophonic
         glide_state.params[15] = 0.5; // Glide mode = On notes (index 1)
         glide_state.params[16] = 0.25; // Glide time = 0.5 s
@@ -12710,6 +13019,259 @@ mod tests {
         assert_eq!(
             voice.current_key, 72.0,
             "detached notes must retrigger at the new pitch without glide"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sampler_defaults_match_reference_values() {
+        let params = ModuleState::default_for(ModuleKind::Sampler).params;
+        let display = |id: ParamId| {
+            module_parameter_display(
+                ModuleKind::Sampler,
+                id,
+                params[(id - 1) as usize],
+            )
+        };
+        assert_eq!(display(4), "+0 semitones");
+        assert_eq!(display(5), "+0 ct");
+        assert_eq!(display(6), "1.00x");
+        assert_eq!(display(11), "C4");
+        assert_eq!(display(9), "80 %");
+        assert_eq!(display(10), "C");
+        assert_eq!(display(8), "1.00x");
+        assert_eq!(display(12), "0 %");
+        assert_eq!(display(13), "100 %");
+        assert_eq!(display(14), "0 %");
+        assert_eq!(display(15), "100 %");
+        assert_eq!(display(17), "50 ms");
+        assert_eq!(display(20), "5 ms");
+        assert_eq!(display(21), "5 ms");
+        assert_eq!(display(22), "100 ms");
+        assert_eq!(display(23), "100 %");
+        assert_eq!(display(24), "50 ms");
+        assert_eq!(
+            ModuleKind::Sampler.parameters()[0].display(params[0]),
+            "One-shot"
+        );
+    }
+
+    #[test]
+    fn sampler_crossfade_adsr_and_loop_note_off() {
+        let dir = std::env::temp_dir()
+            .join("AllTogetherPluginTests")
+            .join(format!("sampler-crossfade-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        let write_sample = |name: &str, frames: usize, value: f32| -> std::path::PathBuf {
+            let left = vec![value; frames];
+            let right = left.clone();
+            let sample = SampleBuffer::from_stereo(left, right, 48_000.0, name);
+            let path = dir.join(name);
+            sample::write_wav_file(&path, &sample).expect("write test sample");
+            path
+        };
+        let constant_path = write_sample("constant.wav", 4_800, 0.5);
+        let constant_key = constant_path.to_string_lossy().into_owned();
+        let long_path = write_sample("long.wav", 48_000, 0.6);
+        let long_key = long_path.to_string_lossy().into_owned();
+        let note_on = |key: u8| {
+            vec![vec![MidiEvent::NoteOn {
+                offset: 0,
+                channel: 0,
+                key,
+                velocity: 1.0,
+                note_id: None,
+            }]]
+        };
+        let note_off = |key: u8| {
+            vec![vec![MidiEvent::NoteOff {
+                offset: 0,
+                channel: 0,
+                key,
+                velocity: 0.0,
+                note_id: None,
+            }]]
+        };
+        let make_sampler = |state: &ModuleState| -> (Arc<ModuleControl>, SamplerModule) {
+            let control = Arc::new(ModuleControl::new(state));
+            let mut module = SamplerModule::new(Arc::clone(&control));
+            module.configure(48_000.0, 256).expect("configure");
+            (control, module)
+        };
+
+        // Crossfade: a 20 ms start fade removes the click at note-on and a 20 ms end fade
+        // removes the click at the end of a one-shot; with Crossfade 0 the hard edges return.
+        let mut state = ModuleState::default_for(ModuleKind::Sampler);
+        state.sample = constant_key.clone();
+        let (_, mut faded) = make_sampler(&state);
+        let mut params = state.params.clone();
+        params[19] = 0.02 / 0.2; // Crossfade 20 ms
+        let (first, _) = stereo_block(&mut faded, &params, &note_on(60), 256);
+        assert!(
+            first[0].abs() < 1e-6,
+            "start fade must begin at silence: {}",
+            first[0]
+        );
+        assert!(
+            peak_of(&first) > 0.02 && peak_of(&first) < 0.2,
+            "start fade should still be ramping in the first block: {}",
+            peak_of(&first)
+        );
+        let mut last_peak = 0.0f32;
+        for _ in 0..18 {
+            let (left, _) = stereo_block(&mut faded, &params, &[], 256);
+            last_peak = peak_of(&left);
+        }
+        assert!(
+            last_peak < 0.08,
+            "end fade should ramp the one-shot down before the end: {last_peak}"
+        );
+        let (_, mut hard) = make_sampler(&state);
+        let mut hard_params = state.params.clone();
+        hard_params[19] = 0.0; // Crossfade off
+        let (hard_first, _) = stereo_block(&mut hard, &hard_params, &note_on(60), 256);
+        assert!(
+            hard_first[0].abs() > 0.2,
+            "without crossfade the sample starts at full level: {}",
+            hard_first[0]
+        );
+        let mut hard_last = 0.0f32;
+        for _ in 0..18 {
+            let (left, _) = stereo_block(&mut hard, &hard_params, &[], 256);
+            hard_last = peak_of(&left);
+        }
+        assert!(
+            hard_last > 0.2,
+            "without crossfade the one-shot ends without fade: {hard_last}"
+        );
+
+        // Loop crossfade: a sawtooth-like ramp has a continuous interior and a full-scale
+        // discontinuity only at the loop boundary; the crossfade blends the wrap smoothly.
+        let ramp_left: Vec<f32> = (0..4_800)
+            .map(|index| -0.6 + 1.2 * (index as f32 / 4_800.0))
+            .collect();
+        let step_sample = SampleBuffer::from_stereo(
+            ramp_left.clone(),
+            ramp_left,
+            48_000.0,
+            "step-loop.wav",
+        );
+        let step_path = dir.join("step-loop.wav");
+        sample::write_wav_file(&step_path, &step_sample).expect("write loop sample");
+        let mut loop_state = ModuleState::default_for(ModuleKind::Sampler);
+        loop_state.sample = step_path.to_string_lossy().into_owned();
+        loop_state.params[0] = 0.5; // Loop
+        let max_step = |crossfade: f32| -> f32 {
+            let (_, mut looper) = make_sampler(&loop_state);
+            let mut loop_params = loop_state.params.clone();
+            loop_params[19] = crossfade / 0.2;
+            let mut previous = 0.0f32;
+            let mut max_delta = 0.0f32;
+            for block in 0..25 {
+                let midi = if block == 0 {
+                    note_on(60)
+                } else {
+                    Vec::new()
+                };
+                let (left, _) = stereo_block(&mut looper, &loop_params, &midi, 256);
+                for value in left {
+                    max_delta = max_delta.max((value - previous).abs());
+                    previous = value;
+                }
+            }
+            max_delta
+        };
+        let hard_jump = max_step(0.0);
+        let smooth_jump = max_step(0.02);
+        assert!(
+            hard_jump > 0.3,
+            "a loop without crossfade should jump at the boundary: {hard_jump}"
+        );
+        assert!(
+            smooth_jump < 0.05,
+            "loop crossfade should remove the boundary jump: {smooth_jump}"
+        );
+
+        // Loop note-off: both polyphonic and monophonic loop voices stop after the key is
+        // released instead of looping forever.
+        for mono in [false, true] {
+            let mut stop_state = ModuleState::default_for(ModuleKind::Sampler);
+            stop_state.sample = constant_key.clone();
+            stop_state.params[0] = 0.5; // Loop
+            stop_state.params[2] = if mono { 1.0 } else { 0.0 };
+            let (_, mut looper) = make_sampler(&stop_state);
+            let (start, _) =
+                stereo_block(&mut looper, &stop_state.params, &note_on(60), 256);
+            assert!(peak_of(&start) > 0.1, "loop must sound (mono={mono})");
+            let _ = stereo_block(&mut looper, &stop_state.params, &note_off(60), 256);
+            let mut last = vec![0.0f32; 256];
+            for _ in 0..20 {
+                let (left, _) = stereo_block(&mut looper, &stop_state.params, &[], 256);
+                last = left;
+            }
+            assert!(
+                peak_of(&last) < 1e-5,
+                "loop must stop on note-off (mono={mono}): {}",
+                peak_of(&last)
+            );
+        }
+        // One-shot still ignores note-off and plays to its end.
+        let (_, mut one_shot) = make_sampler(&state);
+        let _ = stereo_block(&mut one_shot, &state.params, &note_on(60), 256);
+        let _ = stereo_block(&mut one_shot, &state.params, &note_off(60), 256);
+        let (after_off, _) = stereo_block(&mut one_shot, &state.params, &[], 256);
+        assert!(
+            peak_of(&after_off) > 0.1,
+            "one-shot must keep playing after note-off"
+        );
+
+        // ADSR play mode: Attack ramps up, Decay settles to Sustain, note-off triggers Release.
+        let mut adsr_state = ModuleState::default_for(ModuleKind::Sampler);
+        adsr_state.sample = long_key;
+        adsr_state.params[0] = 1.0; // ADSR
+        adsr_state.params[19] = 0.0; // Crossfade off to isolate the ADSR envelope
+        adsr_state.params[20] = 0.05 / 5.0; // Attack 50 ms
+        adsr_state.params[21] = 0.05 / 5.0; // Decay 50 ms
+        adsr_state.params[22] = 0.5; // Sustain 50 %
+        adsr_state.params[23] = 0.05 / 5.0; // Release 50 ms
+        let (_, mut adsr) = make_sampler(&adsr_state);
+        let (attack_block, _) =
+            stereo_block(&mut adsr, &adsr_state.params, &note_on(60), 256);
+        let attack_first = peak_of(&attack_block);
+        let mut max_peak = attack_first;
+        let mut sustain_peak = 0.0f32;
+        for block in 1..40 {
+            let (left, _) = stereo_block(&mut adsr, &adsr_state.params, &[], 256);
+            let peak = peak_of(&left);
+            max_peak = max_peak.max(peak);
+            if block == 35 {
+                sustain_peak = peak;
+            }
+        }
+        assert!(
+            attack_first < max_peak * 0.3,
+            "ADSR attack should start low: {attack_first} vs {max_peak}"
+        );
+        assert!(
+            sustain_peak > max_peak * 0.35 && sustain_peak < max_peak * 0.65,
+            "ADSR sustain should sit at ~50 %: {sustain_peak} vs {max_peak}"
+        );
+        let (release_start, _) =
+            stereo_block(&mut adsr, &adsr_state.params, &note_off(60), 256);
+        assert!(
+            peak_of(&release_start) > 0.02,
+            "ADSR release should still be audible right after note-off"
+        );
+        let mut released = vec![0.0f32; 256];
+        for _ in 0..15 {
+            let (left, _) = stereo_block(&mut adsr, &adsr_state.params, &[], 256);
+            released = left;
+        }
+        assert!(
+            peak_of(&released) < 1e-5,
+            "ADSR release must fade to silence: {}",
+            peak_of(&released)
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

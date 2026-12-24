@@ -2633,6 +2633,11 @@ fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout
                 let cx = x0 + w * [0.1, 0.3, 0.5, 0.7, 0.9][index];
                 layout.knobs.push((id, knob(cx, third_row)));
             }
+            let fourth_row = y0 + 474.0;
+            for (index, id) in [20u32, 21, 22, 23, 24].into_iter().enumerate() {
+                let cx = x0 + w * [0.1, 0.3, 0.5, 0.7, 0.9][index];
+                layout.knobs.push((id, knob(cx, fourth_row)));
+            }
         }
         ModuleKind::Granular => {
             // Load/record buttons, waveform display, grain size/density/pitch/position knobs,
@@ -5743,7 +5748,7 @@ fn paint_module_display(
                 ));
                 if kind == ModuleKind::Sampler {
                     let span = right_x - left_x;
-                    let loop_mode = module_plain_value(kind, control, 1).round() >= 1.0;
+                    let loop_mode = (module_plain_value(kind, control, 1).round() as i32) == 1;
                     let loop_color = Color32::from_rgba_unmultiplied(
                         accent.r(),
                         accent.g(),
@@ -31356,6 +31361,11 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(5));
         }
+        assert_eq!(
+            control.state().params,
+            host_core::modules::ModuleState::default_for(ModuleKind::Sampler).params,
+            "loading a sample must keep the default Sampler parameters"
+        );
         let start = Instant::now();
         while shared.status().graph.as_ref().map(|graph| graph.connections.len()).unwrap_or(0) < 2 {
             assert!(start.elapsed() < Duration::from_secs(10));
@@ -31411,6 +31421,11 @@ mod tests {
             "Loop B",
             "Glide",
             "C4",
+            "XFade",
+            "Attack",
+            "Decay",
+            "Sustain",
+            "Release",
         ] {
             assert!(
                 rendered_text_center(&initial, label).is_some(),

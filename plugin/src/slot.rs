@@ -2187,7 +2187,7 @@ pub(crate) fn module_node_size(kind: ModuleKind) -> (f32, f32) {
         ModuleKind::Arp => (584.0, 236.0),
         ModuleKind::Wavetable => (360.0, 900.0),
         ModuleKind::Oscillator => (320.0, 380.0),
-        ModuleKind::Sampler => (360.0, 570.0),
+        ModuleKind::Sampler => (360.0, 640.0),
         ModuleKind::Granular => (360.0, 520.0),
     }
 }
@@ -2357,6 +2357,14 @@ impl ModulePlan {
             // Ø L / Ø R switches. The new controls keep their defaults.
             if state.params.get(2).copied().unwrap_or(0.0) >= 0.5 {
                 state.params[5] = 1.0;
+            }
+        }
+        if kind == ModuleKind::Sampler && patch_version < 14 {
+            // Versions <= 13 had a 2-entry play mode (One-shot = 0, Loop = 1). Version 14
+            // inserts ADSR after Loop (One-shot = 0, Loop = 0.5, ADSR = 1.0).
+            if let Some(mode) = state.params.first_mut() {
+                let was_loop = *mode >= 0.5;
+                *mode = if was_loop { 0.5 } else { 0.0 };
             }
         }
         if kind == ModuleKind::StepSequencer && !saved.sequencer_steps.is_empty() {
@@ -11352,6 +11360,7 @@ mod tests {
             .map(|index| format!("C:/samples/s{index}.wav"))
             .collect();
         let mut params = ModuleState::default_for(ModuleKind::Sampler).params;
+        params[0] = 1.0; // ADSR
         params[11] = 0.25; // start
         params[12] = 0.75; // end
         params[13] = 0.30; // loop start
@@ -11396,6 +11405,7 @@ mod tests {
             .expect("restored sampler");
         assert_eq!(module.state.samples.to_vec(), samples);
         assert_eq!(module.state.sample, samples[0]);
+        assert!((module.state.params[0] - 1.0).abs() < 1e-6);
         assert!((module.state.params[15] - 0.5).abs() < 1e-6);
         assert!((module.state.params[18] - 4.0 / 7.0).abs() < 1e-6);
         let resaved = plan.to_saved_patch();
@@ -11407,9 +11417,14 @@ mod tests {
         assert_eq!(saved_module.samples, samples);
         assert_eq!(saved_module.sample, samples[0]);
 
-        // A patch saved before multiple slots keeps its single sample in slot 1.
+        // A version-13 patch saved before ADSR/multiple slots keeps its single sample in slot 1
+        // and migrates the old 2-entry Loop mode (normalized 1.0) to the new Loop index.
         let mut legacy = GraphPlan::default_patch().to_saved_patch();
+        legacy.version = 13;
         legacy.connections.clear();
+        let mut legacy_params = ModuleState::default_for(ModuleKind::Sampler).params;
+        legacy_params.truncate(19);
+        legacy_params[0] = 1.0; // old 2-entry enum: Loop
         legacy.nodes.push(SavedNode {
             id: 11,
             kind: SavedNodeKind::Module,
@@ -11420,7 +11435,7 @@ mod tests {
             mixer: None,
             module: Some(SavedModule {
                 kind: "sampler".to_string(),
-                params: ModuleState::default_for(ModuleKind::Sampler).params,
+                params: legacy_params,
                 channel_mask: u16::MAX,
                 splitter_rules: Vec::new(),
                 splitter_rest_enabled: false,
@@ -11447,6 +11462,12 @@ mod tests {
         assert!(legacy_module.state.samples[1..]
             .iter()
             .all(String::is_empty));
+        assert_eq!(legacy_module.state.params.len(), 24);
+        assert!(
+            (legacy_module.state.params[0] - 0.5).abs() < 1e-6,
+            "old Loop mode must migrate to the 3-entry Loop index: {}",
+            legacy_module.state.params[0]
+        );
     }
 
     #[test]

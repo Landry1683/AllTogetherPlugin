@@ -547,16 +547,28 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
     that is loaded into the selected sample slot; the waveform overview shows the stereo envelope,
     a position playhead, playback start/end markers and (in Loop mode) the shaded loop zone, with
     file name, duration, sample rate and a `● REC` readout.
-  - Playback: `Play` dropdown `One-shot` / `Loop`; `Direction` dropdown `Forward`, `Reverse`
-    (backward loop/one-shot), `Ping-pong` (bouncing loop); `Voices` dropdown `Polyphonic`
-    (MIDI notes, up to 8 voices, note-off release on loops) or `Monophonic` (free-running single
-    voice that starts without MIDI and retriggers on note-on). `Root` sets the MIDI root note and
-    is displayed as a note name with octave (default `C4` = MIDI 60 = sample pitch; `D3`, `F#3`,
-    `Bb2` or a numeric MIDI note can be typed); MIDI pitch bend applies ±2 semitones.
+  - Playback: `Play` dropdown `One-shot` / `Loop` / `ADSR`; `Direction` dropdown `Forward`,
+    `Reverse` (backward loop/one-shot), `Ping-pong` (bouncing loop); `Voices` dropdown
+    `Polyphonic` (MIDI notes, up to 8 voices) or `Monophonic` (free-running single voice that
+    starts without MIDI and retriggers on note-on). In `Loop`, note-off stops the voice with the
+    anti-click fade in both polyphonic and monophonic modes; `One-shot` plays the region to its
+    end; `ADSR` plays once and shapes the amplitude with the Attack/Decay/Sustain/Release knobs
+    (note-off starts the Release stage). `Root` sets the MIDI root note and is displayed as a
+    note name with octave (default `C4` = MIDI 60 = sample pitch; `D3`, `F#3`, `Bb2` or a numeric
+    MIDI note can be typed); MIDI pitch bend applies ±2 semitones. Defaults when adding or loading
+    a sample stay `Pitch +0`, `Finetune +0 ct`, `Varispeed 1.00x`, `Root C4`, `Level 80 %`,
+    `Pan C`, `Time 1.00x`, `Start 0 %`, `End 100 %`, `Loop A 0 %`, `Loop B 100 %`, `Glide 50 ms`.
   - **Playback and loop zones**: `Start` and `End` (0–100 %) restrict the played region in
-    one-shot and loop modes; in Loop mode `Loop A` and `Loop B` set the loop zone inside the
+    one-shot, ADSR and loop modes; in Loop mode `Loop A` and `Loop B` set the loop zone inside the
     played region (the waveform shades the loop zone). Bounds and loop zone are applied per voice
     and per sample slot, so samples of different lengths each map 0–100 % to their own duration.
+  - **Crossfade (anti-click)**: the `XFade` knob (0–200 ms, default 5 ms) applies a smooth fade-in
+    at note-on, a fade-out before the end of one-shots/ADSR, a crossfade loop overlap at the loop
+    boundary (forward and reverse) and the note-off release fade. It works in normal and Signalsmith
+    Stretch playback and never allocates on the audio thread.
+  - **ADSR envelope**: `Attack`, `Decay`, `Sustain` and `Release` (defaults 5 ms, 100 ms, 100 %,
+    50 ms) drive the `ADSR` play mode; attack/decay/sustain shape the held note and note-off starts
+    the release from the current level to silence.
   - **Monophonic glide**: in `Monophonic` voice mode the `Glide` dropdown offers `Off`,
     `On notes` (every new note glides the pitch from the previous note) and `Overlap` (glide only
     when the new note overlaps a still-held note, detached notes retrigger at their pitch); the
