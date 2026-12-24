@@ -513,7 +513,9 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
 - **Oscillator** (Generator; 2-channel audio input for FM/PM, stereo audio output, MIDI input):
   monophonic wavetable-based oscillator with four waveforms — `Sine`, `Triangle`, `Saw` and
   `Square` — stored as single-cycle wavetable frames sampled with linear interpolation. The card
-  shows a waveform dropdown, an animated one-cycle display with a moving phase marker, `Pitch`
+  shows a waveform dropdown, an animated one-cycle display with a moving phase marker smoothly
+  extrapolated at 60 fps in UI time from the oscillator frequency reported each audio block (gently
+  phase-locked to the audio phase, so it never steps or glitches), `Pitch`
   (-24 to +24 semitones), `Glide` (portamento time between legato notes, 0 to 2 s), `Bend`
   (pitch-bend range, 0 to 24 semitones), `FM Depth` (0 to 100%), `Level`, `Pan` and the `Mode`
   button toggling `Phase (PM)` / `Frequency (FM)`. Last-note-priority mono voice with a short
@@ -521,8 +523,10 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
   modulator: in PM mode it offsets the wavetable read phase (up to ±2 cycles at full depth), in FM
   mode it scales the instantaneous frequency around the base pitch (up to ±4× at full depth).
 - **Sampler** (Generator; stereo audio input for recording, stereo output, MIDI input):
-  - `Load...` opens a WAV picker (PCM 8/16/24/32-bit, IEEE float 32/64-bit, mono or stereo — mono
-    is duplicated to stereo, the path is saved in the patch) and `Rec`/`Stop` records the incoming
+  - `Load...` opens an audio file picker supporting **WAV** (PCM 8/16/24/32-bit, IEEE float
+    32/64-bit), **MP3**, **FLAC**, **Ogg Vorbis** and **AIFF/AIFF-C** (decoded with the pure-Rust
+    Symphonia library, MPL-2.0; mono is duplicated to stereo, the path is saved in the patch) and
+    `Rec`/`Stop` records the incoming
     audio bus (up to 12 s, stereo) into a WAV take in `%APPDATA%\AllTogetherPlugin\recordings`
     that is loaded as the module sample; the waveform overview shows the stereo envelope and a
     position playhead, with file name, duration, sample rate and a `● REC` readout.
@@ -540,18 +544,26 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
     without altering pitch (in normal mode it is a tape-style speed change). All Stretch engines
     and scratch buffers are preallocated off the audio thread; the audio thread performs no
     allocation, lock, I/O or logging.
-- **Granular** (Generator; stereo audio input for recording, stereo output): real-time granular
-  synth using the same `Load...`/`Rec` sample workflow and waveform overview with a position
-  playhead. Loaded or recorded audio is cut into Hann-windowed micro-grains placed around a
-  scanning position:
+- **Granular** (Generator; stereo audio input for recording, stereo output, **MIDI input**):
+  a real-time **MIDI granular synthesizer** (not a free-running reader) using the same
+  `Load...`/`Rec` sample workflow and waveform overview with a position playhead. Loaded or
+  recorded audio is cut into Hann-windowed micro-grains placed around a scanning position, and
+  **MIDI notes drive the cloud**: a held note starts spawning grains immediately and keeps its
+  own grain stream at the `Density` rate, pitched by `key - C4` (plus `Pitch`, MIDI pitch bend
+  ±2 semitones and random pitch), velocity scaling its grains (0.3 + 0.7 × velocity), up to 8
+  simultaneous notes (oldest note stolen beyond); note-off stops spawning and the running grains
+  fade out through their Hann window with no click. Without a held MIDI note the module is
+  silent; like the other modules with a MIDI input it receives the DAW MIDI stream from the
+  Input node automatically when no explicit MIDI cable is connected. CC 120/123 panic stops all
+  notes and grains:
   - `Size` (grain length 5 to 500 ms), `Density` (0.5 to 60 grains/s), `Position` (0 to 100% of
     the sample), `Scan` (-4 to +4 sample lengths per second, negative scans backwards), `Freeze`
     (stops the scan at the current position), `Pitch` (-24 to +24 semitones), `Reverse` (grains
     read backwards), `Pan`, `Level`;
   - stochastic randomization per grain: `Pos Rnd` (spawn position spread), `Size Rnd` (grain
     length variation), `Pitch Rnd` (up to ±12 semitones) and `Pan Rnd` (stereo scatter);
-  - up to 96 grains are summed per block from a fixed-size pool (no allocation on the audio
-    thread), with overlap-compensated amplitude and sanitized output.
+  - up to 192 grains are summed per block from a fixed-size pool (no allocation on the audio
+    thread), with overlap- and polyphony-compensated amplitude and sanitized output.
 - **Matrix**: the "Source" column lists macros, modulators (LFO, envelopes, step sequencer, Audio
   Sidechain), the two aftertouch sources (`Aftertouch`, `Poly Aftertouch`) and the 128 sources
   `MIDI CC 0` to `MIDI CC 127`; learn mode lets you arm a macro or
@@ -559,7 +571,7 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
   and switches itself off once the assignment succeeds.
 - **Collapsible module cards**: every built-in module (LFO, Envelope, Step Sequencer, Audio
   Sidechain, Filter, Utility, Mid/Side Splitter, MIDI Channel Selector, MIDI Splitter, MIDI
-  Transpose/Velocity, Arpeggiator, Wavetable, Oscillator, Sampler, Granular) has a `▾`/`▸` button in its header. A collapsed card shrinks to
+  Transpose/Velocity, Arpeggiator, Wavetable, Oscillator, Sampler, Granular) has a `▾`/`▸` button in its header. Expanded Oscillator, Sampler and Granular cards also keep the 60 fps repaint as long as they are visible (phase marker, playhead). A collapsed card shrinks to
   its header and ports, hides all its controls and animated displays, and skips their painting and
   computation; expanding it moves the card to the nearest free spot if needed so cards never
   overlap. Module audio/MIDI processing and modulation are unaffected.

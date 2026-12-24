@@ -396,7 +396,7 @@ impl ModuleKind {
             ModuleKind::Granular => ModulePorts {
                 audio_inputs: STEREO,
                 audio_outputs: STEREO,
-                midi_inputs: 0,
+                midi_inputs: 1,
                 midi_outputs: 0,
             },
         }
@@ -3277,6 +3277,8 @@ pub struct ModuleControl {
     recorder: Mutex<Option<Arc<RecorderBuffer>>>,
     /// True while the module records its audio input (UI sets it, audio thread reads it).
     recording: AtomicBool,
+    /// Oscillator frequency in Hz reported by the audio thread for smooth UI phase animation.
+    display_rate: AtomicU32,
 }
 
 /// Bit set in the encoded [`ModuleControl::theme_color`] value when a custom color is selected.
@@ -3348,6 +3350,7 @@ impl ModuleControl {
             sample_preview: Mutex::new(None),
             recorder: Mutex::new(None),
             recording: AtomicBool::new(false),
+            display_rate: AtomicU32::new(0.0f32.to_bits()),
         }
     }
 
@@ -3420,6 +3423,27 @@ impl ModuleControl {
             0.0
         };
         self.phase.store(value.to_bits(), Ordering::Release);
+    }
+
+    /// Oscillator frequency in Hz reported by the audio thread (0 when unknown), used by the UI
+    /// to extrapolate the displayed phase smoothly between audio blocks.
+    pub fn display_rate(&self) -> f32 {
+        let value = f32::from_bits(self.display_rate.load(Ordering::Acquire));
+        if value.is_finite() && value > 0.0 {
+            value
+        } else {
+            0.0
+        }
+    }
+
+    /// Audio thread: reports the current oscillator frequency in Hz for the UI animation.
+    pub fn set_display_rate(&self, hertz: f32) {
+        let value = if hertz.is_finite() && hertz > 0.0 {
+            hertz
+        } else {
+            0.0
+        };
+        self.display_rate.store(value.to_bits(), Ordering::Release);
     }
 
     pub fn channel_mask(&self) -> u16 {
@@ -7998,6 +8022,7 @@ impl BuiltinModule for OscillatorModule {
         self.held_count = 0;
         self.pitch_bend = 0.0;
         self.control.set_phase(0.0);
+        self.control.set_display_rate(0.0);
         Ok(())
     }
 
@@ -8056,6 +8081,7 @@ impl BuiltinModule for OscillatorModule {
             .unwrap_or(&[]);
         let mut event_index = 0usize;
         let mut last_phase = self.phase;
+        let mut last_frequency = 440.0f32 * 2.0f32.powf(self.current_semis / 12.0);
         for sample in 0..n {
             while event_index < events.len() && events[event_index].offset() as usize <= sample {
                 match events[event_index] {
@@ -8118,6 +8144,7 @@ impl BuiltinModule for OscillatorModule {
             };
             self.phase = (self.phase + (frequency / sample_rate).clamp(0.0, 0.49)).fract();
             last_phase = self.phase;
+            last_frequency = frequency;
             let amplitude = value * self.gate * self.velocity_gain * level;
             if let Some(slot) = left.get_mut(sample) {
                 *slot = module_sanitize(amplitude * pan_left);
@@ -8130,6 +8157,7 @@ impl BuiltinModule for OscillatorModule {
             }
         }
         self.control.set_phase(last_phase);
+        self.control.set_display_rate(last_frequency);
         true
     }
 
@@ -8717,7 +8745,11 @@ impl BuiltinModule for SamplerModule {
 // Granular synth (realtime micro-grain cloud with scan/freeze and stochastic randomization)
 // ---------------------------------------------------------------------------------------------
 
-const GRANULAR_MAX_GRAINS: usize = 96;
+const GRANULAR_MAX_GRAINS: usize = 192;
+/// Maximum simultaneous MIDI notes of the granular synth (oldest note stolen beyond).
+const GRANULAR_MAX_NOTES: usize = 8;
+/// Base MIDI note (C4) whose grains play the sample at its original pitch.
+const GRANULAR_ROOT_KEY: f32 = 60.0;
 /// Hard upper bound for one grain length (seconds) including size randomization.
 const GRANULAR_MAX_GRAIN_SECONDS: f32 = 1.0;
 
@@ -8746,6 +8778,28 @@ impl GranularGrain {
     };
 }
 
+/// One MIDI note of the granular synth. Held notes spawn grains at the density rate and with a
+/// pitch offset relative to C4; releasing a note stops spawning and the grains already running
+/// fade out through their Hann window (no click, no allocation).
+#[derive(Clone, Copy)]
+struct GranularNote {
+    active: bool,
+    key: u8,
+    velocity: f32,
+    age: u64,
+    spawn_accum: f32,
+}
+
+impl GranularNote {
+    const IDLE: Self = Self {
+        active: false,
+        key: 60,
+        velocity: 0.0,
+        age: 0,
+        spawn_accum: 0.0,
+    };
+}
+
 #[derive(Clone, Copy)]
 struct GranularRuntime {
     size_sec: f32,
@@ -8765,8 +8819,10 @@ struct GranularModule {
     sample: Arc<SampleBuffer>,
     sample_rate: f64,
     grains: [GranularGrain; GRANULAR_MAX_GRAINS],
+    notes: [GranularNote; GRANULAR_MAX_NOTES],
+    next_age: u64,
+    pitch_bend: f32,
     scan_offset: f32,
-    spawn_accum: f32,
     rng: u64,
     recorder: Arc<RecorderBuffer>,
 }
@@ -8780,8 +8836,10 @@ impl GranularModule {
             sample,
             sample_rate: 48_000.0,
             grains: [GranularGrain::SILENT; GRANULAR_MAX_GRAINS],
+            notes: [GranularNote::IDLE; GRANULAR_MAX_NOTES],
+            next_age: 1,
+            pitch_bend: 0.0,
             scan_offset: 0.0,
-            spawn_accum: 0.0,
             rng: 0x2545_F491_4F6C_DD1D,
             recorder,
         }
@@ -8795,8 +8853,82 @@ impl GranularModule {
         ((self.rng >> 40) as u32) as f32 / (1u32 << 24) as f32
     }
 
-    fn spawn_grain(&mut self, rt: &GranularRuntime, base_position: f32, frames: usize) {
+    fn note_on(&mut self, key: u8, velocity: f32) {
+        let velocity = if velocity.is_finite() {
+            velocity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if velocity <= 0.0 {
+            self.note_off(key);
+            return;
+        }
+        let slot = if let Some(index) = self
+            .notes
+            .iter()
+            .position(|note| note.active && note.key == key)
+        {
+            index
+        } else if let Some(index) = self.notes.iter().position(|note| !note.active) {
+            index
+        } else {
+            self.notes
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, note)| note.age)
+                .map(|(index, _)| index)
+                .unwrap_or(0)
+        };
+        self.notes[slot] = GranularNote {
+            active: true,
+            key,
+            velocity,
+            age: self.next_age,
+            // First grain is spawned immediately on the note-on sample.
+            spawn_accum: 1.0,
+        };
+        self.next_age = self.next_age.wrapping_add(1);
+    }
+
+    fn note_off(&mut self, key: u8) {
+        for note in &mut self.notes {
+            if note.active && note.key == key {
+                note.active = false;
+                note.spawn_accum = 0.0;
+            }
+        }
+    }
+
+    fn handle_event(&mut self, event: MidiEvent) {
+        match event {
+            MidiEvent::NoteOn {
+                key, velocity, ..
+            } if velocity > 0.0 => self.note_on(key, velocity),
+            MidiEvent::NoteOn { key, .. } | MidiEvent::NoteOff { key, .. } => self.note_off(key),
+            MidiEvent::PitchBend { value, .. } => {
+                self.pitch_bend =
+                    ((f32::from(value.min(16_383)) - 8192.0) / 8192.0).clamp(-1.0, 1.0);
+            }
+            MidiEvent::ControlChange {
+                controller: 120 | 123,
+                ..
+            } => self.all_notes_off(),
+            _ => {}
+        }
+    }
+
+    fn spawn_grain(
+        &mut self,
+        note_slot: usize,
+        rt: &GranularRuntime,
+        base_position: f32,
+        frames: usize,
+    ) {
         if frames == 0 {
+            return;
+        }
+        let note = self.notes[note_slot];
+        if !note.active {
             return;
         }
         let sample_rate = self.sample_rate as f32;
@@ -8811,14 +8943,25 @@ impl GranularModule {
         let center = base_position * frames_f
             + rt.rand_position * frames_f * 0.5 * (r_pos * 2.0 - 1.0);
         let direction = if rt.reverse { -1.0 } else { 1.0 };
-        let semis = rt.pitch_semis + rt.rand_pitch * (r_pitch * 2.0 - 1.0);
+        let note_semis = f32::from(note.key) - GRANULAR_ROOT_KEY;
+        let semis = note_semis
+            + rt.pitch_semis
+            + self.pitch_bend * 2.0
+            + rt.rand_pitch * (r_pitch * 2.0 - 1.0);
         let source_ratio = (self.sample.sample_rate() / self.sample_rate) as f32;
         let increment = direction * source_ratio * 2.0f32.powf(semis / 12.0);
         let position = (center - 0.5 * length * increment).rem_euclid(frames_f);
         let pan = (rt.pan + rt.rand_pan * (r_pan * 2.0 - 1.0)).clamp(-1.0, 1.0);
         let angle = (pan + 1.0) * std::f32::consts::FRAC_PI_4;
         let overlap = (rt.density_hz * rt.size_sec).max(1.0);
-        let amplitude = 0.8 * rt.level / overlap.sqrt();
+        let active_notes = self
+            .notes
+            .iter()
+            .filter(|note| note.active)
+            .count()
+            .max(1) as f32;
+        let velocity_gain = 0.3 + 0.7 * note.velocity;
+        let amplitude = 0.8 * rt.level * velocity_gain / (overlap * active_notes).sqrt();
         let slot = self
             .grains
             .iter()
@@ -8869,8 +9012,10 @@ impl BuiltinModule for GranularModule {
         validate_configure(sample_rate, max_block_size)?;
         self.sample_rate = sample_rate;
         self.grains = [GranularGrain::SILENT; GRANULAR_MAX_GRAINS];
+        self.notes = [GranularNote::IDLE; GRANULAR_MAX_NOTES];
+        self.next_age = 1;
+        self.pitch_bend = 0.0;
         self.scan_offset = 0.0;
-        self.spawn_accum = 0.0;
         self.recorder = configure_module_recorder(&self.control, sample_rate);
         self.control.set_phase(0.0);
         Ok(())
@@ -8925,17 +9070,11 @@ impl BuiltinModule for GranularModule {
         }
         let base_position = (position + self.scan_offset).rem_euclid(1.0);
         self.control.set_phase(base_position);
-        if self.sample.is_empty() {
-            for slot in left.iter_mut() {
-                *slot = 0.0;
-            }
-            if let Some(buffer) = right.as_deref_mut() {
-                for slot in buffer.iter_mut() {
-                    *slot = 0.0;
-                }
-            }
-            return true;
-        }
+        let events: &[MidiEvent] = context
+            .midi_in
+            .first()
+            .map(|buffer| buffer.as_slice())
+            .unwrap_or(&[]);
         let rt = GranularRuntime {
             size_sec,
             density_hz,
@@ -8950,31 +9089,51 @@ impl BuiltinModule for GranularModule {
         };
         let frames = self.sample.frames();
         let spawn_increment = density_hz / sample_rate_f32;
+        let mut event_index = 0usize;
         for index in 0..n {
-            self.spawn_accum += spawn_increment;
-            while self.spawn_accum >= 1.0 {
-                self.spawn_accum -= 1.0;
-                self.spawn_grain(&rt, base_position, frames);
+            while event_index < events.len() && events[event_index].offset() as usize <= index {
+                self.handle_event(events[event_index]);
+                event_index += 1;
+            }
+            // Every held MIDI note drives its own grain stream at the Density rate, pitched
+            // relative to C4 by its note number.
+            for note_slot in 0..GRANULAR_MAX_NOTES {
+                if !self.notes[note_slot].active {
+                    continue;
+                }
+                self.notes[note_slot].spawn_accum += spawn_increment;
+                let accum = self.notes[note_slot].spawn_accum;
+                if accum >= 1.0 {
+                    let spawns = (accum.floor() as usize).min(4);
+                    self.notes[note_slot].spawn_accum = accum - spawns as f32;
+                    if frames > 0 {
+                        for _ in 0..spawns {
+                            self.spawn_grain(note_slot, &rt, base_position, frames);
+                        }
+                    }
+                }
             }
             let mut out_left = 0.0f32;
             let mut out_right = 0.0f32;
-            for grain in &mut self.grains {
-                if !grain.active {
-                    continue;
+            if frames > 0 {
+                for grain in &mut self.grains {
+                    if !grain.active {
+                        continue;
+                    }
+                    if grain.progress >= grain.length {
+                        grain.active = false;
+                        continue;
+                    }
+                    let t = grain.progress / grain.length;
+                    let window = 0.5 * (1.0 - (std::f32::consts::TAU * t).cos());
+                    let l = self.sample.sample_wrapped(0, grain.position);
+                    let r = self.sample.sample_wrapped(1, grain.position);
+                    let amp = window * grain.amplitude;
+                    out_left += l * amp * grain.gain_left;
+                    out_right += r * amp * grain.gain_right;
+                    grain.progress += 1.0;
+                    grain.position += grain.increment;
                 }
-                if grain.progress >= grain.length {
-                    grain.active = false;
-                    continue;
-                }
-                let t = grain.progress / grain.length;
-                let window = 0.5 * (1.0 - (std::f32::consts::TAU * t).cos());
-                let l = self.sample.sample_wrapped(0, grain.position);
-                let r = self.sample.sample_wrapped(1, grain.position);
-                let amp = window * grain.amplitude;
-                out_left += l * amp * grain.gain_left;
-                out_right += r * amp * grain.gain_right;
-                grain.progress += 1.0;
-                grain.position += grain.increment;
             }
             left[index] = module_sanitize(out_left);
             if let Some(buffer) = right.as_deref_mut() {
@@ -8986,7 +9145,8 @@ impl BuiltinModule for GranularModule {
 
     fn all_notes_off(&mut self) {
         self.grains = [GranularGrain::SILENT; GRANULAR_MAX_GRAINS];
-        self.spawn_accum = 0.0;
+        self.notes = [GranularNote::IDLE; GRANULAR_MAX_NOTES];
+        self.pitch_bend = 0.0;
         self.scan_offset = 0.0;
     }
 }
@@ -11408,7 +11568,7 @@ mod tests {
         }
         assert_eq!(ModuleKind::Oscillator.ports().midi_inputs, 1);
         assert_eq!(ModuleKind::Sampler.ports().midi_inputs, 1);
-        assert_eq!(ModuleKind::Granular.ports().midi_inputs, 0);
+        assert_eq!(ModuleKind::Granular.ports().midi_inputs, 1);
         assert_eq!(ModuleKind::Oscillator.id(), "oscillator");
         assert_eq!(ModuleKind::Sampler.id(), "sampler");
         assert_eq!(ModuleKind::Granular.id(), "granular");
@@ -11450,6 +11610,11 @@ mod tests {
         }
         assert!(peak_of(&left_all) > 0.1, "oscillator must produce audio");
         assert!(zero_crossings(&left_all) > 50);
+        assert!(
+            (control.display_rate() - 440.0).abs() < 5.0,
+            "oscillator must report its frequency for the UI animation: {}",
+            control.display_rate()
+        );
         // Four waveforms are all non-silent and differ from each other.
         let mut waveforms = Vec::new();
         for waveform in 0..4usize {
@@ -11751,14 +11916,42 @@ mod tests {
         let mut params = state.params.clone();
         params[1] = 0.9; // short grains
         params[2] = 0.9; // dense cloud
+        let note_on = |key: u8, velocity: f32| {
+            vec![vec![MidiEvent::NoteOn {
+                offset: 0,
+                channel: 0,
+                key,
+                velocity,
+                note_id: None,
+            }]]
+        };
+        let note_off = |key: u8| {
+            vec![vec![MidiEvent::NoteOff {
+                offset: 0,
+                channel: 0,
+                key,
+                velocity: 0.0,
+                note_id: None,
+            }]]
+        };
+
+        // A granular synth only sounds when a MIDI note is held.
+        let (silent, _) = stereo_block(&mut *module, &params, &[], 256);
+        assert!(peak_of(&silent) < 1e-6, "granular synth must be silent without MIDI");
+
         let mut peak = 0.0f32;
-        for _ in 0..12 {
-            let (left, right) = stereo_block(&mut *module, &params, &[], 256);
+        for block in 0..12 {
+            let midi = if block == 0 {
+                note_on(60, 0.9)
+            } else {
+                Vec::new()
+            };
+            let (left, right) = stereo_block(&mut *module, &params, &midi, 256);
             assert!(left.iter().all(|value| value.is_finite()));
             assert!(right.iter().all(|value| value.is_finite()));
             peak = peak.max(peak_of(&left)).max(peak_of(&right));
         }
-        assert!(peak > 0.01, "granular cloud must produce audio");
+        assert!(peak > 0.01, "MIDI note must start the granular cloud");
 
         // Freeze stops the scan: the displayed position stays put across blocks.
         let mut frozen = params.clone();
@@ -11794,12 +11987,61 @@ mod tests {
         }
         assert!(random_peak > 0.01, "randomized reverse grains must sound");
 
-        // Empty sample: silence, no panic.
+        // Polyphonic chords: every held note keeps its own grain stream and the cloud keeps
+        // sounding when only one of the notes is released.
+        for &key in &[64u8, 67] {
+            let _ = stereo_block(&mut *module, &params, &note_on(key, 0.8), 256);
+        }
+        let _ = stereo_block(&mut *module, &params, &note_off(60), 256);
+        let mut chord_peak = 0.0f32;
+        for _ in 0..12 {
+            let (left, right) = stereo_block(&mut *module, &params, &[], 256);
+            assert!(left.iter().chain(right.iter()).all(|value| value.is_finite()));
+            chord_peak = chord_peak.max(peak_of(&left)).max(peak_of(&right));
+        }
+        assert!(chord_peak > 0.005, "held chord notes must keep playing: {chord_peak}");
+
+        // Releasing every note stops grain spawning; the last grains fade out naturally.
+        let _ = stereo_block(&mut *module, &params, &note_off(64), 256);
+        let _ = stereo_block(&mut *module, &params, &note_off(67), 256);
+        let mut last = vec![0.0f32; 256];
+        for _ in 0..120 {
+            let (left, _) = stereo_block(&mut *module, &params, &[], 256);
+            last = left;
+        }
+        assert!(
+            peak_of(&last) < 1e-4,
+            "releasing all notes must let the granular tail fade out (peak {})",
+            peak_of(&last)
+        );
+
+        // Velocity scales the grain amplitude (soft note versus full-velocity note).
+        let render_velocity = |velocity: f32| -> f32 {
+            let control = Arc::new(ModuleControl::new(&state));
+            let mut granular = create_builtin_module(ModuleKind::Granular, control);
+            granular.configure(48_000.0, 256).expect("configure");
+            let mut peak = 0.0f32;
+            for block in 0..10 {
+                let midi = if block == 0 {
+                    note_on(60, velocity)
+                } else {
+                    Vec::new()
+                };
+                let (left, _) = stereo_block(&mut *granular, &params, &midi, 256);
+                peak = peak.max(peak_of(&left));
+            }
+            peak
+        };
+        let soft = render_velocity(0.2);
+        let loud = render_velocity(1.0);
+        assert!(loud > 0.01 && soft > 0.0 && soft < loud * 0.75, "soft {soft} loud {loud}");
+
+        // Empty sample: silence even with a held note, no panic.
         let empty_state = ModuleState::default_for(ModuleKind::Granular);
         let empty_control = Arc::new(ModuleControl::new(&empty_state));
         let mut empty = create_builtin_module(ModuleKind::Granular, empty_control);
         empty.configure(48_000.0, 256).expect("configure");
-        let (left, _) = stereo_block(&mut *empty, &empty_state.params, &[], 256);
+        let (left, _) = stereo_block(&mut *empty, &empty_state.params, &note_on(60, 1.0), 256);
         assert!(peak_of(&left) < 1e-6);
         let _ = std::fs::remove_file(path);
     }

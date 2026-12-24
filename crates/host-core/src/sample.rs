@@ -275,7 +275,103 @@ pub fn load_wav_file(path: &Path) -> Result<SampleBuffer, String> {
     load_wav_bytes(&bytes, &name)
 }
 
-/// Loads a sample file by path; supports `.wav` (case-insensitive extension).
+/// Decodes MP3, FLAC, Ogg Vorbis, AIFF and WAV files with Symphonia (loader/UI thread only).
+fn decode_with_symphonia(path: &Path, name: &str) -> Result<SampleBuffer, String> {
+    use symphonia::core::codecs::audio::AudioDecoderOptions;
+    use symphonia::core::errors::Error as SymphoniaError;
+    use symphonia::core::formats::probe::Hint;
+    use symphonia::core::formats::{FormatOptions, TrackType};
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::MetadataOptions;
+
+    let file = std::fs::File::open(path)
+        .map_err(|err| format!("could not read '{}': {err}", path.display()))?;
+    let stream = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(extension) = path.extension().and_then(|extension| extension.to_str()) {
+        hint.with_extension(&extension.to_ascii_lowercase());
+    }
+    let mut format = symphonia::default::get_probe()
+        .probe(
+            &hint,
+            stream,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+        .map_err(|err| format!("could not decode '{}': {err}", path.display()))?;
+    let track = format
+        .default_track(TrackType::Audio)
+        .ok_or_else(|| format!("no audio track in '{}'", path.display()))?;
+    let track_id = track.id;
+    let params = track
+        .codec_params
+        .as_ref()
+        .and_then(|params| params.audio())
+        .cloned()
+        .ok_or_else(|| format!("unsupported audio codec in '{}'", path.display()))?;
+    let mut decoder = symphonia::default::get_codecs()
+        .make_audio_decoder(&params, &AudioDecoderOptions::default())
+        .map_err(|err| format!("unsupported audio codec in '{}': {err}", path.display()))?;
+    let mut left: Vec<f32> = Vec::new();
+    let mut right: Vec<f32> = Vec::new();
+    let mut interleaved: Vec<f32> = Vec::new();
+    let mut sample_rate = 0u32;
+    loop {
+        let packet = match format.next_packet() {
+            Ok(Some(packet)) => packet,
+            Ok(None) => break,
+            Err(SymphoniaError::ResetRequired) => break,
+            Err(SymphoniaError::IoError(err))
+                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break
+            }
+            Err(err) => return Err(format!("could not decode '{}': {err}", path.display())),
+        };
+        if packet.track_id != track_id {
+            continue;
+        }
+        let decoded = match decoder.decode(&packet) {
+            Ok(decoded) => decoded,
+            Err(SymphoniaError::DecodeError(_)) | Err(SymphoniaError::ResetRequired) => continue,
+            Err(err) => return Err(format!("could not decode '{}': {err}", path.display())),
+        };
+        let spec = decoded.spec();
+        let channels = spec.channels().count();
+        if channels == 0 {
+            continue;
+        }
+        sample_rate = spec.rate();
+        interleaved.resize(decoded.samples_interleaved(), 0.0);
+        decoded.copy_to_slice_interleaved(&mut interleaved);
+        let frames = interleaved.len() / channels;
+        for frame in 0..frames {
+            if left.len() >= MAX_SAMPLE_FRAMES {
+                break;
+            }
+            let base = frame * channels;
+            let l = interleaved[base];
+            let r = if channels >= 2 { interleaved[base + 1] } else { l };
+            left.push(l);
+            right.push(r);
+        }
+        if left.len() >= MAX_SAMPLE_FRAMES {
+            break;
+        }
+    }
+    if left.is_empty() {
+        return Err(format!("no decodable audio frames in '{}'", path.display()));
+    }
+    Ok(SampleBuffer::from_stereo(
+        left,
+        right,
+        f64::from(sample_rate.max(1)),
+        name,
+    ))
+}
+
+/// Loads a sample file by path; supports WAV, MP3, FLAC, Ogg Vorbis and AIFF (case-insensitive
+/// extension).
 pub fn load_sample_file(path: &Path) -> Result<SampleBuffer, String> {
     let extension = path
         .extension()
@@ -283,7 +379,16 @@ pub fn load_sample_file(path: &Path) -> Result<SampleBuffer, String> {
         .unwrap_or_default();
     match extension.as_str() {
         "wav" | "wave" => load_wav_file(path),
-        other => Err(format!("unsupported sample format '.{other}' (use WAV)")),
+        "mp3" | "flac" | "ogg" | "oga" | "aiff" | "aif" | "aifc" => {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            decode_with_symphonia(path, &name)
+        }
+        other => Err(format!(
+            "unsupported sample format '.{other}' (supported: WAV, MP3, FLAC, OGG, AIFF)"
+        )),
     }
 }
 
@@ -496,6 +601,52 @@ mod tests {
         assert!((decoded.right()[0] + 0.5).abs() < 1e-5);
         assert!((decoded.left()[1] - 0.25).abs() < 1e-5);
         assert!((decoded.right()[1] + 0.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn mp3_flac_ogg_and_aiff_files_decode_like_wav() {
+        let dir = std::env::temp_dir()
+            .join("AllTogetherPluginTests")
+            .join(format!("sample-formats-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let fixtures: [(&str, &[u8]); 4] = [
+            ("tone.mp3", include_bytes!("../tests/fixtures/tone.mp3")),
+            ("tone.flac", include_bytes!("../tests/fixtures/tone.flac")),
+            ("tone.ogg", include_bytes!("../tests/fixtures/tone.ogg")),
+            ("tone.aiff", include_bytes!("../tests/fixtures/tone.aiff")),
+        ];
+        for (file_name, bytes) in fixtures {
+            let path = dir.join(file_name);
+            std::fs::write(&path, bytes).expect("write fixture");
+            let sample = load_sample_file(&path)
+                .unwrap_or_else(|err| panic!("{file_name} should decode: {err}"));
+            assert_eq!(
+                sample.source_name(),
+                file_name,
+                "{file_name}: source name should be the file name"
+            );
+            assert!(
+                (sample.sample_rate() - 44_100.0).abs() < 1.0,
+                "{file_name}: sample rate {}",
+                sample.sample_rate()
+            );
+            assert!(
+                sample.frames() >= 4_000,
+                "{file_name}: expected about 0.25 s, got {} frames",
+                sample.frames()
+            );
+            let peak = sample
+                .left()
+                .iter()
+                .chain(sample.right().iter())
+                .fold(0.0f32, |peak, value| peak.max(value.abs()));
+            assert!(peak > 0.2, "{file_name}: decoded audio should not be silent ({peak})");
+            assert!(
+                sample.left().iter().zip(sample.right().iter()).any(|(l, r)| (l - r).abs() > 1e-4),
+                "{file_name}: stereo channels should be preserved"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

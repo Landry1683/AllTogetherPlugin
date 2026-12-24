@@ -456,10 +456,18 @@ fn open_sample_file_dialog(dialog: &Arc<Mutex<DialogState>>) {
         .spawn(move || {
             let picked = rfd::FileDialog::new()
                 .set_title(tr(
-                    "Choose an audio file (.wav)",
-                    "Choisir un fichier audio (.wav)",
+                    "Choose an audio file",
+                    "Choisir un fichier audio",
                 ))
+                .add_filter(
+                    tr("Audio files (WAV, MP3, FLAC, OGG, AIFF)", "Fichiers audio (WAV, MP3, FLAC, OGG, AIFF)"),
+                    &["wav", "wave", "mp3", "flac", "ogg", "oga", "aiff", "aif", "aifc"],
+                )
                 .add_filter(tr("WAV audio", "Audio WAV"), &["wav", "wave"])
+                .add_filter("MP3", &["mp3"])
+                .add_filter("FLAC", &["flac"])
+                .add_filter("Ogg Vorbis", &["ogg", "oga"])
+                .add_filter("AIFF", &["aiff", "aif", "aifc"])
                 .pick_file();
             let mut dialog = lock_dialog(&dialog_state);
             dialog.open = false;
@@ -1226,6 +1234,77 @@ struct CanvasState {
     menu_fresh: bool,
     meter_levels: HashMap<(NodeId, usize), f32>,
     last_frame: Option<Instant>,
+    /// Smooth oscillator display phases (UI-time extrapolated between audio blocks).
+    oscillator_animations: HashMap<NodeId, OscillatorAnimation>,
+}
+
+/// UI-side phase follower of one Oscillator card: it advances the phase marker at the reported
+/// oscillator frequency every frame and gently locks to the audio-thread phase, avoiding the
+/// block-rate stepping of the raw atomic phase.
+#[derive(Clone, Copy)]
+struct OscillatorAnimation {
+    display_phase: f32,
+    last_raw: f32,
+    raw_seen_time: f64,
+    last_time: f64,
+    initialized: bool,
+}
+
+/// Wraps a phase difference into `-0.5..=0.5` cycles.
+fn shortest_phase_delta(delta: f32) -> f32 {
+    delta - delta.round()
+}
+
+/// Returns the smoothly extrapolated phase (`0..1`) of an Oscillator card at UI time `now`.
+fn oscillator_display_phase(
+    canvas: &mut CanvasState,
+    node_id: NodeId,
+    control: &ModuleControl,
+    now: f64,
+) -> f32 {
+    let raw = control.phase().clamp(0.0, 1.0);
+    let rate_hz = control.display_rate().clamp(0.0, 20_000.0);
+    let entry = canvas
+        .oscillator_animations
+        .entry(node_id)
+        .or_insert(OscillatorAnimation {
+            display_phase: raw,
+            last_raw: raw,
+            raw_seen_time: now,
+            last_time: now,
+            initialized: false,
+        });
+    if !entry.initialized || !now.is_finite() || now < entry.last_time {
+        entry.display_phase = raw;
+        entry.last_raw = raw;
+        entry.raw_seen_time = now;
+        entry.last_time = now;
+        entry.initialized = now.is_finite();
+        return raw;
+    }
+    if (raw - entry.last_raw).abs() > 1e-7 {
+        entry.last_raw = raw;
+        entry.raw_seen_time = now;
+    }
+    let dt = (now - entry.last_time).clamp(0.0, 0.1);
+    entry.last_time = now;
+    if dt <= 0.0 {
+        return entry.display_phase;
+    }
+    if now - entry.raw_seen_time > 0.25 {
+        // The audio engine is not running: glide to the last reported phase and hold it.
+        let error = shortest_phase_delta(raw - entry.display_phase);
+        entry.display_phase = (entry.display_phase + error * 0.15).rem_euclid(1.0);
+        return entry.display_phase;
+    }
+    let mut phase = entry.display_phase + rate_hz * dt as f32;
+    phase -= phase.floor();
+    // Gentle phase-locked correction toward the audio-thread phase (never a visible jump).
+    let error = shortest_phase_delta(raw - phase);
+    phase += error * (dt as f32 * 8.0).min(0.25);
+    phase -= phase.floor();
+    entry.display_phase = phase;
+    phase
 }
 
 impl Default for CanvasState {
@@ -1249,6 +1328,7 @@ impl Default for CanvasState {
             menu_fresh: false,
             meter_levels: HashMap::new(),
             last_frame: None,
+            oscillator_animations: HashMap::new(),
         }
     }
 }
@@ -1653,9 +1733,9 @@ fn node_size_for(node: &NodeStatus, outputs_hidden: bool, collapsed: bool) -> Ve
     }
 }
 
-/// Whether the graph still has an expanded animated modulator module (LFO, envelope, step
-/// sequencer or audio sidechain). Collapsed modules hide their animation and must not keep the
-/// editor at 60 fps.
+/// Whether the graph still has an expanded animated module (modulators and the Oscillator /
+/// Sampler / Granular generator displays). Collapsed modules hide their animation and must not
+/// keep the editor at 60 fps.
 fn has_visible_animated_module(graph: &GraphInfo, collapsed: &HashSet<NodeId>) -> bool {
     graph.nodes.iter().any(|node| {
         node.kind == NodeKind::Module
@@ -1667,6 +1747,9 @@ fn has_visible_animated_module(graph: &GraphInfo, collapsed: &HashSet<NodeId>) -
                         | ModuleKind::Envelope
                         | ModuleKind::StepSequencer
                         | ModuleKind::AudioSidechain
+                        | ModuleKind::Oscillator
+                        | ModuleKind::Sampler
+                        | ModuleKind::Granular
                 )
             )
     })
@@ -4780,6 +4863,7 @@ fn paint_module_display(
     accent: Color32,
     sample_rate: f32,
     sequencer_page: usize,
+    oscillator_phase: Option<f32>,
 ) {
     let display = rect_to_screen(origin, view, display_canvas);
     if display.width() <= 4.0 || display.height() <= 4.0 {
@@ -5525,7 +5609,10 @@ fn paint_module_display(
                 line,
                 Stroke::new((1.7 * zoom).clamp(1.0, 2.6), accent),
             ));
-            let marker_x = left + (right - left) * control.phase().clamp(0.0, 1.0);
+            let marker_phase = oscillator_phase
+                .unwrap_or_else(|| control.phase())
+                .clamp(0.0, 1.0);
+            let marker_x = left + (right - left) * marker_phase;
             let highlight = brighten_color(accent, 46);
             clipped.line_segment(
                 [pos2(marker_x, display.min.y + 4.0), pos2(marker_x, display.max.y - 4.0)],
@@ -5755,8 +5842,8 @@ fn draw_sample_module_buttons(
                 open_sample_file_dialog(&state.sample_dialog);
             }
             let _ = response.on_hover_text(tr(
-                "Load a WAV audio file (16/24/32-bit PCM or 32/64-bit float)",
-                "Charger un fichier audio WAV (PCM 16/24/32 bits ou flottant 32/64 bits)",
+                "Load an audio file: WAV (PCM 8/16/24/32-bit, float 32/64-bit), MP3, FLAC, OGG Vorbis or AIFF",
+                "Charger un fichier audio : WAV (PCM 8/16/24/32 bits, flottant 32/64 bits), MP3, FLAC, OGG Vorbis ou AIFF",
             ));
         }
     }
@@ -5854,6 +5941,7 @@ fn paint_node(
     pointer_screen: Option<Pos2>,
     sample_rate: f32,
     sequencer_page: usize,
+    oscillator_phase: Option<f32>,
 ) {
     let rect = rect_to_screen(origin, view, layout.rect);
     if !rect.intersects(painter.clip_rect()) {
@@ -6319,6 +6407,7 @@ fn paint_node(
                     accent,
                     sample_rate,
                     sequencer_page,
+                    oscillator_phase,
                 );
             }
             let label_painter = painter.with_clip_rect(content);
@@ -12984,6 +13073,7 @@ fn draw_canvas_inner(
 
     // Grid, nodes, then cables on top of the node cards so connections stay visible.
     paint_grid(&painter, canvas_rect, origin, view);
+    let ui_time = ui.input(|input| input.time);
     for layout in &layouts {
         let Some(node) = graph.nodes.iter().find(|node| node.id == layout.id) else {
             continue;
@@ -12998,6 +13088,13 @@ fn draw_canvas_inner(
             .get(&layout.id)
             .copied()
             .unwrap_or(0);
+        let oscillator_phase = if node.module_kind == Some(ModuleKind::Oscillator) {
+            node.module.as_ref().map(|control| {
+                oscillator_display_phase(&mut state.canvas, node.id, control, ui_time)
+            })
+        } else {
+            None
+        };
         paint_node(
             &painter,
             origin,
@@ -13013,6 +13110,7 @@ fn draw_canvas_inner(
             pointer_over_canvas,
             graph.sample_rate as f32,
             sequencer_page,
+            oscillator_phase,
         );
     }
 
@@ -30795,6 +30893,47 @@ mod tests {
         assert!(collapsed, "collapsed Basic folder must hide its entries");
         slot.deactivate();
         drop(slot);
+    }
+
+    #[test]
+    fn oscillator_display_phase_extrapolates_smoothly_between_audio_blocks() {
+        let state = host_core::modules::ModuleState::default_for(ModuleKind::Oscillator);
+        let control = Arc::new(ModuleControl::new(&state));
+        control.set_phase(0.0);
+        control.set_display_rate(440.0);
+        let mut canvas = CanvasState::default();
+        let node = 42;
+        let first = oscillator_display_phase(&mut canvas, node, &control, 1.0);
+        assert!((first - 0.0).abs() < 1e-6);
+        // 60 fps frames, while the audio thread reports its block phase every 10 ms at 440 Hz.
+        // Each frame advances by a constant fractional step (440 / 60 = 7.333 cycles -> 0.333),
+        // instead of the irregular stepping of the raw block-rate phase.
+        let mut previous = first;
+        let mut time = 1.0f64;
+        let expected_step = shortest_phase_delta(440.0 / 60.0);
+        for frame in 1..=20 {
+            time += 1.0 / 60.0;
+            let audio_time = time - 1.0;
+            control.set_phase((440.0 * audio_time as f32).rem_euclid(1.0));
+            let phase = oscillator_display_phase(&mut canvas, node, &control, time);
+            assert!((0.0..1.0).contains(&phase));
+            let delta = shortest_phase_delta(phase - previous);
+            assert!(
+                (delta - expected_step).abs() < 0.05,
+                "frame {frame}: step {delta} should stay close to {expected_step}"
+            );
+            previous = phase;
+        }
+        // When the audio thread stops updating, the marker glides to the last reported phase.
+        let last_raw = control.phase();
+        let mut held = previous;
+        for step in 0..40 {
+            held = oscillator_display_phase(&mut canvas, node, &control, time + 0.1 * step as f64);
+        }
+        assert!(
+            shortest_phase_delta(held - last_raw).abs() < 0.05,
+            "stopped audio should settle the marker on the last reported phase"
+        );
     }
 
     #[test]

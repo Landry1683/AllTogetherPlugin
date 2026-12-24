@@ -12427,4 +12427,220 @@ mod tests {
         drop(slot);
         drop(slot2);
     }
+
+    #[test]
+    fn sampler_plays_loaded_wav_from_daw_midi_without_explicit_midi_cable() {
+        let dir = std::env::temp_dir()
+            .join("AllTogetherPluginTests")
+            .join(format!("slot-sampler-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let sample_path = dir.join("tone.wav");
+        let frames = 4_800usize;
+        let left: Vec<f32> = (0..frames)
+            .map(|index| (std::f32::consts::TAU * 440.0 * index as f32 / 48_000.0).sin() * 0.6)
+            .collect();
+        let right = left.clone();
+        let buffer = host_core::sample::SampleBuffer::from_stereo(left, right, 48_000.0, "tone");
+        host_core::sample::write_wav_file(&sample_path, &buffer).expect("write sample");
+        let key = sample_path.to_string_lossy().into_owned();
+
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), noop_edit());
+        slot.activate(48_000.0, 64);
+        let _ = wait_graph(&slot, "default graph", |graph| graph.nodes.len() == 2);
+        slot.shared()
+            .request_add_module_at(ModuleKind::Sampler, Some((320.0, 120.0)));
+        let graph = wait_graph(&slot, "sampler added", |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.module_kind == Some(ModuleKind::Sampler))
+        });
+        let sampler = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Sampler))
+            .expect("sampler node")
+            .clone();
+        let control = sampler.module.clone().expect("sampler control");
+        let mut state = control.state();
+        state.sample = key.clone();
+        slot.shared().request_set_module_state(sampler.id, state);
+        let graph = wait_graph(&slot, "sampler sample loaded", |graph| {
+            graph.nodes.iter().any(|node| {
+                node.id == sampler.id
+                    && node
+                        .module
+                        .as_ref()
+                        .is_some_and(|control| control.sample_path() == key)
+                    && node
+                        .module
+                        .as_ref()
+                        .is_some_and(|control| {
+                            control.loaded_sample().is_some_and(|sample| !sample.is_empty())
+                        })
+            })
+        });
+        assert!(
+            control
+                .loaded_sample()
+                .is_some_and(|sample| sample.frames() == frames),
+            "sample preview should be loaded after the state update"
+        );
+        let _ = graph;
+        slot.shared().request_disconnect(
+            PortRef {
+                node: INPUT_NODE_ID,
+                port: 0,
+            },
+            PortRef {
+                node: OUTPUT_NODE_ID,
+                port: 0,
+            },
+            PortType::Audio,
+        );
+        slot.shared().request_connect(
+            PortRef {
+                node: sampler.id,
+                port: 0,
+            },
+            PortRef {
+                node: OUTPUT_NODE_ID,
+                port: 0,
+            },
+            PortType::Audio,
+        );
+        let _ = wait_graph(&slot, "sampler audio wired", |graph| {
+            graph.connections.len() == 1
+                && graph.connections.iter().any(|connection| {
+                    connection.kind == PortType::Audio && connection.from.node == sampler.id
+                })
+        });
+        let host_values = host_values_from(&host);
+        slot.clear_midi_input();
+        slot.push_midi_input(MidiEvent::NoteOn {
+            offset: 0,
+            channel: 0,
+            key: 60,
+            velocity: 0.9,
+            note_id: None,
+        });
+        let mut peak = 0.0f32;
+        for _ in 0..12 {
+            peak = peak.max(process_peak(&mut slot, 64, 0.0, &host_values));
+        }
+        assert!(
+            peak > 0.005,
+            "Sampler should play the loaded WAV from DAW MIDI without a MIDI cable: {peak}"
+        );
+        slot.deactivate();
+        drop(slot);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn granular_synth_plays_from_daw_midi_without_explicit_midi_cable() {
+        let dir = std::env::temp_dir()
+            .join("AllTogetherPluginTests")
+            .join(format!("slot-granular-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let sample_path = dir.join("grains.wav");
+        let frames = 24_000usize;
+        let left: Vec<f32> = (0..frames)
+            .map(|index| (std::f32::consts::TAU * 220.0 * index as f32 / 48_000.0).sin() * 0.6)
+            .collect();
+        let right = left.clone();
+        let buffer = host_core::sample::SampleBuffer::from_stereo(left, right, 48_000.0, "grains");
+        host_core::sample::write_wav_file(&sample_path, &buffer).expect("write sample");
+        let key = sample_path.to_string_lossy().into_owned();
+
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), noop_edit());
+        slot.activate(48_000.0, 64);
+        let _ = wait_graph(&slot, "default graph", |graph| graph.nodes.len() == 2);
+        slot.shared()
+            .request_add_module_at(ModuleKind::Granular, Some((320.0, 120.0)));
+        let graph = wait_graph(&slot, "granular added", |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.module_kind == Some(ModuleKind::Granular))
+        });
+        let granular = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Granular))
+            .expect("granular node")
+            .clone();
+        let control = granular.module.clone().expect("granular control");
+        let mut state = control.state();
+        state.sample = key.clone();
+        slot.shared().request_set_module_state(granular.id, state);
+        let _ = wait_graph(&slot, "granular sample loaded", |graph| {
+            graph.nodes.iter().any(|node| {
+                node.id == granular.id
+                    && node
+                        .module
+                        .as_ref()
+                        .is_some_and(|control| control.sample_path() == key)
+                    && node.module.as_ref().is_some_and(|control| {
+                        control.loaded_sample().is_some_and(|sample| !sample.is_empty())
+                    })
+            })
+        });
+        slot.shared().request_disconnect(
+            PortRef {
+                node: INPUT_NODE_ID,
+                port: 0,
+            },
+            PortRef {
+                node: OUTPUT_NODE_ID,
+                port: 0,
+            },
+            PortType::Audio,
+        );
+        slot.shared().request_connect(
+            PortRef {
+                node: granular.id,
+                port: 0,
+            },
+            PortRef {
+                node: OUTPUT_NODE_ID,
+                port: 0,
+            },
+            PortType::Audio,
+        );
+        let _ = wait_graph(&slot, "granular audio wired", |graph| {
+            graph.connections.len() == 1
+                && graph.connections.iter().any(|connection| {
+                    connection.kind == PortType::Audio && connection.from.node == granular.id
+                })
+        });
+        let host_values = host_values_from(&host);
+        // No MIDI note: the granular synth is silent.
+        let silent = process_peak(&mut slot, 64, 0.0, &host_values);
+        assert!(silent < 1e-5, "granular synth should be silent without MIDI: {silent}");
+        // DAW MIDI note (no explicit MIDI cable): grains are spawned and sound.
+        slot.clear_midi_input();
+        slot.push_midi_input(MidiEvent::NoteOn {
+            offset: 0,
+            channel: 0,
+            key: 64,
+            velocity: 0.9,
+            note_id: None,
+        });
+        let mut peak = 0.0f32;
+        for _ in 0..16 {
+            peak = peak.max(process_peak(&mut slot, 64, 0.0, &host_values));
+        }
+        assert!(
+            peak > 0.005,
+            "Granular should play grains from DAW MIDI without a MIDI cable: {peak}"
+        );
+        slot.deactivate();
+        drop(slot);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
