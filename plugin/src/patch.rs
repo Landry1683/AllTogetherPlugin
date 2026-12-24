@@ -50,7 +50,9 @@ use crate::slot::{HostParamState, LoaderCommand, SlotShared, EXPOSED_PARAMETER_C
 /// older Sampler patches migrate their saved Loop mode to the new 3-entry enum.
 /// Version 15 simplifies the Sampler glide-mode enum to two entries (`Glide Off`, `Glide On`);
 /// older 3-entry values (`On notes` / `Overlap`) migrate to `Glide On`.
-pub const PATCH_FORMAT_VERSION: u32 = 15;
+/// Version 16 updates the Granular module: 17 parameters with Root note, Loop start/end,
+/// Phase align, Warm start and Grain sync; legacy 13-parameter patches are migrated.
+pub const PATCH_FORMAT_VERSION: u32 = 16;
 
 /// Complete saved patch: title, nodes, connections, macros and internal bookkeeping.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

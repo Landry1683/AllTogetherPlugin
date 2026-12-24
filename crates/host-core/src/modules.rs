@@ -289,8 +289,8 @@ impl ModuleKind {
                 "Sampler stéréo : jusqu'à 8 échantillons (unique, round robin, aléatoire), zones de lecture/boucle, glide mono, one-shot ou boucle (avant, inversé, ping-pong), pitch, finetune, varispeed et timestretch Signalsmith Stretch",
             ),
             ModuleKind::Granular => tr(
-                "Real-time granular synth: grain size, density, scan with freeze, pitch, reverse and stochastic randomization",
-                "Synthèse granulaire en temps réel : taille de grain, densité, balayage avec freeze, hauteur, lecture inversée et randomisation stochastique",
+                "Real-time granular synth: position, scan speed, grain size/rate, scatter, reverse chance, pitch, pan, level, root note, loop region, phase align, warm start and grain sync",
+                "Synthèse granulaire en temps réel : position, vitesse de balayage, taille/fréquence des grains, dispersion, chance inverse, hauteur, pan, niveau, note racine, boucle, alignement de phase, warm start et synchronisation des grains",
             ),
         }
     }
@@ -458,6 +458,8 @@ pub enum ModuleParamFormat {
     Multiplier,
     /// Whole number without unit suffix (counts, steps, fixed velocity 0..127).
     Integer,
+    /// Plain decimal with two fraction digits and no unit suffix (`30.00`).
+    Decimal,
     /// Stereo balance centered at `0` (`C`, `L 50`, `R 50`).
     Balance,
     /// Tuning offset in cents (`+12 ct`).
@@ -603,6 +605,7 @@ impl ModuleParamDescriptor {
             ModuleParamFormat::Cents => format!("{plain:+.0} ct"),
             ModuleParamFormat::ScanRate => format!("{plain:+.2}x/s"),
             ModuleParamFormat::Integer => format!("{plain:.0}"),
+            ModuleParamFormat::Decimal => format!("{plain:.2}"),
             ModuleParamFormat::Balance => {
                 if plain.abs() < 0.005 {
                     "C".to_string()
@@ -2994,36 +2997,41 @@ const SAMPLER_PARAMS: [ModuleParamDescriptor; 24] = [
     },
 ];
 
-const GRANULAR_PARAMS: [ModuleParamDescriptor; 13] = [
+const GRANULAR_SYNC_LABELS: EnumLabels = EnumLabels {
+    en: &["Free", "1/1", "1/2", "1/4", "1/8", "1/16", "1/32", "1/8T", "1/16T"],
+    fr: &["Libre", "1/1", "1/2", "1/4", "1/8", "1/16", "1/32", "1/8T", "1/16T"],
+};
+
+const GRANULAR_PARAMS: [ModuleParamDescriptor; 17] = [
     ModuleParamDescriptor {
         id: 1,
         key: "grain_size",
         title_en: "Grain size",
         title_fr: "Taille de grain",
-        short_title_en: "Size",
-        short_title_fr: "Taille",
-        units: "s",
-        default_normalized: 0.602,
+        short_title_en: "Grain size",
+        short_title_fr: "Taille grain",
+        units: "ms",
+        default_normalized: 0.627_636_25,
         step_count: 0,
-        min_plain: 0.005,
-        max_plain: 0.5,
+        min_plain: 5.0,
+        max_plain: 500.0,
         scale: ModuleParamScale::Logarithmic,
-        format: ModuleParamFormat::Seconds,
+        format: ModuleParamFormat::Decimal,
     },
     ModuleParamDescriptor {
         id: 2,
-        key: "density",
-        title_en: "Density",
-        title_fr: "Densité",
-        short_title_en: "Density",
-        short_title_fr: "Densité",
+        key: "grain_rate",
+        title_en: "Grain rate",
+        title_fr: "Fréquence des grains",
+        short_title_en: "Grain rate",
+        short_title_fr: "Fréq. grains",
         units: "Hz",
-        default_normalized: 0.7705,
+        default_normalized: 0.939_909_65,
         step_count: 0,
         min_plain: 0.5,
         max_plain: 60.0,
         scale: ModuleParamScale::Logarithmic,
-        format: ModuleParamFormat::Hertz,
+        format: ModuleParamFormat::Decimal,
     },
     ModuleParamDescriptor {
         id: 3,
@@ -3033,35 +3041,35 @@ const GRANULAR_PARAMS: [ModuleParamDescriptor; 13] = [
         short_title_en: "Position",
         short_title_fr: "Position",
         units: "%",
-        default_normalized: 0.0,
+        default_normalized: 0.3,
         step_count: 0,
         min_plain: 0.0,
-        max_plain: 1.0,
+        max_plain: 100.0,
         scale: ModuleParamScale::Linear,
-        format: ModuleParamFormat::Percent,
+        format: ModuleParamFormat::Decimal,
     },
     ModuleParamDescriptor {
         id: 4,
         key: "scan_speed",
         title_en: "Scan speed",
         title_fr: "Vitesse de balayage",
-        short_title_en: "Scan",
-        short_title_fr: "Balayage",
+        short_title_en: "Scan speed",
+        short_title_fr: "Vitesse scan",
         units: "x/s",
         default_normalized: 0.5,
         step_count: 0,
         min_plain: -4.0,
         max_plain: 4.0,
         scale: ModuleParamScale::Linear,
-        format: ModuleParamFormat::ScanRate,
+        format: ModuleParamFormat::Decimal,
     },
     ModuleParamDescriptor {
         id: 5,
-        key: "freeze",
-        title_en: "Freeze",
-        title_fr: "Freeze",
-        short_title_en: "Freeze",
-        short_title_fr: "Freeze",
+        key: "phase_align",
+        title_en: "Phase align",
+        title_fr: "Alignement de phase",
+        short_title_en: "Phase align",
+        short_title_fr: "Phase align",
         units: "",
         default_normalized: 0.0,
         step_count: 1,
@@ -3083,15 +3091,45 @@ const GRANULAR_PARAMS: [ModuleParamDescriptor; 13] = [
         min_plain: -24.0,
         max_plain: 24.0,
         scale: ModuleParamScale::Linear,
-        format: ModuleParamFormat::Semitones,
+        format: ModuleParamFormat::Decimal,
     },
     ModuleParamDescriptor {
         id: 7,
-        key: "reverse",
-        title_en: "Reverse",
-        title_fr: "Lecture inversée",
-        short_title_en: "Reverse",
-        short_title_fr: "Inverser",
+        key: "reverse_chance",
+        title_en: "Reverse chance",
+        title_fr: "Chance de lecture inversée",
+        short_title_en: "Reverse chance",
+        short_title_fr: "Chance inverse",
+        units: "%",
+        default_normalized: 0.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 100.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Decimal,
+    },
+    ModuleParamDescriptor {
+        id: 8,
+        key: "position_scatter",
+        title_en: "Position scatter",
+        title_fr: "Dispersion de position",
+        short_title_en: "Position scatter",
+        short_title_fr: "Dispersion pos.",
+        units: "%",
+        default_normalized: 0.15,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 100.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Decimal,
+    },
+    ModuleParamDescriptor {
+        id: 9,
+        key: "warm_start",
+        title_en: "Warm start",
+        title_fr: "Démarrage à chaud",
+        short_title_en: "Warm start",
+        short_title_fr: "Warm start",
         units: "",
         default_normalized: 0.0,
         step_count: 1,
@@ -3101,64 +3139,34 @@ const GRANULAR_PARAMS: [ModuleParamDescriptor; 13] = [
         format: ModuleParamFormat::OnOff,
     },
     ModuleParamDescriptor {
-        id: 8,
-        key: "rand_position",
-        title_en: "Position randomization",
-        title_fr: "Randomisation position",
-        short_title_en: "Pos Rnd",
-        short_title_fr: "Rnd Pos",
-        units: "%",
-        default_normalized: 0.1,
-        step_count: 0,
-        min_plain: 0.0,
-        max_plain: 1.0,
-        scale: ModuleParamScale::Linear,
-        format: ModuleParamFormat::Percent,
-    },
-    ModuleParamDescriptor {
-        id: 9,
-        key: "rand_size",
-        title_en: "Size randomization",
-        title_fr: "Randomisation taille",
-        short_title_en: "Size Rnd",
-        short_title_fr: "Rnd Taille",
-        units: "%",
-        default_normalized: 0.2,
-        step_count: 0,
-        min_plain: 0.0,
-        max_plain: 1.0,
-        scale: ModuleParamScale::Linear,
-        format: ModuleParamFormat::Percent,
-    },
-    ModuleParamDescriptor {
         id: 10,
-        key: "rand_pitch",
-        title_en: "Pitch randomization",
-        title_fr: "Randomisation hauteur",
-        short_title_en: "Pitch Rnd",
-        short_title_fr: "Rnd Hauteur",
+        key: "pitch_scatter",
+        title_en: "Pitch scatter",
+        title_fr: "Dispersion de hauteur",
+        short_title_en: "Pitch scatter",
+        short_title_fr: "Dispersion hauteur",
         units: "st",
-        default_normalized: 0.0,
+        default_normalized: 0.006_666_667,
         step_count: 0,
         min_plain: 0.0,
         max_plain: 12.0,
         scale: ModuleParamScale::Linear,
-        format: ModuleParamFormat::Semitones,
+        format: ModuleParamFormat::Decimal,
     },
     ModuleParamDescriptor {
         id: 11,
-        key: "rand_pan",
-        title_en: "Pan randomization",
-        title_fr: "Randomisation panoramique",
-        short_title_en: "Pan Rnd",
-        short_title_fr: "Rnd Pan",
+        key: "stereo_scatter",
+        title_en: "Stereo scatter",
+        title_fr: "Dispersion stéréo",
+        short_title_en: "Stereo scatter",
+        short_title_fr: "Dispersion stéréo",
         units: "%",
-        default_normalized: 0.5,
+        default_normalized: 0.65,
         step_count: 0,
         min_plain: 0.0,
-        max_plain: 1.0,
+        max_plain: 100.0,
         scale: ModuleParamScale::Linear,
-        format: ModuleParamFormat::Percent,
+        format: ModuleParamFormat::Decimal,
     },
     ModuleParamDescriptor {
         id: 12,
@@ -3173,7 +3181,7 @@ const GRANULAR_PARAMS: [ModuleParamDescriptor; 13] = [
         min_plain: -1.0,
         max_plain: 1.0,
         scale: ModuleParamScale::Linear,
-        format: ModuleParamFormat::Balance,
+        format: ModuleParamFormat::Decimal,
     },
     ModuleParamDescriptor {
         id: 13,
@@ -3183,12 +3191,72 @@ const GRANULAR_PARAMS: [ModuleParamDescriptor; 13] = [
         short_title_en: "Level",
         short_title_fr: "Niveau",
         units: "%",
-        default_normalized: 0.8,
+        default_normalized: 0.85,
         step_count: 0,
         min_plain: 0.0,
-        max_plain: 1.0,
+        max_plain: 100.0,
         scale: ModuleParamScale::Linear,
-        format: ModuleParamFormat::Percent,
+        format: ModuleParamFormat::Decimal,
+    },
+    ModuleParamDescriptor {
+        id: 14,
+        key: "root_note",
+        title_en: "Root note",
+        title_fr: "Note racine",
+        short_title_en: "Root note",
+        short_title_fr: "Note racine",
+        units: "",
+        default_normalized: 0.377_952_76,
+        step_count: 127,
+        min_plain: 0.0,
+        max_plain: 127.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::MidiNote,
+    },
+    ModuleParamDescriptor {
+        id: 15,
+        key: "loop_start",
+        title_en: "Loop start",
+        title_fr: "Début de boucle",
+        short_title_en: "Loop start",
+        short_title_fr: "Début boucle",
+        units: "%",
+        default_normalized: 0.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 100.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Decimal,
+    },
+    ModuleParamDescriptor {
+        id: 16,
+        key: "loop_end",
+        title_en: "Loop end",
+        title_fr: "Fin de boucle",
+        short_title_en: "Loop end",
+        short_title_fr: "Fin boucle",
+        units: "%",
+        default_normalized: 1.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 100.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Integer,
+    },
+    ModuleParamDescriptor {
+        id: 17,
+        key: "grain_sync",
+        title_en: "Grain sync",
+        title_fr: "Synchronisation des grains",
+        short_title_en: "Grain sync",
+        short_title_fr: "Synchro grains",
+        units: "",
+        default_normalized: 0.5,
+        step_count: 8,
+        min_plain: 0.0,
+        max_plain: 8.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&GRANULAR_SYNC_LABELS),
     },
 ];
 
@@ -9633,16 +9701,41 @@ impl BuiltinModule for SamplerModule {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Granular synth (realtime micro-grain cloud with scan/freeze and stochastic randomization)
+// Granular synth (realtime micro-grain cloud with scan, loop region, phase alignment and
+// stochastic randomization)
 // ---------------------------------------------------------------------------------------------
 
 const GRANULAR_MAX_GRAINS: usize = 192;
 /// Maximum simultaneous MIDI notes of the granular synth (oldest note stolen beyond).
 const GRANULAR_MAX_NOTES: usize = 8;
-/// Base MIDI note (C4) whose grains play the sample at its original pitch.
-const GRANULAR_ROOT_KEY: f32 = 60.0;
-/// Hard upper bound for one grain length (seconds) including size randomization.
+/// Hard upper bound for one grain length (seconds).
 const GRANULAR_MAX_GRAIN_SECONDS: f32 = 1.0;
+
+/// Musical length in quarter-note beats of one Grain sync mode (0 = Free / Hz).
+fn granular_sync_beats(mode: usize) -> Option<f32> {
+    match mode {
+        1 => Some(4.0),   // 1/1
+        2 => Some(2.0),   // 1/2
+        3 => Some(1.0),   // 1/4
+        4 => Some(0.5),   // 1/8
+        5 => Some(0.25),  // 1/16
+        6 => Some(0.125), // 1/32
+        7 => Some(1.0 / 3.0),
+        8 => Some(1.0 / 6.0),
+        _ => None,
+    }
+}
+
+/// Tempo-synced grid rate (Hz) of the selected Grain sync mode, or None in Free mode.
+fn granular_sync_grid_hz(mode: usize, tempo_bpm: f64) -> Option<f32> {
+    let beats = granular_sync_beats(mode)?;
+    let tempo = if tempo_bpm.is_finite() && tempo_bpm > 0.0 {
+        tempo_bpm.clamp(1.0, 999.0) as f32
+    } else {
+        120.0
+    };
+    Some(((tempo / 60.0) / beats.max(0.001)).clamp(0.01, 500.0))
+}
 
 #[derive(Clone, Copy)]
 struct GranularGrain {
@@ -9669,9 +9762,9 @@ impl GranularGrain {
     };
 }
 
-/// One MIDI note of the granular synth. Held notes spawn grains at the density rate and with a
-/// pitch offset relative to C4; releasing a note stops spawning and the grains already running
-/// fade out through their Hann window (no click, no allocation).
+/// One MIDI note of the granular synth. Held notes spawn grains at the effective grain rate and
+/// with a pitch offset relative to Root note; releasing a note stops spawning and the grains
+/// already running fade out through their Hann window (no click, no allocation).
 #[derive(Clone, Copy)]
 struct GranularNote {
     active: bool,
@@ -9679,6 +9772,7 @@ struct GranularNote {
     velocity: f32,
     age: u64,
     spawn_accum: f32,
+    warm_started: bool,
 }
 
 impl GranularNote {
@@ -9688,21 +9782,26 @@ impl GranularNote {
         velocity: 0.0,
         age: 0,
         spawn_accum: 0.0,
+        warm_started: false,
     };
 }
 
 #[derive(Clone, Copy)]
 struct GranularRuntime {
     size_sec: f32,
-    density_hz: f32,
-    rand_position: f32,
-    rand_size: f32,
+    spawn_rate_hz: f32,
+    sync_grid_hz: Option<f32>,
+    position_scatter: f32,
     pitch_semis: f32,
-    rand_pitch: f32,
-    reverse: bool,
-    rand_pan: f32,
+    pitch_scatter: f32,
+    reverse_chance: f32,
+    stereo_scatter: f32,
     pan: f32,
     level: f32,
+    root_note: f32,
+    phase_align: bool,
+    region_start: usize,
+    region_frames: usize,
 }
 
 struct GranularModule {
@@ -9714,6 +9813,7 @@ struct GranularModule {
     next_age: u64,
     pitch_bend: f32,
     scan_offset: f32,
+    sync_phase: f32,
     rng: u64,
     recorder: Arc<RecorderBuffer>,
 }
@@ -9731,6 +9831,7 @@ impl GranularModule {
             next_age: 1,
             pitch_bend: 0.0,
             scan_offset: 0.0,
+            sync_phase: 0.0,
             rng: 0x2545_F491_4F6C_DD1D,
             recorder,
         }
@@ -9777,6 +9878,7 @@ impl GranularModule {
             age: self.next_age,
             // First grain is spawned immediately on the note-on sample.
             spawn_accum: 1.0,
+            warm_started: false,
         };
         self.next_age = self.next_age.wrapping_add(1);
     }
@@ -9813,9 +9915,9 @@ impl GranularModule {
         note_slot: usize,
         rt: &GranularRuntime,
         base_position: f32,
-        frames: usize,
+        progress_fraction: f32,
     ) {
-        if frames == 0 {
+        if rt.region_frames == 0 {
             return;
         }
         let note = self.notes[note_slot];
@@ -9823,28 +9925,41 @@ impl GranularModule {
             return;
         }
         let sample_rate = self.sample_rate as f32;
-        let frames_f = frames as f32;
-        let r_len = self.random_unit();
+        let region_frames = rt.region_frames as f32;
         let r_pos = self.random_unit();
         let r_pitch = self.random_unit();
         let r_pan = self.random_unit();
-        let length_sec = (rt.size_sec * (1.0 + rt.rand_size * (r_len * 2.0 - 1.0)))
-            .clamp(0.003, GRANULAR_MAX_GRAIN_SECONDS);
-        let length = (length_sec * sample_rate).max(16.0);
-        let center = base_position * frames_f
-            + rt.rand_position * frames_f * 0.5 * (r_pos * 2.0 - 1.0);
-        let direction = if rt.reverse { -1.0 } else { 1.0 };
-        let note_semis = f32::from(note.key) - GRANULAR_ROOT_KEY;
+        let r_reverse = self.random_unit();
+        let length = (rt.size_sec.clamp(0.001, GRANULAR_MAX_GRAIN_SECONDS) * sample_rate)
+            .max(16.0);
+        let mut center = base_position * region_frames
+            + rt.position_scatter * region_frames * 0.5 * (r_pos * 2.0 - 1.0);
+        if rt.phase_align {
+            // Align grain start phases to the fundamental cycle of the declared root note.
+            let root_hz = 440.0 * 2.0f32.powf((rt.root_note - 69.0) / 12.0);
+            let cycle_frames =
+                (self.sample.sample_rate() as f32 / root_hz.max(1.0)).max(1.0);
+            center = (center / cycle_frames).round() * cycle_frames;
+        }
+        let direction = if r_reverse < rt.reverse_chance {
+            -1.0
+        } else {
+            1.0
+        };
+        let note_semis = f32::from(note.key) - rt.root_note;
         let semis = note_semis
             + rt.pitch_semis
             + self.pitch_bend * 2.0
-            + rt.rand_pitch * (r_pitch * 2.0 - 1.0);
+            + rt.pitch_scatter * (r_pitch * 2.0 - 1.0);
         let source_ratio = (self.sample.sample_rate() / self.sample_rate) as f32;
         let increment = direction * source_ratio * 2.0f32.powf(semis / 12.0);
-        let position = (center - 0.5 * length * increment).rem_euclid(frames_f);
-        let pan = (rt.pan + rt.rand_pan * (r_pan * 2.0 - 1.0)).clamp(-1.0, 1.0);
+        let progress_fraction = progress_fraction.clamp(0.0, 0.999);
+        let progress = progress_fraction * length;
+        let position = (center - 0.5 * length * increment + progress * increment)
+            .rem_euclid(region_frames);
+        let pan = (rt.pan + rt.stereo_scatter * (r_pan * 2.0 - 1.0)).clamp(-1.0, 1.0);
         let angle = (pan + 1.0) * std::f32::consts::FRAC_PI_4;
-        let overlap = (rt.density_hz * rt.size_sec).max(1.0);
+        let overlap = (rt.spawn_rate_hz * rt.size_sec).max(1.0);
         let active_notes = self
             .notes
             .iter()
@@ -9874,7 +9989,7 @@ impl GranularModule {
             position,
             increment,
             length,
-            progress: 0.0,
+            progress,
             gain_left: angle.cos(),
             gain_right: angle.sin(),
             amplitude,
@@ -9907,6 +10022,7 @@ impl BuiltinModule for GranularModule {
         self.next_age = 1;
         self.pitch_bend = 0.0;
         self.scan_offset = 0.0;
+        self.sync_phase = 0.0;
         self.recorder = configure_module_recorder(&self.control, sample_rate);
         self.control.set_phase(0.0);
         Ok(())
@@ -9924,23 +10040,45 @@ impl BuiltinModule for GranularModule {
             return false;
         }
         let sample_rate_f32 = context.sample_rate as f32;
-        let size_sec =
-            GRANULAR_PARAMS[0].normalized_to_plain(param(context.parameters, 1)) as f32;
-        let density_hz =
-            GRANULAR_PARAMS[1].normalized_to_plain(param(context.parameters, 2)) as f32;
-        let position = param(context.parameters, 3);
-        let scan_speed = -4.0 + 8.0 * param(context.parameters, 4);
-        let freeze = param(context.parameters, 5) >= 0.5;
-        let pitch_semis = -24.0 + 48.0 * param(context.parameters, 6);
-        let reverse = param(context.parameters, 7) >= 0.5;
-        let rand_position = param(context.parameters, 8);
-        let rand_size = param(context.parameters, 9);
-        let rand_pitch = param(context.parameters, 10) * 12.0;
-        let rand_pan = param(context.parameters, 11);
-        let pan = -1.0 + 2.0 * param(context.parameters, 12);
-        let level = param(context.parameters, 13);
+        let granular_plain = |id: ParamId| -> f32 {
+            module_parameter_plain(ModuleKind::Granular, id, param(context.parameters, id)) as f32
+        };
+        let size_sec = (granular_plain(1) / 1000.0).clamp(0.001, GRANULAR_MAX_GRAIN_SECONDS);
+        let grain_rate_hz = granular_plain(2).max(0.01);
+        let position = (granular_plain(3) / 100.0).clamp(0.0, 1.0);
+        let scan_speed = granular_plain(4);
+        let phase_align = param(context.parameters, 5) >= 0.5;
+        let pitch_semis = granular_plain(6);
+        let reverse_chance = (granular_plain(7) / 100.0).clamp(0.0, 1.0);
+        let position_scatter = (granular_plain(8) / 100.0).clamp(0.0, 1.0);
+        let warm_start = param(context.parameters, 9) >= 0.5;
+        let pitch_scatter = granular_plain(10).max(0.0);
+        let stereo_scatter = (granular_plain(11) / 100.0).clamp(0.0, 1.0);
+        let pan = granular_plain(12).clamp(-1.0, 1.0);
+        let level = (granular_plain(13) / 100.0).clamp(0.0, 1.0);
+        let root_note = granular_plain(14).clamp(0.0, 127.0);
+        let loop_start = (granular_plain(15) / 100.0).clamp(0.0, 1.0);
+        let loop_end = (granular_plain(16) / 100.0).clamp(0.0, 1.0);
+        let grain_sync_mode = granular_plain(17).round().max(0.0) as usize;
+        let sync_grid_hz = granular_sync_grid_hz(grain_sync_mode, context.transport.tempo);
+        let spawn_rate_hz = grain_rate_hz.max(sync_grid_hz.unwrap_or(0.0));
         let recording = self.control.recording_enabled();
         record_module_input(&self.recorder, recording, context);
+
+        let total_frames = self.sample.frames();
+        let (region_start, region_frames) = if total_frames == 0 {
+            (0usize, 0usize)
+        } else {
+            let (a, b) = if loop_start <= loop_end {
+                (loop_start, loop_end)
+            } else {
+                (loop_end, loop_start)
+            };
+            let start = ((a * total_frames as f32).floor() as usize).min(total_frames - 1);
+            let end = ((b * total_frames as f32).ceil() as usize)
+                .clamp((start + 1).min(total_frames), total_frames);
+            (start, end.saturating_sub(start).max(1))
+        };
 
         let Some(output_bus) = context.outputs.first_mut() else {
             return true;
@@ -9955,12 +10093,17 @@ impl BuiltinModule for GranularModule {
         let right_len = right_slice.as_ref().map(|slice| n.min(slice.len())).unwrap_or(0);
         let mut right = right_slice.map(|slice| &mut slice[..right_len]);
 
-        if !freeze && scan_speed != 0.0 {
+        if scan_speed != 0.0 {
             self.scan_offset =
                 (self.scan_offset + scan_speed * n as f32 / sample_rate_f32).rem_euclid(1.0);
         }
         let base_position = (position + self.scan_offset).rem_euclid(1.0);
-        self.control.set_phase(base_position);
+        let displayed_phase = if total_frames > 0 {
+            (region_start as f32 + base_position * region_frames as f32) / total_frames as f32
+        } else {
+            0.0
+        };
+        self.control.set_phase(displayed_phase.clamp(0.0, 1.0));
         let events: &[MidiEvent] = context
             .midi_in
             .first()
@@ -9968,45 +10111,75 @@ impl BuiltinModule for GranularModule {
             .unwrap_or(&[]);
         let rt = GranularRuntime {
             size_sec,
-            density_hz,
-            rand_position,
-            rand_size,
+            spawn_rate_hz,
+            sync_grid_hz,
+            position_scatter,
             pitch_semis,
-            rand_pitch,
-            reverse,
-            rand_pan,
+            pitch_scatter,
+            reverse_chance,
+            stereo_scatter,
             pan,
             level,
+            root_note,
+            phase_align,
+            region_start,
+            region_frames,
         };
-        let frames = self.sample.frames();
-        let spawn_increment = density_hz / sample_rate_f32;
+        let spawn_increment = grain_rate_hz / sample_rate_f32;
         let mut event_index = 0usize;
         for index in 0..n {
             while event_index < events.len() && events[event_index].offset() as usize <= index {
                 self.handle_event(events[event_index]);
                 event_index += 1;
             }
-            // Every held MIDI note drives its own grain stream at the Density rate, pitched
-            // relative to C4 by its note number.
+            let sync_trigger = if let Some(grid_hz) = rt.sync_grid_hz {
+                self.sync_phase += grid_hz / sample_rate_f32;
+                if self.sync_phase >= 1.0 {
+                    self.sync_phase -= self.sync_phase.floor();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            // Every held MIDI note drives its own grain stream at the effective grain rate,
+            // pitched relative to Root note by its note number.
             for note_slot in 0..GRANULAR_MAX_NOTES {
                 if !self.notes[note_slot].active {
                     continue;
+                }
+                if !self.notes[note_slot].warm_started {
+                    self.notes[note_slot].warm_started = true;
+                    if warm_start && rt.region_frames > 0 {
+                        let overlap = (rt.spawn_rate_hz * rt.size_sec).max(1.0);
+                        let count = overlap.ceil().clamp(1.0, 16.0) as usize;
+                        for warm in 0..count {
+                            let fraction = (warm as f32 + 0.5) / count as f32;
+                            self.spawn_grain(note_slot, &rt, base_position, fraction);
+                        }
+                        self.notes[note_slot].spawn_accum = 0.0;
+                        continue;
+                    }
+                }
+                if sync_trigger {
+                    self.notes[note_slot].spawn_accum = self.notes[note_slot].spawn_accum.max(1.0);
                 }
                 self.notes[note_slot].spawn_accum += spawn_increment;
                 let accum = self.notes[note_slot].spawn_accum;
                 if accum >= 1.0 {
                     let spawns = (accum.floor() as usize).min(4);
                     self.notes[note_slot].spawn_accum = accum - spawns as f32;
-                    if frames > 0 {
+                    if rt.region_frames > 0 {
                         for _ in 0..spawns {
-                            self.spawn_grain(note_slot, &rt, base_position, frames);
+                            self.spawn_grain(note_slot, &rt, base_position, 0.0);
                         }
                     }
                 }
             }
             let mut out_left = 0.0f32;
             let mut out_right = 0.0f32;
-            if frames > 0 {
+            if rt.region_frames > 0 {
                 for grain in &mut self.grains {
                     if !grain.active {
                         continue;
@@ -10017,8 +10190,10 @@ impl BuiltinModule for GranularModule {
                     }
                     let t = grain.progress / grain.length;
                     let window = 0.5 * (1.0 - (std::f32::consts::TAU * t).cos());
-                    let l = self.sample.sample_wrapped(0, grain.position);
-                    let r = self.sample.sample_wrapped(1, grain.position);
+                    let local = grain.position.rem_euclid(rt.region_frames as f32);
+                    let read_position = rt.region_start as f32 + local;
+                    let l = self.sample.sample_wrapped(0, read_position);
+                    let r = self.sample.sample_wrapped(1, read_position);
                     let amp = window * grain.amplitude;
                     out_left += l * amp * grain.gain_left;
                     out_right += r * amp * grain.gain_right;
@@ -10039,6 +10214,7 @@ impl BuiltinModule for GranularModule {
         self.notes = [GranularNote::IDLE; GRANULAR_MAX_NOTES];
         self.pitch_bend = 0.0;
         self.scan_offset = 0.0;
+        self.sync_phase = 0.0;
     }
 }
 
@@ -13335,7 +13511,50 @@ mod tests {
     }
 
     #[test]
-    fn granular_spawns_grains_scans_freezes_and_randomizes() {
+    fn granular_defaults_match_reference_values() {
+        let state = ModuleState::default_for(ModuleKind::Granular);
+        let expected = [
+            (1, "90.00"),
+            (2, "45.00"),
+            (3, "30.00"),
+            (4, "0.00"),
+            (6, "0.00"),
+            (7, "0.00"),
+            (8, "15.00"),
+            (10, "0.08"),
+            (11, "65.00"),
+            (12, "0.00"),
+            (13, "85.00"),
+            (14, "C3"),
+            (15, "0.00"),
+            (16, "100"),
+            (17, "1/8"),
+        ];
+        for (id, display) in expected {
+            assert_eq!(
+                module_parameter_display(ModuleKind::Granular, id, state.params[id as usize - 1]),
+                display,
+                "granular parameter {id} default"
+            );
+        }
+        assert_eq!(state.params[4], 0.0, "Phase align defaults Off");
+        assert_eq!(state.params[8], 0.0, "Warm start defaults Off");
+        assert_eq!(
+            module_parameter_plain(ModuleKind::Granular, 14, state.params[13]),
+            48.0,
+            "Root note defaults to C3"
+        );
+    }
+
+    #[test]
+    fn granular_spawns_grains_scans_loops_and_randomizes() {
+        // Tempo-synced grid rates (Free mode has no grid).
+        assert_eq!(granular_sync_grid_hz(0, 120.0), None);
+        assert!((granular_sync_grid_hz(1, 120.0).unwrap() - 0.5).abs() < 1e-4);
+        assert!((granular_sync_grid_hz(3, 120.0).unwrap() - 2.0).abs() < 1e-4);
+        assert!((granular_sync_grid_hz(4, 120.0).unwrap() - 4.0).abs() < 1e-4);
+        assert!((granular_sync_grid_hz(6, 120.0).unwrap() - 16.0).abs() < 1e-4);
+
         let path = write_test_sample("granular", 48_000); // 1 s
         let mut state = ModuleState::default_for(ModuleKind::Granular);
         state.sample = path.to_string_lossy().into_owned();
@@ -13344,8 +13563,10 @@ mod tests {
         module.configure(48_000.0, 256).expect("configure");
         assert_eq!(control.loaded_sample().expect("preview").frames(), 48_000);
         let mut params = state.params.clone();
-        params[1] = 0.9; // short grains
-        params[2] = 0.9; // dense cloud
+        params[0] = 0.35; // short grains (~20 ms)
+        params[1] = 0.8; // dense free-rate cloud
+        params[2] = 0.5; // centre position
+        params[16] = 0.0; // Grain sync = Free
         let note_on = |key: u8, velocity: f32| {
             vec![vec![MidiEvent::NoteOn {
                 offset: 0,
@@ -13383,32 +13604,36 @@ mod tests {
         }
         assert!(peak > 0.01, "MIDI note must start the granular cloud");
 
-        // Freeze stops the scan: the displayed position stays put across blocks.
-        let mut frozen = params.clone();
-        frozen[4] = 1.0; // freeze on
-        frozen[3] = 1.0; // fastest scan
-        let _ = stereo_block(&mut *module, &frozen, &[], 256);
-        let frozen_phase = control.phase();
-        for _ in 0..4 {
-            let _ = stereo_block(&mut *module, &frozen, &[], 256);
-        }
-        assert!((control.phase() - frozen_phase).abs() < 1e-6);
-        // Unfrozen with scan speed advances the scan position.
-        let mut scanning = frozen.clone();
-        scanning[4] = 0.0;
+        // Scan speed moves the displayed position; the loop region bounds the scan.
+        let mut scanning = params.clone();
+        scanning[3] = 1.0; // fastest positive scan (+4 x/s)
+        let before_scan = control.phase();
         for _ in 0..4 {
             let _ = stereo_block(&mut *module, &scanning, &[], 256);
         }
-        assert!((control.phase() - frozen_phase).abs() > 0.001);
+        assert!(
+            (control.phase() - before_scan).abs() > 0.001,
+            "scan speed must advance the granular playhead"
+        );
+        let mut looped = scanning.clone();
+        looped[14] = 0.25; // Loop start = 25 %
+        looped[15] = 0.75; // Loop end = 75 %
+        for _ in 0..24 {
+            let _ = stereo_block(&mut *module, &looped, &[], 256);
+            let phase = control.phase();
+            assert!(
+                (0.249..=0.751).contains(&phase),
+                "granular playhead {phase} must stay inside the loop region"
+            );
+        }
 
-        // Reverse grains and full stochastic randomization stay finite and audible.
+        // Reverse chance, position/pitch/stereo scatter stay finite and audible.
         let mut random = params.clone();
         random[3] = 0.0; // no scan
-        random[6] = 1.0; // reverse
-        random[7] = 1.0; // position randomization
-        random[8] = 1.0; // size randomization
-        random[9] = 1.0; // pitch randomization (+12 st)
-        random[10] = 1.0; // pan randomization
+        random[6] = 1.0; // 100 % reverse chance
+        random[7] = 1.0; // 100 % position scatter
+        random[9] = 1.0; // max pitch scatter
+        random[10] = 1.0; // 100 % stereo scatter
         let mut random_peak = 0.0f32;
         for _ in 0..16 {
             let (left, right) = stereo_block(&mut *module, &random, &[], 256);
@@ -13416,6 +13641,72 @@ mod tests {
             random_peak = random_peak.max(peak_of(&left)).max(peak_of(&right));
         }
         assert!(random_peak > 0.01, "randomized reverse grains must sound");
+
+        // Warm start pre-rolls a full cloud on note-on, and Phase align stays stable/audible.
+        let mut warm_params = params.clone();
+        warm_params[0] = 0.5; // ~50 ms grains
+        warm_params[8] = 1.0; // Warm start on
+        let warm_control = Arc::new(ModuleControl::new(&state));
+        let mut warm = GranularModule::new(Arc::clone(&warm_control));
+        warm.configure(48_000.0, 256).expect("configure");
+        let (left, right) = stereo_block(&mut warm, &warm_params, &note_on(60, 0.9), 256);
+        assert!(left.iter().chain(right.iter()).all(|value| value.is_finite()));
+        assert!(
+            warm.grains.iter().filter(|grain| grain.active).count() > 1,
+            "Warm start must start several grains on the first note sample"
+        );
+        let mut aligned_params = params.clone();
+        aligned_params[4] = 1.0; // Phase align on
+        aligned_params[7] = 0.0; // no position scatter for a stable phase
+        let aligned_control = Arc::new(ModuleControl::new(&state));
+        let mut aligned = GranularModule::new(Arc::clone(&aligned_control));
+        aligned.configure(48_000.0, 256).expect("configure");
+        let mut aligned_peak = 0.0f32;
+        for block in 0..8 {
+            let midi = if block == 0 {
+                note_on(60, 0.9)
+            } else {
+                Vec::new()
+            };
+            let (left, right) = stereo_block(&mut aligned, &aligned_params, &midi, 256);
+            assert!(left.iter().chain(right.iter()).all(|value| value.is_finite()));
+            aligned_peak = aligned_peak.max(peak_of(&left)).max(peak_of(&right));
+        }
+        assert!(aligned_peak > 0.01, "Phase align must keep the cloud audible");
+
+        // Root note transposition: with Root note C3, note 48 plays at original pitch and note
+        // 60 plays one octave higher (roughly twice as many zero crossings on the test tone).
+        let render_root_note = |key: u8| -> (usize, f32) {
+            let mut root_params = ModuleState::default_for(ModuleKind::Granular).params;
+            root_params[0] = 0.5; // ~50 ms grains
+            root_params[1] = 0.95; // high free rate
+            root_params[2] = 0.5;
+            root_params[7] = 0.0; // no position scatter
+            root_params[9] = 0.0; // no pitch scatter
+            root_params[10] = 0.0; // no stereo scatter
+            root_params[16] = 0.0; // Free grain sync
+            let control = Arc::new(ModuleControl::new(&state));
+            let mut root_module = GranularModule::new(Arc::clone(&control));
+            root_module.configure(48_000.0, 256).expect("configure");
+            let mut rendered = Vec::new();
+            for block in 0..24 {
+                let midi = if block == 0 {
+                    note_on(key, 0.9)
+                } else {
+                    Vec::new()
+                };
+                let (left, _) = stereo_block(&mut root_module, &root_params, &midi, 256);
+                rendered.extend_from_slice(&left);
+            }
+            (zero_crossings(&rendered), peak_of(&rendered))
+        };
+        let (low_crossings, low_peak) = render_root_note(48);
+        let (high_crossings, high_peak) = render_root_note(60);
+        assert!(low_peak > 0.01 && high_peak > 0.01);
+        assert!(
+            high_crossings as f32 > low_crossings as f32 * 1.5,
+            "Root note C3: note 60 should be an octave above note 48 ({high_crossings} vs {low_crossings})"
+        );
 
         // Polyphonic chords: every held note keeps its own grain stream and the cloud keeps
         // sounding when only one of the notes is released.

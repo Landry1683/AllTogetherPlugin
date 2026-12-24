@@ -2188,7 +2188,7 @@ pub(crate) fn module_node_size(kind: ModuleKind) -> (f32, f32) {
         ModuleKind::Wavetable => (360.0, 900.0),
         ModuleKind::Oscillator => (320.0, 380.0),
         ModuleKind::Sampler => (360.0, 640.0),
-        ModuleKind::Granular => (360.0, 520.0),
+        ModuleKind::Granular => (360.0, 420.0),
     }
 }
 
@@ -2372,6 +2372,24 @@ impl ModulePlan {
             // Version 15 keeps two entries: Glide Off = 0, Glide On = 1.
             if let Some(mode) = state.params.get_mut(15) {
                 *mode = if *mode >= 0.25 { 1.0 } else { 0.0 };
+            }
+        }
+        if kind == ModuleKind::Granular && patch_version < 16 {
+            // Versions <= 15 had 13 parameters: id 5 was Freeze (2-state) and id 9 was Size
+            // randomization. Version 16 repurposes those ids for the Phase align and Warm start
+            // toggles; an old frozen scan is migrated to Scan speed 0 instead.
+            let defaults = ModuleState::default_for(ModuleKind::Granular);
+            let was_frozen = state.params.get(4).copied().unwrap_or(0.0) >= 0.5;
+            if let Some(mode) = state.params.get_mut(4) {
+                *mode = defaults.params[4];
+            }
+            if let Some(mode) = state.params.get_mut(8) {
+                *mode = defaults.params[8];
+            }
+            if was_frozen {
+                if let Some(scan) = state.params.get_mut(3) {
+                    *scan = defaults.params[3];
+                }
             }
         }
         if kind == ModuleKind::StepSequencer && !saved.sequencer_steps.is_empty() {
@@ -11503,6 +11521,63 @@ mod tests {
             "old On notes glide must migrate to Glide On: {}",
             glide_module.state.params[15]
         );
+    }
+
+    #[test]
+    fn granular_patch_v15_migrates_freeze_and_size_randomization_to_new_controls() {
+        let mut legacy = GraphPlan::default_patch().to_saved_patch();
+        legacy.version = 15;
+        legacy.connections.clear();
+        let defaults = ModuleState::default_for(ModuleKind::Granular).params;
+        let mut old_params = defaults.clone();
+        old_params.truncate(13);
+        old_params[0] = 0.4; // grain size kept
+        old_params[2] = 0.6; // position kept
+        old_params[3] = 1.0; // old scan speed fast
+        old_params[4] = 1.0; // old Freeze on
+        old_params[8] = 0.4; // old Size randomization
+        legacy.nodes.push(SavedNode {
+            id: 12,
+            kind: SavedNodeKind::Module,
+            name: "Granular".to_string(),
+            position: [320.0, 40.0],
+            bypass: false,
+            plugin: None,
+            mixer: None,
+            module: Some(SavedModule {
+                kind: "granular".to_string(),
+                params: old_params,
+                channel_mask: u16::MAX,
+                splitter_rules: Vec::new(),
+                splitter_rest_enabled: false,
+                sequencer_steps: Vec::new(),
+                wavetable: String::new(),
+                theme_color: None,
+                sample: "C:/legacy/granular.wav".to_string(),
+                samples: Vec::new(),
+            }),
+            output: None,
+        });
+        let (plan, warnings) = GraphPlan::from_saved_patch(&legacy);
+        assert!(warnings.is_empty(), "granular restore warnings: {warnings:?}");
+        let restored = plan
+            .nodes
+            .iter()
+            .find_map(|node| match &node.kind {
+                PlanKind::Module(module) => Some(module),
+                _ => None,
+            })
+            .expect("restored granular");
+        assert_eq!(restored.kind, ModuleKind::Granular);
+        assert_eq!(restored.state.params.len(), 17);
+        assert!((restored.state.params[0] - 0.4).abs() < 1e-6);
+        assert!((restored.state.params[2] - 0.6).abs() < 1e-6);
+        // Old Freeze stopped the scan: it migrates to Scan speed 0 instead of Phase align.
+        assert!((restored.state.params[3] - defaults[3]).abs() < 1e-6);
+        assert_eq!(restored.state.params[4], defaults[4]);
+        assert!((restored.state.params[8] - defaults[8]).abs() < 1e-6);
+        assert!((restored.state.params[13] - defaults[13]).abs() < 1e-6);
+        assert!((restored.state.params[16] - defaults[16]).abs() < 1e-6);
     }
 
     #[test]

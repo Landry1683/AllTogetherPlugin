@@ -2640,8 +2640,8 @@ fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout
             }
         }
         ModuleKind::Granular => {
-            // Load/record buttons, waveform display, grain size/density/pitch/position knobs,
-            // scan/pan/level knobs, Freeze/Reverse switches and the randomization knob row.
+            // Reference layout: waveform display, two 6-column knob rows and a bottom row with
+            // Loop start/end knobs, Phase align/Warm start switches and the Grain sync dropdown.
             layout.sample_load = Some(Rect::from_min_max(
                 pos2(x0, y0),
                 pos2(x0 + w * 0.56 - 3.0, y0 + 24.0),
@@ -2651,38 +2651,44 @@ fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout
                 pos2(x0 + w, y0 + 24.0),
             ));
             layout.display = Some(Rect::from_min_max(
-                pos2(x0, y0 + 54.0),
-                pos2(x0 + w, y0 + 132.0),
+                pos2(x0, y0 + 48.0),
+                pos2(x0 + w, y0 + 110.0),
             ));
-            let first_row = y0 + 178.0;
-            for (index, id) in [1u32, 2, 6, 3].into_iter().enumerate() {
-                let cx = x0 + w * [0.125, 0.375, 0.625, 0.875][index];
-                layout.knobs.push((id, knob(cx, first_row)));
+            let col = w / 6.0;
+            let column_cx = |index: usize| x0 + (index as f32 + 0.5) * col;
+            let row1 = y0 + 151.0;
+            for (index, id) in [3u32, 4, 1, 2, 8, 6].into_iter().enumerate() {
+                layout.knobs.push((id, knob(column_cx(index), row1)));
             }
-            let second_row = y0 + 248.0;
-            layout.knobs.push((4, knob(x0 + w * 0.18, second_row)));
-            layout.knobs.push((12, knob(x0 + w * 0.5, second_row)));
-            layout.knobs.push((13, knob(x0 + w * 0.82, second_row)));
-            let toggle_y = y0 + 306.0;
+            let row2 = y0 + 217.0;
+            for (index, id) in [10u32, 7, 12, 11, 13, 14].into_iter().enumerate() {
+                layout.knobs.push((id, knob(column_cx(index), row2)));
+            }
+            let row3 = y0 + 283.0;
+            for (index, id) in [15u32, 16].into_iter().enumerate() {
+                layout.knobs.push((id, knob(column_cx(index), row3)));
+            }
             layout.toggles.push((
                 5,
                 Rect::from_min_max(
-                    pos2(x0, toggle_y),
-                    pos2(x0 + w * 0.48, toggle_y + 24.0),
+                    pos2(x0 + w * 0.36, row3 - 12.0),
+                    pos2(x0 + w * 0.53, row3 + 12.0),
                 ),
             ));
             layout.toggles.push((
-                7,
+                9,
                 Rect::from_min_max(
-                    pos2(x0 + w * 0.52, toggle_y),
-                    pos2(x0 + w, toggle_y + 24.0),
+                    pos2(x0 + w * 0.55, row3 - 12.0),
+                    pos2(x0 + w * 0.72, row3 + 12.0),
                 ),
             ));
-            let random_row = y0 + 388.0;
-            for (index, id) in [8u32, 9, 10, 11].into_iter().enumerate() {
-                let cx = x0 + w * [0.125, 0.375, 0.625, 0.875][index];
-                layout.knobs.push((id, knob(cx, random_row)));
-            }
+            layout.choices.push((
+                17,
+                Rect::from_min_max(
+                    pos2(x0 + w * 0.74, row3 - 12.0),
+                    pos2(x0 + w, row3 + 12.0),
+                ),
+            ));
         }
     }
     layout
@@ -2741,6 +2747,66 @@ fn paint_arp_module_labels(
         let screen = rect_to_screen(origin, view, *rect);
         painter.text(
             pos2(screen.min.x, screen.min.y - 6.0 * zoom),
+            Align2::LEFT_CENTER,
+            descriptor.short_title(),
+            label_font.clone(),
+            TEXT_DIM,
+        );
+    }
+}
+
+/// Labels of the Granular card: titles above every knob/switch/dropdown and live values below
+/// the knobs, matching the reference layout.
+fn paint_granular_module_labels(
+    painter: &egui::Painter,
+    origin: Pos2,
+    view: CanvasView,
+    zoom: f32,
+    control: &ModuleControl,
+    layout: &ModuleControlLayout,
+) {
+    let label_font = FontId::proportional((7.5 * zoom).max(1.0));
+    let value_font = FontId::proportional((8.5 * zoom).max(1.0));
+    for (id, knob) in &layout.knobs {
+        let Some(descriptor) = module_parameter_descriptor(ModuleKind::Granular, *id) else {
+            continue;
+        };
+        let screen = rect_to_screen(origin, view, *knob);
+        painter.text(
+            pos2(screen.center().x, screen.min.y - 8.0 * zoom),
+            Align2::CENTER_CENTER,
+            descriptor.short_title(),
+            label_font.clone(),
+            TEXT_DIM,
+        );
+        painter.text(
+            pos2(screen.center().x, screen.max.y + 9.0 * zoom),
+            Align2::CENTER_CENTER,
+            descriptor.display(control.parameter(*id)),
+            value_font.clone(),
+            TEXT_COLOR,
+        );
+    }
+    for (id, toggle) in &layout.toggles {
+        let Some(descriptor) = module_parameter_descriptor(ModuleKind::Granular, *id) else {
+            continue;
+        };
+        let screen = rect_to_screen(origin, view, *toggle);
+        painter.text(
+            pos2(screen.center().x, screen.center().y - 25.0 * zoom),
+            Align2::CENTER_CENTER,
+            descriptor.short_title(),
+            label_font.clone(),
+            TEXT_DIM,
+        );
+    }
+    for (id, choice) in &layout.choices {
+        let Some(descriptor) = module_parameter_descriptor(ModuleKind::Granular, *id) else {
+            continue;
+        };
+        let screen = rect_to_screen(origin, view, *choice);
+        painter.text(
+            pos2(screen.min.x, screen.center().y - 25.0 * zoom),
             Align2::LEFT_CENTER,
             descriptor.short_title(),
             label_font.clone(),
@@ -2932,8 +2998,8 @@ fn module_toggle_label(kind: ModuleKind, id: ParamId) -> &'static str {
         (ModuleKind::Utility, 11) => tr("Audition", "Écouter"),
         (ModuleKind::Utility, 12) => "DC",
         (ModuleKind::Sampler, 7) => "Timestretch",
-        (ModuleKind::Granular, 5) => "Freeze",
-        (ModuleKind::Granular, 7) => tr("Reverse", "Inverser"),
+        (ModuleKind::Granular, 5) => "Phase align",
+        (ModuleKind::Granular, 9) => "Warm start",
         _ => tr("Enable", "Activer"),
     }
 }
@@ -2950,6 +3016,7 @@ fn module_parameter_uses_dropdown(kind: ModuleKind, id: ParamId) -> bool {
             | (ModuleKind::Oscillator, 1)
             | (ModuleKind::Sampler, 1..=3)
             | (ModuleKind::Sampler, 16 | 18 | 19)
+            | (ModuleKind::Granular, 17)
     )
 }
 
@@ -5946,15 +6013,6 @@ fn paint_sample_module_labels(
             },
         );
     }
-    if kind == ModuleKind::Granular {
-        painter.text(
-            to_screen(origin, view, pos2(x0 + w * 0.5, y0 + 358.0)),
-            Align2::CENTER_CENTER,
-            tr("RANDOMIZATION", "RANDOMISATION"),
-            FontId::proportional((8.5 * zoom).max(1.0)),
-            accent,
-        );
-    }
 }
 
 /// Load / Rec buttons of the Sampler and Granular module cards. Load opens the WAV picker on a
@@ -6599,26 +6657,38 @@ fn paint_node(
                         sequencer_page,
                     );
                 }
-                for (id, knob_canvas) in &module_layout.knobs {
-                    let Some(descriptor) = module_parameter_descriptor(kind, *id) else {
-                        continue;
-                    };
-                    let label_rect = rect_to_screen(origin, view, module_knob_label_rect(*knob_canvas));
-                    let value = control.parameter(*id);
-                    label_painter.text(
-                        pos2(label_rect.center().x, label_rect.min.y + 6.0 * zoom),
-                        Align2::CENTER_CENTER,
-                        descriptor.short_title(),
-                        FontId::proportional((8.5 * zoom).max(1.0)),
-                        TEXT_DIM,
+                if kind == ModuleKind::Granular {
+                    paint_granular_module_labels(
+                        &label_painter,
+                        origin,
+                        view,
+                        zoom,
+                        control,
+                        &module_layout,
                     );
-                    label_painter.text(
-                        pos2(label_rect.center().x, label_rect.min.y + 15.0 * zoom),
-                        Align2::CENTER_CENTER,
-                        descriptor.display(value),
-                        FontId::proportional((8.0 * zoom).max(1.0)),
-                        TEXT_COLOR,
-                    );
+                } else {
+                    for (id, knob_canvas) in &module_layout.knobs {
+                        let Some(descriptor) = module_parameter_descriptor(kind, *id) else {
+                            continue;
+                        };
+                        let label_rect =
+                            rect_to_screen(origin, view, module_knob_label_rect(*knob_canvas));
+                        let value = control.parameter(*id);
+                        label_painter.text(
+                            pos2(label_rect.center().x, label_rect.min.y + 6.0 * zoom),
+                            Align2::CENTER_CENTER,
+                            descriptor.short_title(),
+                            FontId::proportional((8.5 * zoom).max(1.0)),
+                            TEXT_DIM,
+                        );
+                        label_painter.text(
+                            pos2(label_rect.center().x, label_rect.min.y + 15.0 * zoom),
+                            Align2::CENTER_CENTER,
+                            descriptor.display(value),
+                            FontId::proportional((8.0 * zoom).max(1.0)),
+                            TEXT_COLOR,
+                        );
+                    }
                 }
             }
             if matches!(kind, ModuleKind::Sampler | ModuleKind::Granular) {
@@ -6943,6 +7013,7 @@ fn module_parameter_is_text_editable(descriptor: &ModuleParamDescriptor) -> bool
             | ModuleParamFormat::Cents
             | ModuleParamFormat::ScanRate
             | ModuleParamFormat::Integer
+            | ModuleParamFormat::Decimal
             | ModuleParamFormat::Balance
     )
 }
@@ -7109,6 +7180,7 @@ fn parse_module_value_input(descriptor: &ModuleParamDescriptor, input: &str) -> 
         | ModuleParamFormat::Cents
         | ModuleParamFormat::ScanRate
         | ModuleParamFormat::Integer
+        | ModuleParamFormat::Decimal
         | ModuleParamFormat::Balance => number,
         ModuleParamFormat::Channel => number - 1.0,
         _ => return None,
@@ -11124,7 +11196,15 @@ fn draw_module_controls(
         }
         let modulation = module_parameter_modulation(graph, node.id, *id);
         let active = control.parameter(*id) >= 0.5;
-        let label = module_toggle_label(kind, *id);
+        let label = if kind == ModuleKind::Granular {
+            if active {
+                "ON"
+            } else {
+                "OFF"
+            }
+        } else {
+            module_toggle_label(kind, *id)
+        };
         let response = ui.put(
             screen,
             egui::Button::new(
@@ -31528,7 +31608,7 @@ mod tests {
     }
 
     #[test]
-    fn granular_card_renders_randomization_controls_and_toggles_freeze_reverse() {
+    fn granular_card_renders_reference_layout_and_toggles_phase_align_warm_start() {
         let dir = std::env::temp_dir()
             .join("AllTogetherPluginTests")
             .join(format!("ui-granular-{}", std::process::id()));
@@ -31607,19 +31687,29 @@ mod tests {
             "Load...",
             "Rec",
             "grains.wav",
-            "Size",
-            "Density",
-            "Pitch",
             "Position",
-            "Scan",
+            "Scan speed",
+            "Grain size",
+            "Grain rate",
+            "Position scatter",
+            "Pitch",
+            "Pitch scatter",
+            "Reverse chance",
+            "Pan",
+            "Stereo scatter",
             "Level",
-            "Freeze",
-            "Reverse",
-            "RANDOMIZATION",
-            "Pos Rnd",
-            "Size Rnd",
-            "Pitch Rnd",
-            "Pan Rnd",
+            "Root note",
+            "Loop start",
+            "Loop end",
+            "Phase align",
+            "Warm start",
+            "Grain sync",
+            "OFF",
+            "1/8",
+            "30.00",
+            "45.00",
+            "85.00",
+            "C3",
         ] {
             assert!(
                 rendered_text_center(&initial, label).is_some(),
@@ -31644,18 +31734,35 @@ mod tests {
                 time + 0.05,
             );
         };
-        let freeze = rendered_text_center(&initial, "Freeze").expect("Freeze toggle");
-        click(&mut state, freeze, 0.10);
+        let node_rect = Rect::from_min_size(
+            pos2(node.position.0, node.position.1),
+            node_size(&node, false),
+        );
+        let layout = module_control_layout(
+            ModuleKind::Granular,
+            module_content_rect(&node, node_rect),
+        );
+        let view = CanvasView {
+            pan: Vec2::ZERO,
+            zoom: state.canvas.zoom,
+        };
+        let toggle_center = |id: u32| {
+            layout
+                .toggles
+                .iter()
+                .find(|(toggle_id, _)| *toggle_id == id)
+                .map(|(_, rect)| rect_to_screen(Pos2::ZERO, view, *rect).center())
+                .expect("granular toggle")
+        };
+        click(&mut state, toggle_center(5), 0.10);
         assert!(
             wait_until(|| control.parameter(5) >= 0.5, Duration::from_secs(5)),
-            "clicking Freeze must enable freeze"
+            "clicking Phase align must enable it"
         );
-        let after_freeze = frame(&mut state, Vec::new(), 0.25);
-        let reverse = rendered_text_center(&after_freeze, "Reverse").expect("Reverse toggle");
-        click(&mut state, reverse, 0.30);
+        click(&mut state, toggle_center(9), 0.30);
         assert!(
-            wait_until(|| control.parameter(7) >= 0.5, Duration::from_secs(5)),
-            "clicking Reverse must enable reverse playback"
+            wait_until(|| control.parameter(9) >= 0.5, Duration::from_secs(5)),
+            "clicking Warm start must enable it"
         );
         slot.deactivate();
         drop(slot);
