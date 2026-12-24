@@ -1485,6 +1485,9 @@ struct CanvasView {
 #[derive(Default)]
 struct ThumbnailEntry {
     path: Option<PathBuf>,
+    /// Scanned plugin class id of the node: shell modules (Waves WaveShell, ...) share one file
+    /// path for several plugins, so the thumbnail cache key must include the class id.
+    plugin_id: Option<String>,
     texture: Option<egui::TextureHandle>,
     source_mtime: Option<SystemTime>,
     /// Last time the on-disk thumbnail file was stat'ed (throttled so continuous repaints do
@@ -4021,9 +4024,17 @@ fn cancel_drag(canvas: &mut CanvasState, graph: &GraphInfo) {
 // Thumbnails
 // ---------------------------------------------------------------------------------------------
 
-fn thumbnail_cache_path(plugin_path: &Path) -> PathBuf {
+fn thumbnail_cache_path(plugin_path: &Path, plugin_id: Option<&str>) -> PathBuf {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     plugin_path.to_string_lossy().to_lowercase().hash(&mut hasher);
+    // Shell modules (Waves WaveShell, multi-plugin CLAP libraries) expose several plugins from
+    // the same file: key the cache by plugin class id as well so each plugin has its own preview.
+    "\0".hash(&mut hasher);
+    plugin_id
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .hash(&mut hasher);
     let hash = hasher.finish();
     std::env::temp_dir()
         .join("AllTogetherPlugin")
@@ -4083,11 +4094,13 @@ fn update_thumbnails(
         let Some(plugin_path) = node.plugin_path.clone() else {
             continue;
         };
-        let cache_path = thumbnail_cache_path(&plugin_path);
+        let plugin_id = node.plugin_id.clone();
+        let cache_path = thumbnail_cache_path(&plugin_path, plugin_id.as_deref());
         let entry = thumbnails.entry(node.id).or_default();
-        if entry.path.as_ref() != Some(&plugin_path) {
+        if entry.path.as_ref() != Some(&plugin_path) || entry.plugin_id != plugin_id {
             *entry = ThumbnailEntry {
                 path: Some(plugin_path),
+                plugin_id,
                 ..Default::default()
             };
         }
@@ -12713,7 +12726,8 @@ fn show_context_menu(
         MenuAction::CaptureThumbnail(id) => {
             if let Some(node) = graph.nodes.iter().find(|node| node.id == id) {
                 if let (Some(editor), Some(plugin_path)) = (&node.editor, &node.plugin_path) {
-                    let cache_path = thumbnail_cache_path(plugin_path);
+                    let cache_path =
+                        thumbnail_cache_path(plugin_path, node.plugin_id.as_deref());
                     match editor.capture(&cache_path) {
                         Ok(()) => {
                             *capture_error = None;
@@ -15215,7 +15229,7 @@ fn draw_macro_strip(
         let node = graph.nodes.iter().find(|node| node.id == node_id)?;
         let editor = node.editor.clone()?;
         let path = node.plugin_path.clone()?;
-        Some((editor, path))
+        Some((editor, path, node.plugin_id.clone()))
     });
     if macro_text_button(
         &mut right_controls_ui,
@@ -15231,8 +15245,8 @@ fn draw_macro_strip(
     .clicked()
     {
         match capture_target {
-            Some((editor, path)) => {
-                let cache_path = thumbnail_cache_path(&path);
+            Some((editor, path, plugin_id)) => {
+                let cache_path = thumbnail_cache_path(&path, plugin_id.as_deref());
                 match editor.capture(&cache_path) {
                     Ok(()) => {
                         state.capture_error = None;
@@ -30911,6 +30925,21 @@ mod tests {
         assert!(collapsed, "collapsed Basic folder must hide its entries");
         slot.deactivate();
         drop(slot);
+    }
+
+    #[test]
+    fn thumbnail_cache_path_separates_classes_sharing_a_shell_path() {
+        let shell = Path::new(r"C:\Program Files\Common Files\VST3\WaveShell1-VST3 17.1_x64.vst3");
+        let magma = thumbnail_cache_path(shell, Some("42545356-4654-6D53-6167-6D61206C696C"));
+        let irlive = thumbnail_cache_path(shell, Some("43545356-4549-6953-726C-697665207374"));
+        let no_id = thumbnail_cache_path(shell, None);
+        assert_ne!(magma, irlive, "each shell plugin needs its own thumbnail cache");
+        assert_ne!(magma, no_id);
+        assert_eq!(
+            magma,
+            thumbnail_cache_path(shell, Some("42545356-4654-6d53-6167-6d61206c696c")),
+            "the class id part of the cache key is case-insensitive"
+        );
     }
 
     #[test]
