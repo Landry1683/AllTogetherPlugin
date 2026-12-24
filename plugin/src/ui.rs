@@ -20905,7 +20905,9 @@ pub fn ui_update(
     // or restore arriving while typing must not overwrite the text field).
     if let Some(graph) = &status.graph {
         sync_title_from_graph(state, &graph.title);
-        // Push hosted parameter defaults to the generic host parameters when the graph is rebuilt.
+        // Align the generic host parameters with the actual current values of their bindings
+        // after a rebuild: host slots are assigned sequentially and may have shifted, so a
+        // stale value from another node must never override the node's own parameter state.
         if state.applied_generation != graph.generation {
             state.applied_generation = graph.generation;
             state.editor_error = None;
@@ -20913,16 +20915,16 @@ pub fn ui_update(
             state.local_error = None;
             state.learn_last_sent = None;
             for info in &graph.params {
-                if info.hosted_id.is_none() || host_params.is_touched(info.index) {
+                if info.hosted_id.is_none() || !info.current_value.is_finite() {
                     continue;
                 }
                 let Some(host_param) = params.generic.get(info.index).map(|p| &p.value) else {
                     continue;
                 };
-                let default = (info.default_normalized as f32).clamp(0.0, 1.0);
-                if (host_param.value() - default).abs() > 1e-6 {
+                let target = (info.current_value as f32).clamp(0.0, 1.0);
+                if (host_param.value() - target).abs() > 1e-6 {
                     setter.begin_set_parameter(host_param);
-                    setter.set_parameter_normalized(host_param, default);
+                    setter.set_parameter_normalized(host_param, target);
                     setter.end_set_parameter(host_param);
                 }
             }

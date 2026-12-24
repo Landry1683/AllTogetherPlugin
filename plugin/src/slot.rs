@@ -3506,6 +3506,14 @@ fn format_mutation_error(plan: &GraphPlan, prefix: &str, error: GraphError) -> S
     }
 }
 
+/// Identity of one exposed host generic parameter binding, stable across graph rebuilds even
+/// when the sequential host slot index changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExposedBindingKey {
+    node_id: NodeId,
+    parameter: ParamId,
+}
+
 /// Background thread that owns the editable graph plan and every hosted plugin outside of the
 /// audio callback.
 struct Loader {
@@ -3551,6 +3559,13 @@ struct Loader {
     /// Coalesces rapid consecutive edits of the same matrix assignment (drag gestures) into a
     /// single undo step.
     last_macro_update: Option<(MacroAssignmentId, Instant)>,
+    /// Identity bound to each generic host parameter slot in the last published graph. Used to
+    /// avoid carrying stale host slot values over to a different node/parameter after the
+    /// sequential slot layout shifts (for example when a plugin is added before modules).
+    last_exposed: [Option<ExposedBindingKey>; EXPOSED_PARAMETER_COUNT],
+    /// True right after a patch restore: the restored generic host parameters belong to the
+    /// restored bindings and may be applied to the fresh nodes.
+    accept_host_snapshot: bool,
 }
 
 impl Loader {
@@ -3591,6 +3606,8 @@ impl Loader {
             macro_router,
             hosted_edit_log,
             last_macro_update: None,
+            last_exposed: [None; EXPOSED_PARAMETER_COUNT],
+            accept_host_snapshot: false,
         }
     }
 
@@ -4768,6 +4785,7 @@ impl Loader {
                     .collect();
                 self.plan = restored;
                 self.pending_place_nodes.clear();
+                self.accept_host_snapshot = true;
                 self.last_connection_gain = None;
                 self.last_module_update = None;
                 self.last_sequencer_update = None;
@@ -5209,6 +5227,15 @@ impl Loader {
         }
         let mut warnings = std::mem::take(&mut self.pending_warnings);
         let host_snapshot = self.host_params.snapshot();
+        let accept_host_snapshot = self.accept_host_snapshot;
+        self.accept_host_snapshot = false;
+        let previous_exposed = self.last_exposed;
+        let mut new_exposed = [None; EXPOSED_PARAMETER_COUNT];
+        let host_binding_current = |slot: usize, node_id: NodeId, parameter: ParamId| -> bool {
+            accept_host_snapshot
+                || previous_exposed.get(slot).copied().flatten()
+                    == Some(ExposedBindingKey { node_id, parameter })
+        };
 
         // Phase 1: reuse live plugin instances that are unaffected by this edit; load every new
         // plugin node (without configuring it yet), restoring its saved state blob when present.
@@ -5486,14 +5513,33 @@ impl Loader {
                     PendingPluginSource::Fresh { .. } => {
                         (param.default_normalized, String::new())
                     }
-                    PendingPluginSource::Reused { live } => live
-                        .param_values
-                        .iter()
-                        .find(|(id, _, _)| *id == param.id)
-                        .map(|(_, value, display)| (*value, display.clone()))
-                        .unwrap_or((param.default_normalized, String::new())),
+                    PendingPluginSource::Reused { live } => {
+                        let cached = live
+                            .param_values
+                            .iter()
+                            .find(|(id, _, _)| *id == param.id)
+                            .map(|(_, value, display)| (*value, display.clone()))
+                            .unwrap_or((param.default_normalized, String::new()));
+                        let previous_slot = previous_exposed.iter().position(|entry| {
+                            *entry
+                                == Some(ExposedBindingKey {
+                                    node_id: plugin.node_id,
+                                    parameter: param.id,
+                                })
+                        });
+                        previous_slot
+                            .filter(|slot| host_snapshot.is_touched(*slot))
+                            .map(|slot| {
+                                (f64::from(host_snapshot.value(slot)), cached.1.clone())
+                            })
+                            .unwrap_or(cached)
+                    }
                 };
                 plugin.bindings[next_slot] = Some(HostedParamBinding { hosted_id: param.id });
+                new_exposed[next_slot] = Some(ExposedBindingKey {
+                    node_id: plugin.node_id,
+                    parameter: param.id,
+                });
                 plugin.exposed.push(ExposedParamInfo {
                     index: next_slot,
                     node_id: Some(plugin.node_id),
@@ -5517,7 +5563,12 @@ impl Loader {
                     live.param_mapping.store_bindings(&plugin.bindings);
                     let mut mask = 0u32;
                     for entry in &plugin.exposed {
-                        if entry.hosted_id.is_none() || !host_snapshot.is_touched(entry.index) {
+                        let Some(hosted_id) = entry.hosted_id else {
+                            continue;
+                        };
+                        if !host_binding_current(entry.index, plugin.node_id, hosted_id)
+                            || !host_snapshot.is_touched(entry.index)
+                        {
                             continue;
                         }
                         let last = live.param_mapping.host_last(entry.index);
@@ -5575,10 +5626,17 @@ impl Loader {
                 }
                 let id = descriptor.id;
                 let mut current = control.parameter(id);
-                if host_snapshot.is_touched(next_slot) {
+                if host_binding_current(next_slot, plan_node.id, id)
+                    && host_snapshot.is_touched(next_slot)
+                {
                     current = host_snapshot.value(next_slot).clamp(0.0, 1.0);
                     control.set_parameter(id, current);
                 }
+                let binding_key = ExposedBindingKey {
+                    node_id: plan_node.id,
+                    parameter: id,
+                };
+                new_exposed[next_slot] = Some(binding_key);
                 bindings.push(ModuleHostBinding {
                     parameter: id,
                     host_slot: next_slot,
@@ -5773,7 +5831,12 @@ impl Loader {
                         let Some(hosted_id) = entry.hosted_id else {
                             continue;
                         };
-                        if host_snapshot.is_touched(entry.index) {
+                        if host_binding_current(
+                            entry.index,
+                            plugin.node_id,
+                            hosted_id,
+                        ) && host_snapshot.is_touched(entry.index)
+                        {
                             let value = host_snapshot.value(entry.index).clamp(0.0, 1.0) as f64;
                             instance.set_parameter(hosted_id, value).map_err(|err| {
                                 tr_fmt!(
@@ -6293,6 +6356,7 @@ impl Loader {
         self.live_plugins = new_live;
         self.plan.connections = kept_connections;
         self.built_plan = Some(self.plan.clone());
+        self.last_exposed = new_exposed;
         self.persist_plan();
         let warning_message = if warnings.is_empty() {
             None
@@ -12990,5 +13054,103 @@ mod tests {
         slot.deactivate();
         drop(slot);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adding_plugin_preserves_existing_module_and_new_plugin_parameters() {
+        let Some(gain_path) = bundled_path("gain.vst3") else {
+            return;
+        };
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), noop_edit());
+        slot.activate(48_000.0, 64);
+        let _ = wait_graph(&slot, "default graph", |graph| graph.nodes.len() == 2);
+        slot.shared()
+            .request_add_module_at(ModuleKind::Granular, Some((320.0, 120.0)));
+        let graph = wait_graph(&slot, "granular added", |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.module_kind == Some(ModuleKind::Granular))
+        });
+        let granular = graph
+            .nodes
+            .iter()
+            .find(|node| node.module_kind == Some(ModuleKind::Granular))
+            .expect("granular node")
+            .clone();
+        let control = granular.module.clone().expect("granular control");
+        let defaults = ModuleState::default_for(ModuleKind::Granular).params;
+
+        // Simulate parameter edits made through the UI (module value + generic host slot sync).
+        // Before any plugin exists, Granular occupies host slots 0..23.
+        for (parameter, value) in [(1u32, 0.25f32), (3, 0.7), (18, 0.2)] {
+            slot.shared()
+                .request_set_module_parameter(granular.id, parameter, value);
+            assert!(wait_until(
+                || (control.parameter(parameter) - value).abs() < 1e-4,
+                Duration::from_secs(5)
+            ));
+            host.store(parameter as usize - 1, value, true);
+        }
+        let expected = control.state().params.clone();
+        assert_eq!(expected.len(), defaults.len());
+
+        // Adding a plugin puts its exposed parameters before the module parameters, shifting
+        // Granular to different generic host slots.
+        slot.shared()
+            .request_add_plugin_at(gain_path, Some((40.0, 300.0)));
+        let after = wait_graph(&slot, "gain added", |graph| {
+            graph.nodes.len() == 4
+                && graph.nodes.iter().any(|node| node.kind == NodeKind::Plugin)
+        });
+
+        // Every Granular parameter must keep its value despite the host slot shift.
+        let restored = control.state().params;
+        for (index, (actual, wanted)) in restored.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (actual - wanted).abs() < 1e-5,
+                "Granular parameter {} changed after adding a plugin: {actual} vs {wanted}",
+                index + 1
+            );
+        }
+        for descriptor in ModuleKind::Granular.parameters() {
+            if let Some(info) = after.params.iter().find(|info| {
+                info.node_id == Some(granular.id) && info.hosted_id == Some(descriptor.id)
+            }) {
+                assert!(
+                    (info.current_value as f32 - expected[descriptor.id as usize - 1]).abs()
+                        < 1e-4,
+                    "exposed Granular parameter {} must report the preserved value",
+                    descriptor.id
+                );
+            }
+        }
+
+        // The newly loaded plugin must start from its own defaults, not from the stale generic
+        // host value left in slot 0 by the old Granular parameter layout.
+        let gain_id = after
+            .nodes
+            .iter()
+            .find(|node| node.kind == NodeKind::Plugin)
+            .expect("gain node")
+            .id;
+        let gain_params: Vec<_> = after
+            .params
+            .iter()
+            .filter(|info| info.node_id == Some(gain_id) && info.hosted_id.is_some())
+            .collect();
+        assert!(!gain_params.is_empty(), "gain plugin must expose parameters");
+        for info in gain_params {
+            assert!(
+                (info.current_value - info.default_normalized).abs() < 1e-3,
+                "new plugin parameter {} must keep its default ({}), got {}",
+                info.title,
+                info.default_normalized,
+                info.current_value
+            );
+        }
+        slot.deactivate();
+        drop(slot);
     }
 }
