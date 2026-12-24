@@ -622,8 +622,9 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
     through 100 % (normal) to 200 % (wide, side signal doubled).
   - **Amplitude Envelope**: `Amp attack` (1–5000 ms), `Amp decay` (1–5000 ms), `Amp sustain`
     (0–100 %) and `Amp release` (1–5000 ms) shape each MIDI note; the envelope is applied per
-    sample to every grain of the note, note-off enters the release stage and grains keep
-    sounding until both the release and their grain window finish.
+    sample to every grain of the note, and during the release stage the note keeps spawning
+    grains at its normal grain rate while the envelope ramps down to silence over the configured
+    release time.
   - **Root note, Phase align, Warm start and Grain sync**: `Root note` is the MIDI note that
     plays the sample at its original pitch (note name with octave); `Phase align` snaps grain
     start positions to the root-note cycle so overlapping grains stay in phase; `Warm start`

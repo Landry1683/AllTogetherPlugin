@@ -10066,8 +10066,9 @@ impl GranularModule {
     fn note_off(&mut self, key: u8) {
         for note in &mut self.notes {
             if note.active && note.held && note.key == key {
+                // Keep spawning grains during the amplitude release stage; only stop spawning
+                // once the envelope reaches silence and marks the note inactive.
                 note.held = false;
-                note.spawn_accum = 0.0;
             }
         }
     }
@@ -10101,7 +10102,7 @@ impl GranularModule {
             return;
         }
         let note = self.notes[note_slot];
-        if !note.active || !note.held {
+        if !note.active || (!note.held && note.envelope_stage != GRANULAR_ENV_RELEASE) {
             return;
         }
         let sample_rate = self.sample_rate as f32;
@@ -10143,7 +10144,7 @@ impl GranularModule {
         let active_notes = self
             .notes
             .iter()
-            .filter(|note| note.active && note.held)
+            .filter(|note| note.active)
             .count()
             .max(1) as f32;
         let velocity_gain = 1.0 - rt.velocity_sensitivity * (1.0 - note.velocity);
@@ -10345,10 +10346,15 @@ impl BuiltinModule for GranularModule {
             // Every held MIDI note drives its own grain stream at the effective grain rate,
             // pitched relative to Root note by its note number.
             for note_slot in 0..GRANULAR_MAX_NOTES {
-                if !self.notes[note_slot].active || !self.notes[note_slot].held {
+                let note = self.notes[note_slot];
+                if !note.active {
                     continue;
                 }
-                if !self.notes[note_slot].warm_started {
+                let releasing = note.envelope_stage == GRANULAR_ENV_RELEASE;
+                if !note.held && !releasing {
+                    continue;
+                }
+                if note.held && !note.warm_started {
                     self.notes[note_slot].warm_started = true;
                     if warm_start && rt.region_frames > 0 {
                         let overlap = (rt.spawn_rate_hz * rt.size_sec).max(1.0);
@@ -13962,7 +13968,7 @@ mod tests {
         let _ = stereo_block(&mut *module, &params, &note_off(64), 256);
         let _ = stereo_block(&mut *module, &params, &note_off(67), 256);
         let mut last = vec![0.0f32; 256];
-        for _ in 0..120 {
+        for _ in 0..160 {
             let (left, _) = stereo_block(&mut *module, &params, &[], 256);
             last = left;
         }
@@ -14165,6 +14171,108 @@ mod tests {
         assert!(
             (side_wide / side_normal - 4.0).abs() < 0.2,
             "Width 200 % must double the side amplitude (4x energy): {side_wide} vs {side_normal}"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn granular_release_respects_long_release_time() {
+        let path = write_test_sample("granular-release", 48_000);
+        let state = ModuleState {
+            sample: path.to_string_lossy().into_owned(),
+            ..ModuleState::default_for(ModuleKind::Granular)
+        };
+        let mut params = state.params.clone();
+        let set_plain = |params: &mut Vec<f32>, id: u32, plain: f64| {
+            params[id as usize - 1] =
+                module_parameter_normalized(ModuleKind::Granular, id, plain);
+        };
+        set_plain(&mut params, 1, 20.0); // 20 ms grains
+        set_plain(&mut params, 2, 45.0); // free grain rate
+        set_plain(&mut params, 3, 50.0); // centre position
+        set_plain(&mut params, 8, 0.0); // no position random
+        set_plain(&mut params, 10, 0.0); // no pitch random
+        set_plain(&mut params, 11, 0.0); // no stereo random
+        params[16] = 0.0; // Grain sync = Free
+        set_plain(&mut params, 20, 1.0); // fast attack
+        set_plain(&mut params, 21, 1.0); // fast decay
+        set_plain(&mut params, 22, 100.0); // full sustain
+        set_plain(&mut params, 23, 2000.0); // 2 s release
+        let note_on = |key: u8, velocity: f32| {
+            vec![vec![MidiEvent::NoteOn {
+                offset: 0,
+                channel: 0,
+                key,
+                velocity,
+                note_id: None,
+            }]]
+        };
+        let note_off = |key: u8| {
+            vec![vec![MidiEvent::NoteOff {
+                offset: 0,
+                channel: 0,
+                key,
+                velocity: 0.0,
+                note_id: None,
+            }]]
+        };
+        let control = Arc::new(ModuleControl::new(&state));
+        let mut module = GranularModule::new(Arc::clone(&control));
+        module.configure(48_000.0, 256).expect("configure");
+        for block in 0..20 {
+            let midi = if block == 0 {
+                note_on(60, 1.0)
+            } else {
+                Vec::new()
+            };
+            let _ = stereo_block(&mut module, &params, &midi, 256);
+        }
+        let held_note = module
+            .notes
+            .iter()
+            .find(|note| note.active && note.held)
+            .expect("held note");
+        assert!(
+            held_note.envelope_level > 0.95,
+            "sustain level must be reached before note-off: {}",
+            held_note.envelope_level
+        );
+
+        let mut peak_half_second = 0.0f32;
+        let mut peak_late_release = 0.0f32;
+        let mut last_peak = 0.0f32;
+        for block in 0..440 {
+            let midi = if block == 0 {
+                note_off(60)
+            } else {
+                Vec::new()
+            };
+            let (left, right) = stereo_block(&mut module, &params, &midi, 256);
+            let peak = peak_of(&left).max(peak_of(&right));
+            let time = (block + 1) as f32 * 256.0 / 48_000.0;
+            if (0.4..=0.6).contains(&time) {
+                peak_half_second = peak_half_second.max(peak);
+            }
+            if (1.4..=1.6).contains(&time) {
+                peak_late_release = peak_late_release.max(peak);
+            }
+            last_peak = peak;
+        }
+        assert!(
+            peak_half_second > 0.01,
+            "2000 ms release must keep sounding 0.5 s after note-off (peak {peak_half_second})"
+        );
+        assert!(
+            peak_late_release > 0.005,
+            "2000 ms release must still be audible 1.5 s after note-off (peak {peak_late_release})"
+        );
+        assert!(
+            last_peak < 1e-4,
+            "release must reach silence after 2 s (last peak {last_peak})"
+        );
+        assert!(
+            module.notes.iter().all(|note| !note.active),
+            "released note must finish its envelope"
         );
         let _ = std::fs::remove_file(path);
     }
