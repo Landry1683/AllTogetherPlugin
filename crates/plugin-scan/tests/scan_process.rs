@@ -108,6 +108,72 @@ fn compile_fixture_dll(tag: &str, factory_body: &str) -> PathBuf {
     plugin_path
 }
 
+/// Compiles a tiny fake scanner executable that always writes an empty plugin list (`[]`).
+fn compile_empty_scanner_exe(tag: &str) -> PathBuf {
+    let dir = temp_dir(tag);
+    let source_path = dir.join("empty_scanner.rs");
+    let source = r#"
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut output = None;
+    let mut index = 1;
+    while index < args.len() {
+        if args[index] == "--output" && index + 1 < args.len() {
+            output = Some(args[index + 1].clone());
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    let path = output.expect("--output argument");
+    std::fs::write(path, "[]").expect("write empty scan result");
+}
+"#;
+    fs::write(&source_path, source).expect("write empty scanner source");
+    let exe_path = dir.join("empty_scanner.exe");
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let output = Command::new(rustc)
+        .args(["--crate-type", "bin", "--edition=2021", "-O"])
+        .arg(&source_path)
+        .arg("-o")
+        .arg(&exe_path)
+        .output()
+        .expect("run rustc for empty scanner fixture");
+    assert!(
+        output.status.success(),
+        "rustc empty scanner fixture failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    exe_path
+}
+
+#[test]
+fn empty_plugin_shell_is_skipped_without_failed_entry() {
+    let scanner = compile_empty_scanner_exe("empty_shell_scanner");
+    let dir = temp_dir("empty_shell_plugin");
+    let module_path = dir.join("WaveShell1-VST3 14.21_x64.vst3");
+    fs::write(&module_path, b"empty shell").expect("write empty shell");
+    let plugin = DiscoveredPlugin {
+        path: module_path,
+        format: PluginFormat::Vst3,
+    };
+    let mut batches = 0usize;
+    let entries = scan_plugins(
+        &scanner,
+        std::slice::from_ref(&plugin),
+        Duration::from_secs(5),
+        &no_cancel,
+        &mut |_, _, _| {},
+        &mut |entries: &[CacheEntry]| {
+            if !entries.is_empty() {
+                batches += 1;
+            }
+        },
+    );
+    assert!(entries.is_empty(), "{entries:#?}");
+    assert_eq!(batches, 0, "an empty shell must not emit a cache entry");
+}
+
 #[test]
 fn scan_process_extracts_metadata_for_vst3_and_clap() {
     let list = vec![

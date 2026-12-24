@@ -74,10 +74,23 @@ pub fn plugin_format_from_path(path: &Path) -> Option<PluginFormat> {
 ///
 /// This is the backend selection point used by the host plugin and `host-cli`; callers only see
 /// the format-agnostic [`PluginInstance`] trait. Must not be called from the audio thread.
+///
+/// When the module exposes several plugin classes (VST3 shells such as Waves WaveShell, CLAP
+/// libraries with multiple descriptors), the first one is selected. Use [`load_plugin_with_id`]
+/// to select a specific class by its scanned `plugin_id`.
 pub fn load_plugin(path: &Path) -> Result<Box<dyn PluginInstance>> {
+    load_plugin_with_id(path, "")
+}
+
+/// Loads the plugin class identified by `plugin_id` from `path` (extension-selected backend).
+///
+/// `plugin_id` is the identifier recorded by the scanner: the 16-byte VST3 class id (formatted
+/// as `XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX`, case-insensitive, hyphens optional) or the exact
+/// CLAP plugin id. An empty id selects the first plugin class of the module.
+pub fn load_plugin_with_id(path: &Path, plugin_id: &str) -> Result<Box<dyn PluginInstance>> {
     match plugin_format_from_path(path) {
-        Some(PluginFormat::Vst3) => load_vst3(path),
-        Some(PluginFormat::Clap) => load_clap(path),
+        Some(PluginFormat::Vst3) => load_vst3(path, plugin_id),
+        Some(PluginFormat::Clap) => load_clap(path, plugin_id),
         None => Err(HostError::Unsupported(crate::tr_fmt!(
             "unsupported plugin format for '{}' (expected .vst3 or .clap)",
             "format de plugin non pris en charge pour '{}' (attendu .vst3 ou .clap)",
@@ -87,12 +100,12 @@ pub fn load_plugin(path: &Path) -> Result<Box<dyn PluginInstance>> {
 }
 
 #[cfg(feature = "vst3")]
-fn load_vst3(path: &Path) -> Result<Box<dyn PluginInstance>> {
-    Ok(Box::new(Vst3Instance::load(path)?))
+fn load_vst3(path: &Path, plugin_id: &str) -> Result<Box<dyn PluginInstance>> {
+    Ok(Box::new(Vst3Instance::load_with_id(path, plugin_id)?))
 }
 
 #[cfg(not(feature = "vst3"))]
-fn load_vst3(path: &Path) -> Result<Box<dyn PluginInstance>> {
+fn load_vst3(path: &Path, _plugin_id: &str) -> Result<Box<dyn PluginInstance>> {
     Err(HostError::Unsupported(crate::tr_fmt!(
         "VST3 support is not compiled into host-core (path '{}')",
         "le support VST3 n'est pas compilé dans host-core (chemin '{}')",
@@ -101,12 +114,12 @@ fn load_vst3(path: &Path) -> Result<Box<dyn PluginInstance>> {
 }
 
 #[cfg(feature = "clap")]
-fn load_clap(path: &Path) -> Result<Box<dyn PluginInstance>> {
-    Ok(Box::new(ClapInstance::load(path)?))
+fn load_clap(path: &Path, plugin_id: &str) -> Result<Box<dyn PluginInstance>> {
+    Ok(Box::new(ClapInstance::load_with_id(path, plugin_id)?))
 }
 
 #[cfg(not(feature = "clap"))]
-fn load_clap(path: &Path) -> Result<Box<dyn PluginInstance>> {
+fn load_clap(path: &Path, _plugin_id: &str) -> Result<Box<dyn PluginInstance>> {
     Err(HostError::Unsupported(crate::tr_fmt!(
         "CLAP support is not compiled into host-core (path '{}')",
         "le support CLAP n'est pas compilé dans host-core (chemin '{}')",

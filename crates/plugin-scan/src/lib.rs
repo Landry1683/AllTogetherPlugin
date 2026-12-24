@@ -718,9 +718,8 @@ pub fn scan_plugin_process(
     let outcome = if status.success() {
         match fs::read(&output_path) {
             Ok(bytes) => match serde_json::from_slice::<Vec<ScannedPlugin>>(&bytes) {
-                Ok(plugins) if plugins.is_empty() => ScanOneOutcome::Failed(
-                    tr("the module exposes no audio plugin", "le module n'expose aucun plugin audio").to_string(),
-                ),
+                // A module exposing no plugin class (empty shell) contributes no cache entry
+                // instead of being reported as a scan failure.
                 Ok(plugins) => ScanOneOutcome::Success(plugins),
                 Err(err) => ScanOneOutcome::Failed(failure_with_stderr(
                     host_core::tr_fmt!(
@@ -776,8 +775,10 @@ pub fn scan_plugins(
             ScanOneOutcome::Failed(reason) => vec![CacheEntry::failed(plugin, reason)],
             ScanOneOutcome::Cancelled => break,
         };
-        on_batch(&batch);
-        all_entries.extend(batch);
+        if !batch.is_empty() {
+            on_batch(&batch);
+            all_entries.extend(batch);
+        }
     }
     all_entries
 }

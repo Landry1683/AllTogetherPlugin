@@ -411,9 +411,16 @@ pub struct ClapInstance {
 impl ClapInstance {
     /// Loads the first plugin exposed by the CLAP library at `path` (`.clap` file).
     pub fn load(path: &Path) -> Result<Self> {
+        Self::load_with_id(path, "")
+    }
+
+    /// Loads the CLAP plugin identified by `plugin_id` from the library at `path` (`.clap`
+    /// file). An empty `plugin_id` selects the first plugin descriptor with an id and a name.
+    pub fn load_with_id(path: &Path, plugin_id: &str) -> Result<Self> {
         let binary: PathBuf = resolve_clap_binary(path)?;
         let entry = load_entry(&binary)?;
 
+        let wanted = plugin_id.trim();
         let (plugin_id_cstr, name, vendor, version) = {
             let factory = entry.get_plugin_factory().ok_or_else(|| {
                 HostError::Other(tr_fmt!(
@@ -422,12 +429,31 @@ impl ClapInstance {
                     binary.display()
                 ))
             })?;
-            let descriptor = factory
-                .plugin_descriptors()
-                .find(|descriptor| descriptor.id().is_some() && descriptor.name().is_some())
-                .ok_or_else(|| {
+            let descriptor = if wanted.is_empty() {
+                factory
+                    .plugin_descriptors()
+                    .find(|descriptor| descriptor.id().is_some() && descriptor.name().is_some())
+            } else {
+                factory
+                    .plugin_descriptors()
+                    .find(|descriptor| {
+                        descriptor
+                            .id()
+                            .is_some_and(|id| id.to_bytes() == wanted.as_bytes())
+                    })
+            }
+            .ok_or_else(|| {
+                if wanted.is_empty() {
                     HostError::Other(tr_fmt!("no CLAP plugin in '{}'", "aucun plugin CLAP dans '{}'", binary.display()))
-                })?;
+                } else {
+                    HostError::Other(tr_fmt!(
+                        "CLAP plugin '{}' not found in '{}'",
+                        "plugin CLAP '{}' introuvable dans '{}'",
+                        wanted,
+                        binary.display()
+                    ))
+                }
+            })?;
             let id = descriptor
                 .id()
                 .map(|id| id.to_owned())

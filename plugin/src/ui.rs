@@ -733,6 +733,8 @@ enum BrowserRowAction {
 #[derive(Clone, Debug)]
 struct BrowserDrag {
     path: PathBuf,
+    /// Scanned plugin class id (VST3 class id or CLAP plugin id) of the dragged entry.
+    plugin_id: String,
     name: String,
     /// Set when dragging a built-in module entry instead of a plugin file.
     module_kind: Option<ModuleKind>,
@@ -19518,6 +19520,7 @@ fn apply_browser_action(
                 state.browser_selected = Some(browser::favorite_key(entry));
                 state.browser_drag = Some(BrowserDrag {
                     path: PathBuf::from(&entry.path),
+                    plugin_id: entry.plugin_id.clone(),
                     name: entry.name.clone(),
                     module_kind: browser_entry_module_kind(entry),
                 });
@@ -19529,7 +19532,11 @@ fn apply_browser_action(
                 if let Some(kind) = browser_entry_module_kind(entry) {
                     shared.request_add_module_at(kind, position);
                 } else {
-                    shared.request_add_plugin_at(PathBuf::from(&entry.path), position);
+                    shared.request_add_plugin_with_id(
+                        PathBuf::from(&entry.path),
+                        entry.plugin_id.clone(),
+                        position,
+                    );
                 }
             }
         }
@@ -20189,7 +20196,11 @@ fn handle_browser_drag(ctx: &egui::Context, state: &mut UiState, shared: &Arc<Sl
                 if let Some(kind) = drag.module_kind {
                     shared.request_add_module_at(kind, Some(position));
                 } else {
-                    shared.request_add_plugin_at(drag.path.clone(), Some(position));
+                    shared.request_add_plugin_with_id(
+                        drag.path.clone(),
+                        drag.plugin_id.clone(),
+                        Some(position),
+                    );
                 }
             }
         }
@@ -21297,12 +21308,19 @@ mod tests {
             .join("gain.vst3")
             .to_string_lossy()
             .into_owned();
+        // The browser now passes the scanned class id when adding a plugin, so the fixture must
+        // carry the real VST3 class id of the bundled gain module.
+        let gain_id = host_core::list_vst3_classes(Path::new(&gain_path))
+            .ok()
+            .and_then(|classes| classes.into_iter().find(|class| class.is_audio_module()))
+            .map(|class| class.cid_hex())
+            .unwrap_or_else(|| "id.gain.vst3".to_string());
         let entries = vec![
             browser_test_entry(
                 "Gain",
                 "Vendor B",
                 "VST3",
-                "id.gain.vst3",
+                &gain_id,
                 plugin_scan::PluginCategory::Effect,
                 gain_path,
             ),

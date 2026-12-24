@@ -103,6 +103,39 @@ fn lists_gain_classes() {
 }
 
 #[test]
+fn loads_vst3_class_selected_by_id() {
+    let Some(path) = gain_bundle() else {
+        return;
+    };
+    let classes = list_vst3_classes(&path).expect("list classes");
+    let gain = classes
+        .iter()
+        .find(|class| class.is_audio_module())
+        .expect("an audio module class");
+    let id = gain.cid_hex();
+
+    // Exact id (as stored by the scanner) and hyphen-less / lowercase variants both select it.
+    let plugin = host_core::load_plugin_with_id(&path, &id).expect("load gain by id");
+    assert_eq!(plugin.info().name, gain.name);
+    assert_eq!(plugin.info().plugin_id, id);
+    drop(plugin);
+    let compact: String = id.chars().filter(|ch| *ch != '-').collect();
+    let plugin = host_core::load_plugin_with_id(&path, &compact.to_ascii_lowercase())
+        .expect("load gain by normalized id");
+    assert_eq!(plugin.info().name, gain.name);
+    drop(plugin);
+
+    let err = match host_core::load_plugin_with_id(&path, "00000000-0000-0000-0000-000000000000") {
+        Ok(_) => panic!("unknown class id must fail"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("not found"),
+        "unknown class id error should be explicit: {err}"
+    );
+}
+
+#[test]
 fn gain_parameter_state_and_processing() {
     let Some(path) = gain_bundle() else {
         return;

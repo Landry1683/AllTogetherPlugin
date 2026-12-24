@@ -101,6 +101,30 @@ fn lists_gain_classes() {
 }
 
 #[test]
+fn loads_clap_plugin_selected_by_id() {
+    let Some(path) = gain_clap() else {
+        return;
+    };
+    let classes = list_clap_classes(&path).expect("list classes");
+    let gain = classes
+        .iter()
+        .find(|class| class.id == "com.moist-plugins-gmbh.gain")
+        .expect("Gain class");
+    let plugin = ClapInstance::load_with_id(&path, &gain.id).expect("load gain by id");
+    assert_eq!(plugin.info().name, "Gain");
+    assert_eq!(plugin.info().plugin_id, gain.id);
+    drop(plugin);
+    let err = match ClapInstance::load_with_id(&path, "com.example.missing") {
+        Ok(_) => panic!("unknown CLAP id must fail"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("not found"),
+        "unknown CLAP id error should be explicit: {err}"
+    );
+}
+
+#[test]
 fn gain_parameter_state_and_processing() {
     let Some(path) = gain_clap() else {
         return;

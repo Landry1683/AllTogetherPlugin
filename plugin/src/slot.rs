@@ -1426,6 +1426,8 @@ pub enum LoaderCommand {
     Deactivate,
     AddPlugin {
         path: PathBuf,
+        /// Scanned plugin class id (VST3 class id or CLAP plugin id); empty selects the first.
+        plugin_id: String,
         position: Option<(f32, f32)>,
     },
     AddMixer {
@@ -1661,7 +1663,22 @@ impl SlotShared {
     /// Asks the loader thread to add a plugin node for `path` at `position` (canvas coordinates,
     /// `None` for an automatic position).
     pub fn request_add_plugin_at(&self, path: PathBuf, position: Option<(f32, f32)>) {
-        self.send(LoaderCommand::AddPlugin { path, position });
+        self.request_add_plugin_with_id(path, String::new(), position);
+    }
+
+    /// Asks the loader thread to add the plugin class `plugin_id` of `path` at `position`.
+    /// Needed for shell modules (e.g. Waves WaveShell) that expose several classes from one file.
+    pub fn request_add_plugin_with_id(
+        &self,
+        path: PathBuf,
+        plugin_id: String,
+        position: Option<(f32, f32)>,
+    ) {
+        self.send(LoaderCommand::AddPlugin {
+            path,
+            plugin_id,
+            position,
+        });
     }
 
     /// Asks the loader thread to add a mixer node with `lanes` lanes at an automatic position.
@@ -3696,7 +3713,11 @@ impl Loader {
                     status.graph = None;
                 });
             }
-            LoaderCommand::AddPlugin { path, position } => {
+            LoaderCommand::AddPlugin {
+                path,
+                plugin_id,
+                position,
+            } => {
                 let Some(format) = host_core::plugin_format_from_path(&path) else {
                     self.report_error(tr_fmt!(
                         "Unsupported format (VST3 and CLAP only): {}", "Format non pris en charge (VST3 et CLAP seulement) : {}",
@@ -3721,7 +3742,7 @@ impl Loader {
                         kind: PlanKind::Plugin(PluginPlan {
                             path,
                             format: format.as_str().to_string(),
-                            plugin_id: String::new(),
+                            plugin_id,
                             state: None,
                             audio_inputs: Vec::new(),
                             audio_outputs: Vec::new(),
@@ -5190,7 +5211,7 @@ impl Loader {
                     continue;
                 }
             }
-            match host_core::load_plugin(&plugin_plan.path) {
+            match host_core::load_plugin_with_id(&plugin_plan.path, &plugin_plan.plugin_id) {
                 Ok(mut instance) => {
                     if let Some(blob) = plugin_plan.state.as_deref() {
                         if let Err(err) = instance.set_state(blob) {
@@ -12537,6 +12558,72 @@ mod tests {
         slot.deactivate();
         drop(slot);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_plugin_uses_the_scanned_plugin_class_id() {
+        let Some(vst3_path) = bundled_path("gain.vst3") else {
+            return;
+        };
+        let gain_id = host_core::list_vst3_classes(&vst3_path)
+            .expect("list gain classes")
+            .into_iter()
+            .find(|class| class.is_audio_module())
+            .expect("gain audio module class")
+            .cid_hex();
+        let host = Arc::new(HostParamState::new());
+        let mut slot = PluginSlot::new(Arc::clone(&host), noop_edit());
+        slot.activate(48_000.0, 64);
+        let _ = wait_graph(&slot, "default graph", |graph| graph.nodes.len() == 2);
+        slot.shared().request_add_plugin_with_id(
+            vst3_path.clone(),
+            gain_id.clone(),
+            Some((300.0, 80.0)),
+        );
+        let graph = wait_graph(&slot, "gain added by id", |graph| {
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.kind == NodeKind::Plugin)
+        });
+        let node = graph
+            .nodes
+            .iter()
+            .find(|node| node.kind == NodeKind::Plugin)
+            .expect("gain node");
+        assert_eq!(node.plugin_id.as_deref(), Some(gain_id.as_str()));
+        assert_eq!(node.name, "Gain");
+
+        // An unknown class id is rejected instead of loading another class of the module.
+        slot.shared().request_add_plugin_with_id(
+            vst3_path,
+            "00000000-0000-0000-0000-000000000000".to_string(),
+            Some((520.0, 80.0)),
+        );
+        assert!(
+            wait_until(
+                || slot
+                    .shared()
+                    .status()
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("not found")),
+                Duration::from_secs(5)
+            ),
+            "unknown class id should report an explicit error"
+        );
+        let graph = slot.shared().status().graph.expect("graph after failed add");
+        assert_eq!(
+            graph
+                .nodes
+                .iter()
+                .filter(|node| node.kind == NodeKind::Plugin)
+                .count(),
+            1,
+            "the failed add must not leave an extra plugin node"
+        );
+        slot.deactivate();
+        drop(slot);
     }
 
     #[test]

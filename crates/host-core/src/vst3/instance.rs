@@ -45,8 +45,18 @@ pub struct Vst3Instance {
     plug_frame: Option<ComPtr<IPlugFrame>>,
     editor: Option<Arc<Vst3Editor>>,
     connections: Option<(ComPtr<IConnectionPoint>, ComPtr<IConnectionPoint>)>,
+    /// Complete audio bus layout declared by the plugin, including zero-channel placeholder buses
+    /// (for example Waves instruments expose a "0 In" input bus with 0 channels). Used to call
+    /// the plugin with its exact bus count.
     input_buses: Vec<AudioBusInfo>,
     output_buses: Vec<AudioBusInfo>,
+    /// Real (non-zero-channel) buses exposed to the host graph and to `process()`.
+    host_input_buses: Vec<AudioBusInfo>,
+    host_output_buses: Vec<AudioBusInfo>,
+    /// For each full bus, the index of the exposed bus carrying its buffers (`None` for
+    /// zero-channel placeholder buses).
+    input_full_to_host: Vec<Option<usize>>,
+    output_full_to_host: Vec<Option<usize>>,
     midi_input_ports: Vec<MidiPortInfo>,
     midi_output_ports: Vec<MidiPortInfo>,
     midi_mapping: Option<ComPtr<IMidiMapping>>,
@@ -122,18 +132,62 @@ fn zeroed_audio_bus(channels: usize) -> AudioBusBuffers {
     bus
 }
 
+/// Normalizes a VST3 class id for comparison: lowercase hexadecimal digits only (ignores
+/// hyphens, braces and whitespace, so any usual UUID formatting matches).
+fn normalize_vst3_class_id(id: &str) -> String {
+    id.chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect()
+}
+
+/// Selects the audio module class matching `plugin_id`, or the first audio module class when
+/// `plugin_id` is empty. Shell modules (Waves WaveShell, ...) expose several plugin classes in
+/// one binary; selecting by id is required to load the plugin the user actually chose.
+fn select_audio_module_class(
+    path: &Path,
+    classes: Vec<Vst3ClassInfo>,
+    plugin_id: &str,
+) -> Result<Vst3ClassInfo> {
+    let wanted = normalize_vst3_class_id(plugin_id);
+    if wanted.is_empty() {
+        return classes
+            .into_iter()
+            .find(Vst3ClassInfo::is_audio_module)
+            .ok_or_else(|| HostError::NoAudioModuleClass(path.to_path_buf()));
+    }
+    classes
+        .into_iter()
+        .filter(Vst3ClassInfo::is_audio_module)
+        .find(|class| normalize_vst3_class_id(&class.cid_hex()) == wanted)
+        .ok_or_else(|| {
+            HostError::Other(crate::tr_fmt!(
+                "plugin class '{}' not found in '{}'",
+                "classe de plugin '{}' introuvable dans '{}'",
+                plugin_id,
+                path.display()
+            ))
+        })
+}
+
 impl Vst3Instance {
     /// Loads the VST3 plugin at `path` (bundle directory or binary) and selects its first
     /// `Audio Module Class`.
     pub fn load(path: &Path) -> Result<Self> {
+        Self::load_with_id(path, "")
+    }
+
+    /// Loads the VST3 plugin class identified by `plugin_id` from `path` (bundle directory or
+    /// binary). An empty `plugin_id` selects the first `Audio Module Class`.
+    pub fn load_with_id(path: &Path, plugin_id: &str) -> Result<Self> {
         let binary_path = resolve_vst3_binary(path)?;
         let library = LoadedLibrary::load(&binary_path)?;
         let factory = library.get_factory()?;
         let classes = read_classes(&factory)?;
-        let class = classes
-            .into_iter()
-            .find(Vst3ClassInfo::is_audio_module)
-            .ok_or_else(|| HostError::NoAudioModuleClass(path.to_path_buf()))?;
+        if classes.is_empty() && normalize_vst3_class_id(plugin_id).is_empty() {
+            return Err(HostError::NoAudioModuleClass(path.to_path_buf()));
+        }
+        let class = select_audio_module_class(path, classes, plugin_id)?;
         // On error, locals drop in reverse order: factory before library.
         Self::from_factory(binary_path, library, factory, class)
     }
@@ -197,6 +251,10 @@ impl Vst3Instance {
             connections: None,
             input_buses: Vec::new(),
             output_buses: Vec::new(),
+            host_input_buses: Vec::new(),
+            host_output_buses: Vec::new(),
+            input_full_to_host: Vec::new(),
+            output_full_to_host: Vec::new(),
             midi_input_ports: Vec::new(),
             midi_output_ports: Vec::new(),
             midi_mapping: None,
@@ -324,8 +382,7 @@ impl Vst3Instance {
         })?;
         self.processor = Some(processor);
 
-        self.input_buses = query_audio_buses(&component, BusDirections_::kInput as i32)?;
-        self.output_buses = query_audio_buses(&component, BusDirections_::kOutput as i32)?;
+        self.refresh_bus_layout(&component)?;
         self.midi_input_ports = query_midi_ports(&component, BusDirections_::kInput as i32)?;
         self.midi_output_ports = query_midi_ports(&component, BusDirections_::kOutput as i32)?;
         self.midi_mapping = controller.cast::<IMidiMapping>();
@@ -345,6 +402,23 @@ impl Vst3Instance {
             self.info.name.clone(),
             preloaded_externally,
         )));
+        Ok(())
+    }
+
+    /// Re-reads the audio bus layout from the plugin and derives the exposed (non-zero-channel)
+    /// bus list used by the host graph. Zero-channel placeholder buses stay in the full layout so
+    /// `process()` can still report the plugin's exact bus count.
+    fn refresh_bus_layout(&mut self, component: &ComPtr<IComponent>) -> Result<()> {
+        let input_buses = query_audio_buses(component, BusDirections_::kInput as i32)?;
+        let output_buses = query_audio_buses(component, BusDirections_::kOutput as i32)?;
+        let (host_input_buses, input_full_to_host) = host_bus_view(&input_buses);
+        let (host_output_buses, output_full_to_host) = host_bus_view(&output_buses);
+        self.input_buses = input_buses;
+        self.output_buses = output_buses;
+        self.host_input_buses = host_input_buses;
+        self.host_output_buses = host_output_buses;
+        self.input_full_to_host = input_full_to_host;
+        self.output_full_to_host = output_full_to_host;
         Ok(())
     }
 
@@ -468,6 +542,22 @@ fn query_audio_buses(component: &ComPtr<IComponent>, direction: BusDirection) ->
         });
     }
     Ok(buses)
+}
+
+/// Builds the exposed (non-zero-channel) bus list and, for every full bus, the index of its
+/// exposed bus (`None` for zero-channel placeholder buses that receive/provide no buffers).
+fn host_bus_view(buses: &[AudioBusInfo]) -> (Vec<AudioBusInfo>, Vec<Option<usize>>) {
+    let mut host = Vec::with_capacity(buses.len());
+    let mut full_to_host = Vec::with_capacity(buses.len());
+    for bus in buses {
+        if bus.channel_count > 0 {
+            full_to_host.push(Some(host.len()));
+            host.push(bus.clone());
+        } else {
+            full_to_host.push(None);
+        }
+    }
+    (host, full_to_host)
 }
 
 fn query_midi_ports(
@@ -843,11 +933,11 @@ impl PluginInstance for Vst3Instance {
     }
 
     fn audio_input_buses(&self) -> &[AudioBusInfo] {
-        &self.input_buses
+        &self.host_input_buses
     }
 
     fn audio_output_buses(&self) -> &[AudioBusInfo] {
-        &self.output_buses
+        &self.host_output_buses
     }
 
     fn midi_input_ports(&self) -> &[MidiPortInfo] {
@@ -965,9 +1055,9 @@ impl PluginInstance for Vst3Instance {
             return Err(HostError::vst3("IAudioProcessor::setBusArrangements", res));
         }
 
-        // Negotiation may have changed channel counts; refresh bus descriptions.
-        self.input_buses = query_audio_buses(&component, BusDirections_::kInput as i32)?;
-        self.output_buses = query_audio_buses(&component, BusDirections_::kOutput as i32)?;
+        // Negotiation may have changed channel counts; refresh bus descriptions (full layout for
+        // process(), exposed non-zero buses for the host graph).
+        self.refresh_bus_layout(&component)?;
 
         let mut setup = ProcessSetup {
             processMode: ProcessModes_::kRealtime as i32,
@@ -1069,14 +1159,21 @@ impl PluginInstance for Vst3Instance {
                 "block size exceeds configured maximum",
             ));
         }
-        if buffers.inputs.len() != self.input_buses.len()
-            || buffers.outputs.len() != self.output_buses.len()
+        if buffers.inputs.len() != self.host_input_buses.len()
+            || buffers.outputs.len() != self.host_output_buses.len()
         {
             return Err(HostError::BufferMismatch(
                 "input/output bus count does not match plugin layout",
             ));
         }
-        for (given, declared) in buffers.inputs.iter().zip(self.input_buses.iter()) {
+        if self.scratch.in_buses.len() != self.input_buses.len()
+            || self.scratch.out_buses.len() != self.output_buses.len()
+        {
+            return Err(HostError::BufferMismatch(
+                "audio bus layout does not match configured scratch buffers",
+            ));
+        }
+        for (given, declared) in buffers.inputs.iter().zip(self.host_input_buses.iter()) {
             if given.channels.len() != declared.channel_count {
                 return Err(HostError::BufferMismatch(
                     "input bus channel count does not match plugin layout",
@@ -1090,7 +1187,7 @@ impl PluginInstance for Vst3Instance {
                 }
             }
         }
-        for (given, declared) in buffers.outputs.iter().zip(self.output_buses.iter()) {
+        for (given, declared) in buffers.outputs.iter().zip(self.host_output_buses.iter()) {
             if given.channels.len() != declared.channel_count {
                 return Err(HostError::BufferMismatch(
                     "output bus channel count does not match plugin layout",
@@ -1113,6 +1210,10 @@ impl PluginInstance for Vst3Instance {
             param_cache,
             midi_mapping,
             midi_output_ports,
+            input_buses,
+            output_buses,
+            input_full_to_host,
+            output_full_to_host,
             ..
         } = self;
         let processor = processor
@@ -1123,8 +1224,10 @@ impl PluginInstance for Vst3Instance {
         let param_changes = buffers.param_changes;
         let midi_in = buffers.midi_in;
         let midi_out = &mut *buffers.midi_out;
-        let num_inputs = inputs.len() as i32;
-        let num_outputs = outputs.len() as i32;
+        // Report the plugin's complete declared bus count (including zero-channel placeholder
+        // buses) while only real buses receive host buffers.
+        let num_inputs = input_buses.len() as i32;
+        let num_outputs = output_buses.len() as i32;
 
         // Fill the preallocated VST3 input parameter-change queues for this block. Unknown
         // parameter ids and non-finite values are dropped silently; no allocation happens here.
@@ -1226,28 +1329,38 @@ impl PluginInstance for Vst3Instance {
             }) as u32;
         process_context.state = state_flags;
 
-        for (bus_index, bus) in inputs.iter().enumerate() {
+        for (bus_index, vst_bus) in scratch.in_buses.iter_mut().enumerate() {
+            vst_bus.numChannels = 0;
+            vst_bus.silenceFlags = 0;
+            vst_bus.__field0.channelBuffers32 = null_mut();
+            let Some(host_index) = input_full_to_host[bus_index] else {
+                continue; // zero-channel placeholder bus: keep an empty bus descriptor
+            };
+            let bus = &inputs[host_index];
             let ptrs = &mut scratch.in_ptrs[bus_index];
             for (channel_index, channel) in bus.channels.iter().enumerate() {
                 ptrs[channel_index] = channel.as_ptr() as *mut Sample32;
             }
-            let vst_bus = &mut scratch.in_buses[bus_index];
             vst_bus.numChannels = ptrs.len() as i32;
-            vst_bus.silenceFlags = 0;
             vst_bus.__field0.channelBuffers32 = if ptrs.is_empty() {
                 null_mut()
             } else {
                 ptrs.as_mut_ptr()
             };
         }
-        for (bus_index, bus) in outputs.iter_mut().enumerate() {
+        for (bus_index, vst_bus) in scratch.out_buses.iter_mut().enumerate() {
+            vst_bus.numChannels = 0;
+            vst_bus.silenceFlags = 0;
+            vst_bus.__field0.channelBuffers32 = null_mut();
+            let Some(host_index) = output_full_to_host[bus_index] else {
+                continue; // zero-channel placeholder bus: keep an empty bus descriptor
+            };
+            let bus = &mut outputs[host_index];
             let ptrs = &mut scratch.out_ptrs[bus_index];
             for (channel_index, channel) in bus.channels.iter_mut().enumerate() {
                 ptrs[channel_index] = channel.as_mut_ptr();
             }
-            let vst_bus = &mut scratch.out_buses[bus_index];
             vst_bus.numChannels = ptrs.len() as i32;
-            vst_bus.silenceFlags = 0;
             vst_bus.__field0.channelBuffers32 = if ptrs.is_empty() {
                 null_mut()
             } else {
@@ -1553,6 +1666,67 @@ mod tests {
         assert!(set_processing_tolerated(kNotImplemented));
         assert!(!set_processing_tolerated(kInternalError));
         assert!(!set_processing_tolerated(kInvalidArgument));
+    }
+
+    fn test_class(name: &str, seed: u8, category: &str) -> Vst3ClassInfo {
+        Vst3ClassInfo {
+            cid: [seed; 16],
+            cardinality: 1,
+            category: category.to_string(),
+            name: name.to_string(),
+            class_flags: 0,
+            sub_categories: String::new(),
+            vendor: String::new(),
+            version: String::new(),
+            sdk_version: String::new(),
+        }
+    }
+
+    #[test]
+    fn selects_audio_module_class_by_id_among_shell_classes() {
+        let path = PathBuf::from("shell.vst3");
+        let first = test_class("First", 0x11, "Audio Module Class");
+        let stereo = test_class("Stereo", 0x22, "Audio Module Class");
+        let controller = test_class("Controller", 0x33, "Component Controller Class");
+        let controller_cid = controller.cid_hex();
+        let classes = vec![first.clone(), stereo.clone(), controller];
+
+        // Empty id keeps the legacy behaviour: first audio module class.
+        let chosen = select_audio_module_class(&path, classes.clone(), "").expect("first class");
+        assert_eq!(chosen.name, "First");
+        // Non-empty id selects the requested class regardless of order/formatting.
+        let wanted = format!("{{{}}}", stereo.cid_hex().to_ascii_lowercase().replace('-', ""));
+        let chosen = select_audio_module_class(&path, classes.clone(), &wanted).expect("stereo");
+        assert_eq!(chosen.name, "Stereo");
+        assert_eq!(chosen.cid, stereo.cid);
+        // Unknown or non-audio class ids fail explicitly instead of loading another plugin.
+        let err = select_audio_module_class(&path, classes.clone(), &controller_cid)
+            .expect_err("controller class is not an audio module");
+        assert!(err.to_string().contains("not found"), "{err}");
+        let err = select_audio_module_class(&path, classes, "00000000-0000-0000-0000-000000000000")
+            .expect_err("unknown class id");
+        assert!(err.to_string().contains("not found"), "{err}");
+    }
+
+    #[test]
+    fn host_bus_view_skips_zero_channel_placeholder_buses() {
+        let buses = vec![
+            AudioBusInfo {
+                name: "0 In".to_string(),
+                channel_count: 0,
+                is_main: true,
+            },
+            AudioBusInfo {
+                name: "Stereo Out".to_string(),
+                channel_count: 2,
+                is_main: true,
+            },
+        ];
+        let (host, map) = host_bus_view(&buses);
+        assert_eq!(host.len(), 1);
+        assert_eq!(host[0].name, "Stereo Out");
+        assert_eq!(host[0].channel_count, 2);
+        assert_eq!(map, vec![None, Some(0)]);
     }
 
     #[test]

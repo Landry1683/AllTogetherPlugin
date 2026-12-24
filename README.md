@@ -148,14 +148,24 @@ in a CLAP DAW (REAPER, Bitwig, etc.).
 
 - 64-bit VST3 and CLAP (`.vst3`, `.clap`). 32-bit plugins are not supported.
 - Up to 64 audio input and output buses per plugin (multi-output instruments such as HALion Sonic
-  or Kontakt), each bus up to 16 channels.
+  or Kontakt), each bus up to 16 channels. Zero-channel placeholder buses declared by some
+  instruments (for example the `0 In` bus of Waves CR8 Sampler) are not exposed as graph ports
+  (so they no longer fail graph compilation) while the plugin still receives its complete declared
+  bus layout during processing.
+- **Shell modules** exposing several plugin classes from one binary (Waves WaveShell, multi-plugin
+  CLAP libraries): the scanned class identifier (VST3 class id or CLAP plugin id) is stored with
+  the node and used to load the exact plugin chosen in the browser, including after saving and
+  reopening a project; an unknown class id is reported explicitly instead of silently loading
+  another plugin from the shell.
 - Standard folders:
   - Windows: `C:\Program Files\Common Files\VST3` and `C:\Program Files\Common Files\CLAP`;
   - Linux: `~/.vst3`, `~/.clap`, `$XDG_DATA_HOME/vst3` (`~/.local/share/vst3`),
     `$XDG_DATA_HOME/clap`, `/usr/local/lib/vst3`, `/usr/local/lib/clap`, `/usr/lib/vst3`,
     `/usr/lib/clap` and `/usr/lib/x86_64-linux-gnu/vst3`;
   - plus folders added in the scan tab.
-- Scanning runs out of process, one plugin at a time, with a JSON cache.
+- Scanning runs out of process, one plugin at a time, with a JSON cache. VST3 shell binaries that
+  export no plugin class at all (for example an installed Waves WaveShell version whose plugins
+  belong to another shell) are skipped silently instead of being reported as scan failures.
 - **Linux platform notes**: the host plugin's own egui interface, VST3/CLAP hosting, audio/MIDI
   routing, parameters, state, automation and the standalone application work on Linux x86_64.
   Hosted plugin editor windows (`IPlugView`/`clap_plugin_gui`) and thumbnail capture are currently
@@ -638,7 +648,10 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
 
 - **VST3 compatibility**: the backend explicitly activates all audio and event buses
   (`IComponent::activateBus`) before `setActive(true)`; without this, third-party VST3 instruments
-  (Kontakt 8, Surge XT, etc.) silently ignored MIDI notes and produced no sound.
+  (Kontakt 8, Surge XT, etc.) silently ignored MIDI notes and produced no sound. VST3 shell modules
+  with multiple classes (Waves WaveShell) load the class matching the node's saved class id, and
+  zero-channel placeholder buses are hidden from the graph while preserved in the plugin's
+  `ProcessData` bus list.
 - **Latency compensation**: parallel branches of the graph are aligned by preallocated delay lines
   (no allocation on the audio thread), and the graph's total latency is reported to the DAW
   (`set_latency_samples`) and permanently displayed in the footer ("Global latency: N smp. (X.XX

@@ -128,6 +128,11 @@ fn scan_plugin(path: &Path) -> Result<Vec<ScannedPlugin>, String> {
     match format {
         PluginFormat::Vst3 => {
             let classes = list_vst3_classes(path).map_err(|err| err.to_string())?;
+            if classes.is_empty() {
+                // Empty shell (for example a Waves WaveShell whose plugins are installed in
+                // another shell version): nothing to expose, not a scan failure.
+                return Ok(Vec::new());
+            }
             for class in classes.into_iter().filter(|class| class.is_audio_module()) {
                 let plugin_id = class.cid_hex();
                 plugins.push(ScannedPlugin {
