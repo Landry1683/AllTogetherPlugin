@@ -569,11 +569,12 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
   - **ADSR envelope**: `Attack`, `Decay`, `Sustain` and `Release` (defaults 5 ms, 100 ms, 100 %,
     50 ms) drive the `ADSR` play mode; attack/decay/sustain shape the held note and note-off starts
     the release from the current level to silence.
-  - **Monophonic glide**: in `Monophonic` voice mode the `Glide` dropdown offers `Off`,
-    `On notes` (every new note glides the pitch from the previous note) and `Overlap` (glide only
-    when the new note overlaps a still-held note, detached notes retrigger at their pitch); the
-    `Glide` knob sets the glide time from 0 to 2 s. Glide is smooth per sample in normal mode and
-    per block in Signalsmith Stretch mode.
+  - **Monophonic glide**: in `Monophonic` voice mode the `Glide` dropdown offers `Glide Off`
+    and `Glide On` (`Glide On` glides the pitch only when the new note overlaps a still-held note;
+    detached notes retrigger at their pitch); the `Glide` knob sets the glide time from 0 to 2 s.
+    Glide is smooth per sample in normal mode and per block in Signalsmith Stretch mode. On a
+    monophonic note change without glide, the old voice fades out while the new voice fades in
+    (crossfade) so the transition has no click.
   - Independent tuning: `Pitch` (-24 to +24 semitones), `Finetune` (-100 to +100 cents),
     `Varispeed` (0.25× to 4×) and `Level`/`Pan`.
   - **Signalsmith Stretch** (MIT crate `signalsmith-stretch`): the `Timestretch` toggle switches

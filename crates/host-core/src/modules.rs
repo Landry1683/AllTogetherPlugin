@@ -2605,8 +2605,8 @@ const SAMPLER_VOICE_MODE_LABELS: EnumLabels = EnumLabels {
 };
 
 const SAMPLER_GLIDE_MODE_LABELS: EnumLabels = EnumLabels {
-    en: &["Off", "On notes", "Overlap"],
-    fr: &["Off", "Sur les notes", "Overlap"],
+    en: &["Glide Off", "Glide On"],
+    fr: &["Glide Off", "Glide On"],
 };
 
 const SAMPLER_SAMPLE_MODE_LABELS: EnumLabels = EnumLabels {
@@ -2866,9 +2866,9 @@ const SAMPLER_PARAMS: [ModuleParamDescriptor; 24] = [
         short_title_fr: "Glide",
         units: "",
         default_normalized: 0.0,
-        step_count: 2,
+        step_count: 1,
         min_plain: 0.0,
-        max_plain: 2.0,
+        max_plain: 1.0,
         scale: ModuleParamScale::Linear,
         format: ModuleParamFormat::Enum(&SAMPLER_GLIDE_MODE_LABELS),
     },
@@ -8541,7 +8541,7 @@ struct SamplerRuntime {
     end: f32,
     loop_start: f32,
     loop_end: f32,
-    /// 0 = off, 1 = glide on every note, 2 = glide only when notes overlap (legato).
+    /// 0 = Glide Off, 1 = Glide On (glide only when notes overlap / legato).
     glide_mode: usize,
     /// 0 = single selected slot, 1 = round robin, 2 = random.
     sample_mode: usize,
@@ -8606,6 +8606,7 @@ struct SamplerVoice {
     active: bool,
     key: u8,
     velocity: f32,
+    target_velocity: f32,
     releasing: bool,
     release_gain: f32,
     /// Source frame (non-stretch) or input read cursor (stretch).
@@ -8647,6 +8648,7 @@ impl SamplerVoice {
             active: false,
             key: 60,
             velocity: 1.0,
+            target_velocity: 1.0,
             releasing: false,
             release_gain: 1.0,
             position: 0.0,
@@ -8688,6 +8690,7 @@ impl SamplerVoice {
         self.active = true;
         self.key = key;
         self.velocity = velocity;
+        self.target_velocity = velocity;
         self.releasing = false;
         self.release_gain = 1.0;
         self.finished = false;
@@ -8970,9 +8973,18 @@ impl SamplerModule {
         self.voices
             .iter()
             .enumerate()
-            .filter(|(_, voice)| voice.active && !voice.finished)
+            .filter(|(_, voice)| voice.active && !voice.finished && !voice.releasing)
             .max_by_key(|(_, voice)| voice.age)
             .map(|(index, _)| index)
+    }
+
+    /// Crossfades active monophonic voices out instead of cutting them abruptly on a new note.
+    fn fade_out_mono_voices(&mut self) {
+        for voice in &mut self.voices {
+            if voice.active && !voice.releasing {
+                voice.releasing = true;
+            }
+        }
     }
 
     fn push_mono_held(&mut self, key: u8) {
@@ -9043,12 +9055,8 @@ impl SamplerModule {
                 if rt.mono {
                     let overlapping = self.mono_held_len > 0;
                     self.push_mono_held(key);
-                    let should_glide = self.mono_note_started
-                        && match rt.glide_mode {
-                            1 => true,
-                            2 => overlapping,
-                            _ => false,
-                        };
+                    let should_glide =
+                        self.mono_note_started && overlapping && rt.glide_mode != 0;
                     if should_glide {
                         if let Some(index) = self.glide_voice_index() {
                             self.mono_key = key;
@@ -9061,7 +9069,7 @@ impl SamplerModule {
                             let voice = &mut self.voices[index];
                             voice.key = key;
                             voice.target_key = key as f32;
-                            voice.velocity = velocity;
+                            voice.target_velocity = velocity;
                             voice.releasing = false;
                             voice.release_gain = 1.0;
                             if rt.adsr && voice.adsr_stage == SAMPLER_ADSR_RELEASE {
@@ -9074,7 +9082,7 @@ impl SamplerModule {
                     self.mono_key = key;
                     self.mono_started = true;
                     self.mono_note_started = true;
-                    self.panic();
+                    self.fade_out_mono_voices();
                     self.start_voice(key, velocity, rt, rt.direction == 1);
                 } else {
                     self.start_voice(key, velocity, rt, rt.direction == 1);
@@ -9290,7 +9298,7 @@ impl BuiltinModule for SamplerModule {
         let end = param(context.parameters, 13);
         let loop_start = param(context.parameters, 14);
         let loop_end = param(context.parameters, 15);
-        let glide_mode = discrete(context.parameters, 16, 3);
+        let glide_mode = discrete(context.parameters, 16, 2);
         let glide_time = param(context.parameters, 17) * 2.0;
         let sample_mode = discrete(context.parameters, 18, 3);
         let selected_sample = discrete(context.parameters, 19, SAMPLER_SAMPLE_SLOTS);
@@ -9317,6 +9325,10 @@ impl BuiltinModule for SamplerModule {
         } else {
             1.0
         };
+        let smooth_time = crossfade_sec.max(0.002);
+        let velocity_coeff = 1.0 - (-1.0 / (smooth_time * sample_rate_f32)).exp();
+        let stretch_velocity_coeff =
+            1.0 - (-(n as f32) / (smooth_time * sample_rate_f32)).exp();
         let rt = SamplerRuntime {
             one_shot,
             adsr,
@@ -9457,6 +9469,13 @@ impl BuiltinModule for SamplerModule {
                         voice.current_key = voice.target_key;
                     }
                 }
+                if voice.velocity != voice.target_velocity {
+                    voice.velocity +=
+                        (voice.target_velocity - voice.velocity) * stretch_velocity_coeff;
+                    if (voice.target_velocity - voice.velocity).abs() < 0.0001 {
+                        voice.velocity = voice.target_velocity;
+                    }
+                }
                 let semis = voice.current_key - rt.root
                     + rt.pitch_semis
                     + rt.finetune_semis
@@ -9557,6 +9576,13 @@ impl BuiltinModule for SamplerModule {
                         if voice.adsr_level <= 0.0 {
                             voice.active = false;
                             continue;
+                        }
+                    }
+                    if voice.velocity != voice.target_velocity {
+                        voice.velocity +=
+                            (voice.target_velocity - voice.velocity) * velocity_coeff;
+                        if (voice.target_velocity - voice.velocity).abs() < 0.0001 {
+                            voice.velocity = voice.target_velocity;
                         }
                     }
                     let (l, r) = read_voice_sample(sample, voice, &rt, sample_rate, step);
@@ -12956,12 +12982,12 @@ mod tests {
             .expect("active voice");
         assert_eq!(voice.sample_index, 1, "single mode uses the selected slot");
 
-        // Monophonic glide on every note: pitch glides gradually from the old key to the new.
+        // Monophonic glide (Glide On): overlapping notes glide gradually from old to new key.
         let mut glide_state = ModuleState::default_for(ModuleKind::Sampler);
         glide_state.sample = sample_a_key.clone();
         glide_state.params[0] = 0.5; // Loop
         glide_state.params[2] = 1.0; // Monophonic
-        glide_state.params[15] = 0.5; // Glide mode = On notes (index 1)
+        glide_state.params[15] = 1.0; // Glide mode = Glide On
         glide_state.params[16] = 0.25; // Glide time = 0.5 s
         let (_, mut glide) = make_sampler(&glide_state);
         let _ = stereo_block(&mut glide, &glide_state.params, &note_on(60), 256);
@@ -12991,9 +13017,8 @@ mod tests {
             voice.current_key
         );
 
-        // Overlap mode: glides only while a previous note is still held; detached notes retrigger.
-        let mut overlap_state = glide_state.clone();
-        overlap_state.params[15] = 1.0; // Glide mode = Overlap (index 2)
+        // Glide On glides only while a previous note is still held; detached notes retrigger.
+        let overlap_state = glide_state.clone();
         let (_, mut overlap) = make_sampler(&overlap_state);
         let _ = stereo_block(&mut overlap, &overlap_state.params, &note_on(60), 256);
         let _ = stereo_block(&mut overlap, &overlap_state.params, &note_on(72), 256);
@@ -13014,7 +13039,8 @@ mod tests {
         let voice = detached
             .voices
             .iter()
-            .find(|voice| voice.active)
+            .filter(|voice| voice.active)
+            .max_by_key(|voice| voice.age)
             .expect("detached voice");
         assert_eq!(
             voice.current_key, 72.0,
@@ -13272,6 +13298,38 @@ mod tests {
             peak_of(&released) < 1e-5,
             "ADSR release must fade to silence: {}",
             peak_of(&released)
+        );
+
+        // Monophonic retrigger without glide: the old voice fades out while the new voice fades
+        // in, so the note transition has no click (no abrupt cut to silence).
+        let mut mono_state = ModuleState::default_for(ModuleKind::Sampler);
+        mono_state.sample = constant_key.clone();
+        mono_state.params[0] = 0.5; // Loop
+        mono_state.params[2] = 1.0; // Monophonic
+        mono_state.params[15] = 0.0; // Glide Off
+        let (_, mut mono_transition) = make_sampler(&mono_state);
+        let mut previous = 0.0f32;
+        let mut max_delta = 0.0f32;
+        for block in 0..8 {
+            let midi = match block {
+                0 => note_on(60),
+                2 => note_on(67),
+                _ => Vec::new(),
+            };
+            let (left, _) =
+                stereo_block(&mut mono_transition, &mono_state.params, &midi, 256);
+            for value in left {
+                max_delta = max_delta.max((value - previous).abs());
+                previous = value;
+            }
+        }
+        assert!(
+            max_delta < 0.05,
+            "mono note transition must crossfade without a click: {max_delta}"
+        );
+        assert!(
+            previous.abs() > 0.1,
+            "the new mono note must keep sounding after the transition"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -2367,6 +2367,13 @@ impl ModulePlan {
                 *mode = if was_loop { 0.5 } else { 0.0 };
             }
         }
+        if kind == ModuleKind::Sampler && patch_version < 15 {
+            // Versions <= 14 had a 3-entry glide mode (Off = 0, On notes = 0.5, Overlap = 1).
+            // Version 15 keeps two entries: Glide Off = 0, Glide On = 1.
+            if let Some(mode) = state.params.get_mut(15) {
+                *mode = if *mode >= 0.25 { 1.0 } else { 0.0 };
+            }
+        }
         if kind == ModuleKind::StepSequencer && !saved.sequencer_steps.is_empty() {
             for (index, value) in saved
                 .sequencer_steps
@@ -11365,7 +11372,7 @@ mod tests {
         params[12] = 0.75; // end
         params[13] = 0.30; // loop start
         params[14] = 0.60; // loop end
-        params[15] = 0.5; // glide on notes
+        params[15] = 1.0; // Glide On
         params[16] = 0.125; // 250 ms glide
         params[17] = 0.5; // round robin
         params[18] = 4.0 / 7.0; // sample slot 5
@@ -11406,7 +11413,7 @@ mod tests {
         assert_eq!(module.state.samples.to_vec(), samples);
         assert_eq!(module.state.sample, samples[0]);
         assert!((module.state.params[0] - 1.0).abs() < 1e-6);
-        assert!((module.state.params[15] - 0.5).abs() < 1e-6);
+        assert!((module.state.params[15] - 1.0).abs() < 1e-6);
         assert!((module.state.params[18] - 4.0 / 7.0).abs() < 1e-6);
         let resaved = plan.to_saved_patch();
         let saved_module = resaved
@@ -11467,6 +11474,34 @@ mod tests {
             (legacy_module.state.params[0] - 0.5).abs() < 1e-6,
             "old Loop mode must migrate to the 3-entry Loop index: {}",
             legacy_module.state.params[0]
+        );
+
+        // A version-14 patch with the removed "On notes" glide mode (normalized 0.5) migrates
+        // to the 2-entry Glide On (1.0) mode.
+        let mut glide_legacy = legacy.clone();
+        glide_legacy.version = 14;
+        if let Some(saved_module) = glide_legacy
+            .nodes
+            .iter_mut()
+            .find_map(|node| node.module.as_mut())
+        {
+            saved_module.params = ModuleState::default_for(ModuleKind::Sampler).params;
+            saved_module.params[15] = 0.5; // old On notes
+        }
+        let (glide_plan, warnings) = GraphPlan::from_saved_patch(&glide_legacy);
+        assert!(warnings.is_empty());
+        let glide_module = glide_plan
+            .nodes
+            .iter()
+            .find_map(|node| match &node.kind {
+                PlanKind::Module(module) => Some(module),
+                _ => None,
+            })
+            .expect("restored glide sampler");
+        assert!(
+            (glide_module.state.params[15] - 1.0).abs() < 1e-6,
+            "old On notes glide must migrate to Glide On: {}",
+            glide_module.state.params[15]
         );
     }
 

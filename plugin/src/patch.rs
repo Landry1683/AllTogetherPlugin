@@ -48,7 +48,9 @@ use crate::slot::{HostParamState, LoaderCommand, SlotShared, EXPOSED_PARAMETER_C
 /// loading with defaults and their single `sample` path in slot 1).
 /// Version 14 extends the Sampler play-mode enum with ADSR and adds crossfade/ADSR parameters;
 /// older Sampler patches migrate their saved Loop mode to the new 3-entry enum.
-pub const PATCH_FORMAT_VERSION: u32 = 14;
+/// Version 15 simplifies the Sampler glide-mode enum to two entries (`Glide Off`, `Glide On`);
+/// older 3-entry values (`On notes` / `Overlap`) migrate to `Glide On`.
+pub const PATCH_FORMAT_VERSION: u32 = 15;
 
 /// Complete saved patch: title, nodes, connections, macros and internal bookkeeping.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

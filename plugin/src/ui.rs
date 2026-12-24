@@ -31406,7 +31406,7 @@ mod tests {
             "Forward",
             "Single",
             "Sample 1",
-            "Off",
+            "Glide Off",
             "Pitch",
             "Finetune",
             "Varispeed",
