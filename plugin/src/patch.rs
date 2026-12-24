@@ -43,7 +43,10 @@ use crate::slot::{HostParamState, LoaderCommand, SlotShared, EXPOSED_PARAMETER_C
 /// Utility state migrates its single phase-invert flag to both channels.
 /// Version 12 adds the number of stereo audio outputs of the Output node (`output` payload on
 /// output nodes, 1..=32, absent = 1).
-pub const PATCH_FORMAT_VERSION: u32 = 12;
+/// Version 13 adds multiple sample slots (`samples` on Sampler module nodes) plus the Sampler
+/// playback/loop zones, mono glide and sample playback-mode parameters (older patches keep
+/// loading with defaults and their single `sample` path in slot 1).
+pub const PATCH_FORMAT_VERSION: u32 = 13;
 
 /// Complete saved patch: title, nodes, connections, macros and internal bookkeeping.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -211,6 +214,9 @@ pub struct SavedModule {
     /// Sample file path of a Sampler / Granular module (absent/empty = no sample).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sample: String,
+    /// Sample slot paths of a Sampler module (up to 8; slot 1 mirrors `sample`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub samples: Vec<String>,
 }
 
 fn default_channel_mask() -> u16 {
@@ -548,9 +554,10 @@ mod tests {
                         splitter_rules: Vec::new(),
                         splitter_rest_enabled: false,
                         sequencer_steps: Vec::new(),
-                    wavetable: String::new(),
-                    theme_color: None,
-                    sample: String::new(),
+                        wavetable: String::new(),
+                        theme_color: None,
+                        sample: String::new(),
+                        samples: Vec::new(),
                     }),
                     output: None,
                 },

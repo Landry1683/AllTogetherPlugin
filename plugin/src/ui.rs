@@ -488,7 +488,7 @@ fn open_sample_file_dialog(dialog: &Arc<Mutex<DialogState>>) {
 #[derive(Default)]
 struct SampleRecordTask {
     running: bool,
-    result: Option<Result<(NodeId, PathBuf), String>>,
+    result: Option<Result<(NodeId, usize, PathBuf), String>>,
 }
 
 fn lock_sample_record_task(task: &Mutex<SampleRecordTask>) -> MutexGuard<'_, SampleRecordTask> {
@@ -498,7 +498,7 @@ fn lock_sample_record_task(task: &Mutex<SampleRecordTask>) -> MutexGuard<'_, Sam
 /// Runs the recording snapshot + WAV writing off the UI and audio threads.
 fn spawn_sample_record_task(
     task: &Arc<Mutex<SampleRecordTask>>,
-    work: impl FnOnce() -> Result<(NodeId, PathBuf), String> + Send + 'static,
+    work: impl FnOnce() -> Result<(NodeId, usize, PathBuf), String> + Send + 'static,
 ) {
     {
         let mut guard = lock_sample_record_task(task);
@@ -534,11 +534,12 @@ fn spawn_sample_record_task(
     }
 }
 
-/// Applies a newly loaded/recorded sample path to a Sampler / Granular node state.
+/// Applies a newly loaded/recorded sample path to slot `slot` of a Sampler / Granular node state.
 fn set_node_sample(
     shared: &Arc<SlotShared>,
     graph: &GraphInfo,
     node_id: NodeId,
+    slot: usize,
     path: String,
 ) {
     let Some(node) = graph.nodes.iter().find(|node| node.id == node_id) else {
@@ -548,18 +549,27 @@ fn set_node_sample(
         return;
     };
     let mut module_state = control.state();
-    if module_state.sample == path {
+    let slot = slot.min(module_state.samples.len() - 1);
+    if module_state.samples[slot] == path {
         return;
     }
-    module_state.sample = path;
+    module_state.samples[slot] = path.clone();
+    if slot == 0 {
+        module_state.sample = path;
+    }
     shared.request_set_module_state(node_id, module_state);
 }
 
-/// Fetches the current graph snapshot and applies a new sample path to the target node.
-fn set_node_sample_from_shared(shared: &Arc<SlotShared>, node_id: NodeId, path: String) {
+/// Fetches the current graph snapshot and applies a new sample path to the target node slot.
+fn set_node_sample_from_shared(
+    shared: &Arc<SlotShared>,
+    node_id: NodeId,
+    slot: usize,
+    path: String,
+) {
     let status = shared.status();
     if let Some(graph) = status.graph.as_ref() {
-        set_node_sample(shared, graph, node_id, path);
+        set_node_sample(shared, graph, node_id, slot, path);
     }
 }
 
@@ -573,8 +583,13 @@ fn poll_sample_tasks(state: &mut UiState, shared: &Arc<SlotShared>) {
     let sample_dialog_was_open = state.sample_dialog_was_open;
     state.sample_dialog_was_open = sample_dialog_open;
     if let Some(path) = sample_dialog_result {
-        if let Some(node_id) = state.sample_dialog_target.take() {
-            set_node_sample_from_shared(shared, node_id, path.to_string_lossy().into_owned());
+        if let Some((node_id, slot)) = state.sample_dialog_target.take() {
+            set_node_sample_from_shared(
+                shared,
+                node_id,
+                slot,
+                path.to_string_lossy().into_owned(),
+            );
         }
     } else if sample_dialog_was_open && !sample_dialog_open {
         state.sample_dialog_target = None;
@@ -589,8 +604,13 @@ fn poll_sample_tasks(state: &mut UiState, shared: &Arc<SlotShared>) {
     };
     if let Some(result) = sample_record_result {
         match result {
-            Ok((node_id, path)) => {
-                set_node_sample_from_shared(shared, node_id, path.to_string_lossy().into_owned());
+            Ok((node_id, slot, path)) => {
+                set_node_sample_from_shared(
+                    shared,
+                    node_id,
+                    slot,
+                    path.to_string_lossy().into_owned(),
+                );
             }
             Err(message) => state.local_error = Some((message, Instant::now())),
         }
@@ -893,8 +913,8 @@ pub struct UiState {
     /// Background WAV picker used by Sampler / Granular modules.
     sample_dialog: Arc<Mutex<DialogState>>,
     sample_dialog_was_open: bool,
-    /// Node that requested the open sample file dialog.
-    sample_dialog_target: Option<NodeId>,
+    /// Node and sample slot that requested the open sample file dialog.
+    sample_dialog_target: Option<(NodeId, usize)>,
     /// Background task writing a finished recording to disk.
     sample_record_task: Arc<Mutex<SampleRecordTask>>,
     /// Directory where recorded samples are written (defaults to appdata/recordings).
@@ -2535,9 +2555,8 @@ fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout
             ));
         }
         ModuleKind::Sampler => {
-            // Load/record buttons, waveform display with status line, play/direction/voice
-            // dropdowns, pitch/finetune/varispeed/root knobs then level/pan/time knobs and the
-            // timestretch switch.
+            // Load/record buttons, waveform display with markers, play/voice/direction/sample
+            // mode/slot/glide dropdowns, tuning/zone/glide knobs and the timestretch switch.
             layout.sample_load = Some(Rect::from_min_max(
                 pos2(x0, y0),
                 pos2(x0 + w * 0.56 - 3.0, y0 + 24.0),
@@ -2566,17 +2585,42 @@ fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout
             ));
             layout.choices.push((
                 2,
-                Rect::from_min_max(pos2(x0, y0 + 172.0), pos2(x0 + w, y0 + 196.0)),
+                Rect::from_min_max(
+                    pos2(x0, y0 + 172.0),
+                    pos2(x0 + w * 0.5 - 3.0, y0 + 196.0),
+                ),
             ));
-            let first_row = y0 + 240.0;
+            layout.choices.push((
+                18,
+                Rect::from_min_max(
+                    pos2(x0 + w * 0.5 + 3.0, y0 + 172.0),
+                    pos2(x0 + w, y0 + 196.0),
+                ),
+            ));
+            layout.choices.push((
+                19,
+                Rect::from_min_max(
+                    pos2(x0, y0 + 202.0),
+                    pos2(x0 + w * 0.5 - 3.0, y0 + 226.0),
+                ),
+            ));
+            layout.choices.push((
+                16,
+                Rect::from_min_max(
+                    pos2(x0 + w * 0.5 + 3.0, y0 + 202.0),
+                    pos2(x0 + w, y0 + 226.0),
+                ),
+            ));
+            let first_row = y0 + 270.0;
             for (index, id) in [4u32, 5, 6, 11].into_iter().enumerate() {
                 let cx = x0 + w * [0.125, 0.375, 0.625, 0.875][index];
                 layout.knobs.push((id, knob(cx, first_row)));
             }
-            let second_row = y0 + 308.0;
-            layout.knobs.push((9, knob(x0 + w * 0.15, second_row)));
-            layout.knobs.push((10, knob(x0 + w * 0.38, second_row)));
-            layout.knobs.push((8, knob(x0 + w * 0.61, second_row)));
+            let second_row = y0 + 338.0;
+            for (index, id) in [9u32, 10, 8].into_iter().enumerate() {
+                let cx = x0 + w * [0.15, 0.38, 0.61][index];
+                layout.knobs.push((id, knob(cx, second_row)));
+            }
             layout.toggles.push((
                 7,
                 Rect::from_min_max(
@@ -2584,6 +2628,11 @@ fn module_control_layout(kind: ModuleKind, content: Rect) -> ModuleControlLayout
                     pos2(x0 + w, second_row + 12.0),
                 ),
             ));
+            let third_row = y0 + 406.0;
+            for (index, id) in [12u32, 13, 14, 15, 17].into_iter().enumerate() {
+                let cx = x0 + w * [0.1, 0.3, 0.5, 0.7, 0.9][index];
+                layout.knobs.push((id, knob(cx, third_row)));
+            }
         }
         ModuleKind::Granular => {
             // Load/record buttons, waveform display, grain size/density/pitch/position knobs,
@@ -2895,6 +2944,7 @@ fn module_parameter_uses_dropdown(kind: ModuleKind, id: ParamId) -> bool {
             | (ModuleKind::Arp, 1..=5)
             | (ModuleKind::Oscillator, 1)
             | (ModuleKind::Sampler, 1..=3)
+            | (ModuleKind::Sampler, 16 | 18 | 19)
     )
 }
 
@@ -5691,6 +5741,83 @@ fn paint_module_display(
                     highlight,
                     Stroke::NONE,
                 ));
+                if kind == ModuleKind::Sampler {
+                    let span = right_x - left_x;
+                    let loop_mode = module_plain_value(kind, control, 1).round() >= 1.0;
+                    let loop_color = Color32::from_rgba_unmultiplied(
+                        accent.r(),
+                        accent.g(),
+                        accent.b(),
+                        210,
+                    );
+                    if loop_mode {
+                        let loop_start = module_plain_value(kind, control, 14)
+                            .clamp(0.0, 1.0) as f32;
+                        let loop_end =
+                            module_plain_value(kind, control, 15).clamp(0.0, 1.0) as f32;
+                        let (la, lb) = if loop_start <= loop_end {
+                            (loop_start, loop_end)
+                        } else {
+                            (loop_end, loop_start)
+                        };
+                        let lx0 = left_x + span * la;
+                        let lx1 = left_x + span * lb;
+                        if lx1 > lx0 {
+                            clipped.rect_filled(
+                                Rect::from_min_max(
+                                    pos2(lx0, display.min.y + 2.0),
+                                    pos2(lx1, display.max.y - 2.0),
+                                ),
+                                0.0,
+                                Color32::from_rgba_unmultiplied(
+                                    accent.r(),
+                                    accent.g(),
+                                    accent.b(),
+                                    34,
+                                ),
+                            );
+                        }
+                        for x in [lx0, lx1] {
+                            clipped.line_segment(
+                                [
+                                    pos2(x, display.min.y + 2.0),
+                                    pos2(x, display.max.y - 2.0),
+                                ],
+                                Stroke::new((1.1 * zoom).clamp(0.8, 1.6), loop_color),
+                            );
+                        }
+                    }
+                    let start =
+                        module_plain_value(kind, control, 12).clamp(0.0, 1.0) as f32;
+                    let end = module_plain_value(kind, control, 13).clamp(0.0, 1.0) as f32;
+                    let bounds_color = Color32::from_rgba_unmultiplied(
+                        245,
+                        245,
+                        245,
+                        if loop_mode { 230 } else { 170 },
+                    );
+                    for (fraction, is_start) in [(start, true), (end, false)] {
+                        let x = left_x + span * fraction.clamp(0.0, 1.0);
+                        clipped.line_segment(
+                            [
+                                pos2(x, display.min.y + 2.0),
+                                pos2(x, display.max.y - 2.0),
+                            ],
+                            Stroke::new((1.3 * zoom).clamp(0.9, 1.9), bounds_color),
+                        );
+                        let tick = 5.0 * zoom;
+                        let y = if is_start {
+                            display.min.y + 2.0
+                        } else {
+                            display.max.y - 2.0
+                        };
+                        let dir = if is_start { 1.0 } else { -1.0 };
+                        clipped.line_segment(
+                            [pos2(x, y), pos2(x + tick, y + dir * tick)],
+                            Stroke::new((1.3 * zoom).clamp(0.9, 1.9), bounds_color),
+                        );
+                    }
+                }
             } else {
                 let message = loaded
                     .as_deref()
@@ -5746,7 +5873,7 @@ fn paint_sample_module_labels(
     let status_y = y0 + 40.0;
     let recording = control.is_recording();
     let loaded = control.loaded_sample();
-    let sample_state = control.state().sample;
+    let sample_state = control.sample_path_for_slot(control.selected_sample_slot());
     let (name, missing) = match loaded.as_deref() {
         Some(sample) if !sample.is_empty() => (sample.source_name().to_string(), false),
         Some(sample) if sample.source_name().starts_with("Missing:") => (
@@ -5853,7 +5980,7 @@ fn draw_sample_module_buttons(
                 && response.clicked()
                 && state.sample_dialog_target.is_none()
             {
-                state.sample_dialog_target = Some(node.id);
+                state.sample_dialog_target = Some((node.id, control.selected_sample_slot()));
                 open_sample_file_dialog(&state.sample_dialog);
             }
             let _ = response.on_hover_text(tr(
@@ -5892,6 +6019,7 @@ fn draw_sample_module_buttons(
                         .map(|duration| duration.as_millis())
                         .unwrap_or(0);
                     let path = dir.join(format!("take-{node_id}-{stamp}.wav"));
+                    let slot = control.selected_sample_slot();
                     let task = Arc::clone(&state.sample_record_task);
                     spawn_sample_record_task(&task, move || {
                         let snapshot_name = format!("take-{node_id}.wav");
@@ -5912,7 +6040,7 @@ fn draw_sample_module_buttons(
                             .to_string());
                         }
                         host_core::sample::write_wav_file(&path, &sample)?;
-                        Ok((node_id, path))
+                        Ok((node_id, slot, path))
                     });
                 } else if !control.start_recording() {
                     state.local_error = Some((
@@ -6838,12 +6966,55 @@ fn start_module_value_edit(state: &mut UiState, node: NodeId, id: ParamId, text:
     });
 }
 
+/// Parses a note name with octave (`C4`, `D3`, `F#3`, `Bb2`, `C-1`) into a MIDI note number.
+fn parse_midi_note_name(input: &str) -> Option<f64> {
+    let trimmed = input.trim();
+    let mut chars = trimmed.chars();
+    let letter = chars.next()?.to_ascii_uppercase();
+    let semitone = match letter {
+        'C' => 0,
+        'D' => 2,
+        'E' => 4,
+        'F' => 5,
+        'G' => 7,
+        'A' => 9,
+        'B' => 11,
+        _ => return None,
+    };
+    let mut accidental = 0i32;
+    let mut rest = chars.as_str();
+    if let Some(first) = rest.chars().next() {
+        if first == '#' || first == '♯' {
+            accidental = 1;
+            rest = &rest[first.len_utf8()..];
+        } else if first == '♭' || (first == 'b' || first == 'B') && rest.len() > 1 {
+            accidental = -1;
+            rest = &rest[first.len_utf8()..];
+        }
+    }
+    let octave: i32 = rest.trim().parse().ok()?;
+    let note = (octave + 1) * 12 + semitone + accidental;
+    Some(f64::from(note.clamp(0, 127)))
+}
+
 /// Parses a typed module value in its displayed plain unit (percent, Hz/kHz, s/ms, dB, semitones,
 /// octaves, MIDI note or MIDI channel) and converts it to a normalized `0..=1` value.
 fn parse_module_value_input(descriptor: &ModuleParamDescriptor, input: &str) -> Option<f32> {
     let cleaned = input.trim().replace(',', ".");
     if cleaned.is_empty() {
         return None;
+    }
+    if descriptor.format == ModuleParamFormat::MidiNote {
+        if let Some(note) = parse_midi_note_name(&cleaned) {
+            return Some(descriptor.plain_to_normalized(note));
+        }
+        if cleaned
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_alphabetic())
+        {
+            return None;
+        }
     }
     if descriptor.format == ModuleParamFormat::Balance {
         let lower = cleaned.to_lowercase();
@@ -27660,6 +27831,26 @@ mod tests {
         let channel = module_parameter_descriptor(ModuleKind::MidiChannelSelector, 2)
             .expect("channel");
         assert!((parse_module_value_input(channel, "3").unwrap() - 2.0 / 15.0).abs() < 1e-6);
+        // MIDI note parameters display note names with octave and accept both note names and
+        // legacy numeric MIDI values.
+        let root = module_parameter_descriptor(ModuleKind::Sampler, 11).expect("root note");
+        for (text, midi) in [
+            ("C4", 60.0f64),
+            ("D3", 50.0),
+            ("F#3", 54.0),
+            ("Bb2", 46.0),
+            ("60", 60.0),
+        ] {
+            let parsed = parse_module_value_input(root, text)
+                .unwrap_or_else(|| panic!("note input {text}"));
+            let expected = root.plain_to_normalized(midi);
+            assert!(
+                (parsed - expected).abs() < 1e-6,
+                "{text} should parse as MIDI {midi}"
+            );
+        }
+        assert_eq!(root.display(root.plain_to_normalized(60.0)), "C4");
+        assert!(parse_module_value_input(root, "H4").is_none());
         assert!(parse_module_value_input(percent, "").is_none());
         assert!(parse_module_value_input(percent, "abc").is_none());
         let onoff = module_parameter_descriptor(ModuleKind::Lfo, 8).expect("retrigger");
@@ -31203,6 +31394,9 @@ mod tests {
             "One-shot",
             "Polyphonic",
             "Forward",
+            "Single",
+            "Sample 1",
+            "Off",
             "Pitch",
             "Finetune",
             "Varispeed",
@@ -31211,6 +31405,12 @@ mod tests {
             "Pan",
             "Time",
             "Timestretch",
+            "Start",
+            "End",
+            "Loop A",
+            "Loop B",
+            "Glide",
+            "C4",
         ] {
             assert!(
                 rendered_text_center(&initial, label).is_some(),

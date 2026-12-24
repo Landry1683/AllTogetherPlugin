@@ -26,6 +26,8 @@ pub const MODULE_SPLITTER_OUTPUT_COUNT: usize = MODULE_SPLITTER_RULE_COUNT + 1;
 pub const MODULE_MAX_PARAMETERS: usize = 24;
 /// Maximum number of programmable steps of the step-sequencer modulator.
 pub const MODULE_SEQUENCER_MAX_STEPS: usize = 64;
+/// Number of sample slots of the Sampler module (Round robin / Random).
+pub const SAMPLER_SAMPLE_SLOTS: usize = 8;
 /// Number of MIDI controllers addressable as modulation sources in the matrix.
 pub const MIDI_CC_COUNT: usize = 128;
 /// Direct note-off routing table of the MIDI splitter: one byte per (channel, key), high bit =
@@ -283,8 +285,8 @@ impl ModuleKind {
                 "Oscillateur monophonique à table d'ondes (sinus, triangle, dent de scie, carré) avec glide, pitch bend et entrée FM/PM à taux audio",
             ),
             ModuleKind::Sampler => tr(
-                "Stereo sampler: load or record audio, one-shot or loop (forward, reverse, ping-pong), pitch, finetune, varispeed and Signalsmith Stretch timestretch",
-                "Sampler stéréo : chargez ou enregistrez de l'audio, one-shot ou boucle (avant, inversé, ping-pong), pitch, finetune, varispeed et timestretch Signalsmith Stretch",
+                "Stereo sampler: up to 8 samples (single, round robin, random), play/loop zones, mono glide, one-shot or loop (forward, reverse, ping-pong), pitch, finetune, varispeed and Signalsmith Stretch timestretch",
+                "Sampler stéréo : jusqu'à 8 échantillons (unique, round robin, aléatoire), zones de lecture/boucle, glide mono, one-shot ou boucle (avant, inversé, ping-pong), pitch, finetune, varispeed et timestretch Signalsmith Stretch",
             ),
             ModuleKind::Granular => tr(
                 "Real-time granular synth: grain size, density, scan with freeze, pitch, reverse and stochastic randomization",
@@ -593,7 +595,7 @@ impl ModuleParamDescriptor {
             }
             ModuleParamFormat::Octaves => format!("{plain:+.0} oct."),
             ModuleParamFormat::Degrees => format!("{plain:.0}°"),
-            ModuleParamFormat::MidiNote => format!("Note {plain:.0}"),
+            ModuleParamFormat::MidiNote => midi_note_name(plain.round() as i32),
             ModuleParamFormat::Channel => {
                 crate::tr_fmt!("Channel {:.0}", "Canal {:.0}", plain + 1.0)
             }
@@ -620,6 +622,15 @@ impl ModuleParamDescriptor {
             ModuleParamFormat::Enum(_) => String::new(),
         }
     }
+}
+
+/// Formats a MIDI note number as a note name with octave (MIDI 60 = `C4`).
+pub fn midi_note_name(note: i32) -> String {
+    const NAMES: [&str; 12] = [
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+    ];
+    let note = note.clamp(0, 127);
+    format!("{}{}", NAMES[(note % 12) as usize], note / 12 - 1)
 }
 
 /// Descriptor lookup for `kind`/`id`.
@@ -2593,7 +2604,34 @@ const SAMPLER_VOICE_MODE_LABELS: EnumLabels = EnumLabels {
     fr: &["Polyphonique", "Monophonique"],
 };
 
-const SAMPLER_PARAMS: [ModuleParamDescriptor; 11] = [
+const SAMPLER_GLIDE_MODE_LABELS: EnumLabels = EnumLabels {
+    en: &["Off", "On notes", "Overlap"],
+    fr: &["Off", "Sur les notes", "Overlap"],
+};
+
+const SAMPLER_SAMPLE_MODE_LABELS: EnumLabels = EnumLabels {
+    en: &["Single", "Round robin", "Random"],
+    fr: &["Unique", "Round robin", "Aléatoire"],
+};
+
+const SAMPLER_SAMPLE_SLOT_LABELS: EnumLabels = EnumLabels {
+    en: &[
+        "Sample 1", "Sample 2", "Sample 3", "Sample 4", "Sample 5", "Sample 6", "Sample 7",
+        "Sample 8",
+    ],
+    fr: &[
+        "Échant. 1",
+        "Échant. 2",
+        "Échant. 3",
+        "Échant. 4",
+        "Échant. 5",
+        "Échant. 6",
+        "Échant. 7",
+        "Échant. 8",
+    ],
+};
+
+const SAMPLER_PARAMS: [ModuleParamDescriptor; 19] = [
     ModuleParamDescriptor {
         id: 1,
         key: "play_mode",
@@ -2758,6 +2796,126 @@ const SAMPLER_PARAMS: [ModuleParamDescriptor; 11] = [
         max_plain: 127.0,
         scale: ModuleParamScale::Linear,
         format: ModuleParamFormat::MidiNote,
+    },
+    ModuleParamDescriptor {
+        id: 12,
+        key: "start",
+        title_en: "Play start",
+        title_fr: "Début de lecture",
+        short_title_en: "Start",
+        short_title_fr: "Début",
+        units: "%",
+        default_normalized: 0.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 13,
+        key: "end",
+        title_en: "Play end",
+        title_fr: "Fin de lecture",
+        short_title_en: "End",
+        short_title_fr: "Fin",
+        units: "%",
+        default_normalized: 1.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 14,
+        key: "loop_start",
+        title_en: "Loop start",
+        title_fr: "Début de boucle",
+        short_title_en: "Loop A",
+        short_title_fr: "Boucle A",
+        units: "%",
+        default_normalized: 0.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 15,
+        key: "loop_end",
+        title_en: "Loop end",
+        title_fr: "Fin de boucle",
+        short_title_en: "Loop B",
+        short_title_fr: "Boucle B",
+        units: "%",
+        default_normalized: 1.0,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 1.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Percent,
+    },
+    ModuleParamDescriptor {
+        id: 16,
+        key: "glide_mode",
+        title_en: "Glide mode",
+        title_fr: "Mode de glide",
+        short_title_en: "Glide",
+        short_title_fr: "Glide",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 2,
+        min_plain: 0.0,
+        max_plain: 2.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&SAMPLER_GLIDE_MODE_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 17,
+        key: "glide_time",
+        title_en: "Glide time",
+        title_fr: "Temps de glide",
+        short_title_en: "Glide",
+        short_title_fr: "Glide",
+        units: "s",
+        default_normalized: 0.025,
+        step_count: 0,
+        min_plain: 0.0,
+        max_plain: 2.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Seconds,
+    },
+    ModuleParamDescriptor {
+        id: 18,
+        key: "sample_mode",
+        title_en: "Sample playback",
+        title_fr: "Lecture des échantillons",
+        short_title_en: "Samples",
+        short_title_fr: "Échant.",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 2,
+        min_plain: 0.0,
+        max_plain: 2.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&SAMPLER_SAMPLE_MODE_LABELS),
+    },
+    ModuleParamDescriptor {
+        id: 19,
+        key: "sample_slot",
+        title_en: "Sample slot",
+        title_fr: "Emplacement d'échantillon",
+        short_title_en: "Slot",
+        short_title_fr: "Slot",
+        units: "",
+        default_normalized: 0.0,
+        step_count: 7,
+        min_plain: 0.0,
+        max_plain: 7.0,
+        scale: ModuleParamScale::Linear,
+        format: ModuleParamFormat::Enum(&SAMPLER_SAMPLE_SLOT_LABELS),
     },
 ];
 
@@ -3073,7 +3231,10 @@ pub struct ModuleState {
     /// Wavetable module theme color (RGB from the macro palette); `None` = default accent.
     pub theme_color: Option<[u8; 3]>,
     /// Sample file path of the Sampler / Granular modules (absolute path, empty = no sample).
+    /// For the Sampler this mirrors the first slot of [`Self::samples`].
     pub sample: String,
+    /// Sample file paths of the 8 Sampler slots (Granular only uses slot 1).
+    pub samples: [String; SAMPLER_SAMPLE_SLOTS],
 }
 
 impl ModuleState {
@@ -3115,6 +3276,7 @@ impl ModuleState {
             wavetable,
             theme_color: None,
             sample: String::new(),
+            samples: std::array::from_fn(|_| String::new()),
         }
     }
 
@@ -3148,8 +3310,24 @@ impl ModuleState {
             self.wavetable.clear();
             self.theme_color = None;
         }
-        if !matches!(self.kind, ModuleKind::Sampler | ModuleKind::Granular) {
+        if matches!(self.kind, ModuleKind::Sampler | ModuleKind::Granular) {
+            // `sample` is the legacy single-sample field (slot 1). Keep it and `samples[0]` in
+            // sync, accepting either one when restoring older patches or tests.
+            if !self.sample.trim().is_empty() && self.sample != self.samples[0] {
+                self.samples[0] = self.sample.clone();
+            } else if self.samples[0] != self.sample {
+                self.sample = self.samples[0].clone();
+            }
+            if self.kind == ModuleKind::Granular {
+                for slot in self.samples.iter_mut().skip(1) {
+                    slot.clear();
+                }
+            }
+        } else {
             self.sample.clear();
+            for slot in &mut self.samples {
+                slot.clear();
+            }
         }
         self
     }
@@ -3269,10 +3447,10 @@ pub struct ModuleControl {
     theme_color: AtomicU32,
     /// Loaded wavetable shared with the UI 3D preview (module/loader/UI threads only).
     wavetable_preview: Mutex<Option<Arc<Wavetable>>>,
-    /// Sample file path for Sampler / Granular modules (loader/UI threads only).
-    sample_path: Mutex<String>,
-    /// Loaded sample shared with the UI waveform preview (loader/UI threads only).
-    sample_preview: Mutex<Option<Arc<SampleBuffer>>>,
+    /// Sample file paths for the 8 Sampler slots / Granular slot 1 (loader/UI threads only).
+    sample_path: Mutex<[String; SAMPLER_SAMPLE_SLOTS]>,
+    /// Loaded samples shared with the UI waveform preview (loader/UI threads only).
+    sample_preview: Mutex<Option<[Arc<SampleBuffer>; SAMPLER_SAMPLE_SLOTS]>>,
     /// Lock-free recording buffer registered by the processor (loader/UI threads only).
     recorder: Mutex<Option<Arc<RecorderBuffer>>>,
     /// True while the module records its audio input (UI sets it, audio thread reads it).
@@ -3346,7 +3524,7 @@ impl ModuleControl {
             wavetable: Mutex::new(state.wavetable.clone()),
             theme_color: AtomicU32::new(encode_theme_color(state.theme_color)),
             wavetable_preview: Mutex::new(None),
-            sample_path: Mutex::new(state.sample.clone()),
+            sample_path: Mutex::new(state.samples.clone()),
             sample_preview: Mutex::new(None),
             recorder: Mutex::new(None),
             recording: AtomicBool::new(false),
@@ -3518,29 +3696,82 @@ impl ModuleControl {
         *guard = Some(table);
     }
 
-    /// Selected sample file path of a Sampler / Granular module (loader/UI threads only).
-    pub fn sample_path(&self) -> String {
+    /// All configured sample file paths (slot 1..8) of a Sampler / Granular module.
+    pub fn sample_paths(&self) -> [String; SAMPLER_SAMPLE_SLOTS] {
         self.sample_path
             .lock()
             .map(|guard| guard.clone())
             .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
     }
 
-    /// Loaded sample shared for the UI waveform preview, if the processor loaded one.
-    pub fn loaded_sample(&self) -> Option<Arc<SampleBuffer>> {
+    /// First sample slot path (legacy single-sample accessor).
+    pub fn sample_path(&self) -> String {
+        self.sample_paths()[0].clone()
+    }
+
+    /// Current path of sample slot `slot` (`0..SAMPLER_SAMPLE_SLOTS`).
+    pub fn sample_path_for_slot(&self, slot: usize) -> String {
+        self.sample_paths()
+            .get(slot.min(SAMPLER_SAMPLE_SLOTS - 1))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Selected sample slot (`0..SAMPLER_SAMPLE_SLOTS`) of a Sampler module, 0 for Granular.
+    pub fn selected_sample_slot(&self) -> usize {
+        if self.kind != ModuleKind::Sampler {
+            return 0;
+        }
+        (self.parameter(19) * (SAMPLER_SAMPLE_SLOTS - 1) as f32)
+            .round()
+            .clamp(0.0, (SAMPLER_SAMPLE_SLOTS - 1) as f32) as usize
+    }
+
+    /// Loaded sample of slot `slot` shared for the UI waveform preview.
+    pub fn loaded_sample_for_slot(&self, slot: usize) -> Option<Arc<SampleBuffer>> {
         self.sample_preview
             .lock()
             .ok()
-            .and_then(|guard| guard.clone())
+            .and_then(|guard| {
+                guard
+                    .as_ref()
+                    .and_then(|samples| samples.get(slot.min(SAMPLER_SAMPLE_SLOTS - 1)).cloned())
+            })
     }
 
-    /// Stores the loaded sample for the UI preview (loader thread only).
+    /// Loaded sample of the currently selected slot, if the processor loaded one.
+    pub fn loaded_sample(&self) -> Option<Arc<SampleBuffer>> {
+        self.loaded_sample_for_slot(self.selected_sample_slot())
+    }
+
+    /// Stores all loaded sample slots for the UI preview (loader thread only).
+    pub fn set_loaded_samples(&self, samples: [Arc<SampleBuffer>; SAMPLER_SAMPLE_SLOTS]) {
+        let mut guard = self
+            .sample_preview
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(samples);
+    }
+
+    /// Stores a single loaded sample for the UI preview (slot 1; Granular/legacy path).
     pub fn set_loaded_sample(&self, sample: Arc<SampleBuffer>) {
         let mut guard = self
             .sample_preview
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = Some(sample);
+        match guard.as_mut() {
+            Some(samples) => samples[0] = sample,
+            None => {
+                let first = sample;
+                *guard = Some(std::array::from_fn(|index| {
+                    if index == 0 {
+                        Arc::clone(&first)
+                    } else {
+                        Arc::new(SampleBuffer::empty(""))
+                    }
+                }));
+            }
+        }
     }
 
     /// Registers the lock-free recording buffer of the processor (loader thread only).
@@ -3613,6 +3844,7 @@ impl ModuleControl {
         } else {
             self.splitter_rest_enabled()
         };
+        let samples = self.sample_paths();
         ModuleState {
             kind: self.kind,
             params,
@@ -3622,7 +3854,8 @@ impl ModuleControl {
             sequencer_steps,
             wavetable: self.wavetable_path(),
             theme_color: self.theme_color(),
-            sample: self.sample_path(),
+            sample: samples[0].clone(),
+            samples,
         }
     }
 
@@ -3669,7 +3902,7 @@ impl ModuleControl {
         self.theme_color
             .store(encode_theme_color(state.theme_color), Ordering::Release);
         if let Ok(mut sample) = self.sample_path.lock() {
-            *sample = state.sample.clone();
+            *sample = state.samples.clone();
         }
         true
     }
@@ -7828,10 +8061,9 @@ impl BuiltinModule for WavetableModule {
 // Shared helpers of sample-based generators
 // ---------------------------------------------------------------------------------------------
 
-/// Loads the sample referenced by the control block and publishes it for the UI preview.
-/// Runs on the loader thread only.
-fn load_preview_sample(control: &ModuleControl) -> Arc<SampleBuffer> {
-    let path = control.sample_path();
+/// Loads one sample file path off the audio thread; missing/unreadable files become an empty
+/// preview sample named `Missing: <file>` so the UI can report it.
+fn load_sample_file_name(path: &str) -> Arc<SampleBuffer> {
     let trimmed = path.trim();
     let sample = if trimmed.is_empty() {
         SampleBuffer::empty("")
@@ -7845,9 +8077,23 @@ fn load_preview_sample(control: &ModuleControl) -> Arc<SampleBuffer> {
             Err(_) => SampleBuffer::empty(&format!("Missing: {file_name}")),
         }
     };
-    let sample = Arc::new(sample);
+    Arc::new(sample)
+}
+
+/// Loads the sample referenced by the control block and publishes it for the UI preview.
+/// Runs on the loader thread only.
+fn load_preview_sample(control: &ModuleControl) -> Arc<SampleBuffer> {
+    let sample = load_sample_file_name(&control.sample_path());
     control.set_loaded_sample(Arc::clone(&sample));
     sample
+}
+
+/// Loads all 8 Sampler slots and publishes them for the UI previews. Runs on the loader thread only.
+fn load_preview_samples(control: &ModuleControl) -> [Arc<SampleBuffer>; SAMPLER_SAMPLE_SLOTS] {
+    let paths = control.sample_paths();
+    let samples = std::array::from_fn(|index| load_sample_file_name(&paths[index]));
+    control.set_loaded_samples(std::array::from_fn(|index| Arc::clone(&samples[index])));
+    samples
 }
 
 /// Allocates the fixed recording buffer of a sample-based module and registers it for the UI.
@@ -8197,6 +8443,70 @@ struct SamplerRuntime {
     pan_left: f32,
     pan_right: f32,
     root: f32,
+    /// Normalized (`0..=1`) playback region and loop zone.
+    start: f32,
+    end: f32,
+    loop_start: f32,
+    loop_end: f32,
+    /// 0 = off, 1 = glide on every note, 2 = glide only when notes overlap (legato).
+    glide_mode: usize,
+    /// 0 = single selected slot, 1 = round robin, 2 = random.
+    sample_mode: usize,
+    selected_sample: usize,
+}
+
+/// Source frame bounds of one voice's sample (absolute frames, `end` exclusive-ish last index).
+#[derive(Clone, Copy)]
+struct SamplerBounds {
+    start: f64,
+    end: f64,
+    loop_start: f64,
+    loop_end: f64,
+}
+
+fn sampler_bounds(frames: usize, rt: &SamplerRuntime) -> SamplerBounds {
+    let len = frames as f64;
+    if frames == 0 {
+        return SamplerBounds {
+            start: 0.0,
+            end: 0.0,
+            loop_start: 0.0,
+            loop_end: 0.0,
+        };
+    }
+    let start_norm = rt.start.clamp(0.0, 1.0).min(rt.end.clamp(0.0, 1.0)) as f64;
+    let end_norm = rt.start.clamp(0.0, 1.0).max(rt.end.clamp(0.0, 1.0)) as f64;
+    let mut start = (start_norm * len).floor();
+    let mut end = (end_norm * len).ceil();
+    start = start.clamp(0.0, (len - 1.0).max(0.0));
+    if end <= start {
+        end = start + 1.0;
+    }
+    end = end.clamp(start + 1.0, len);
+    let loop_start_norm = rt
+        .loop_start
+        .clamp(0.0, 1.0)
+        .min(rt.loop_end.clamp(0.0, 1.0)) as f64;
+    let loop_end_norm = rt
+        .loop_start
+        .clamp(0.0, 1.0)
+        .max(rt.loop_end.clamp(0.0, 1.0)) as f64;
+    let mut loop_start = (loop_start_norm * len).floor();
+    let mut loop_end = (loop_end_norm * len).ceil();
+    loop_start = loop_start.clamp(start, (end - 1.0).max(start));
+    loop_end = loop_end.clamp(start + 1.0, end);
+    if loop_end <= loop_start {
+        loop_end = (loop_start + 1.0).min(end);
+    }
+    if loop_end <= loop_start {
+        loop_start = (loop_end - 1.0).max(start);
+    }
+    SamplerBounds {
+        start,
+        end,
+        loop_start,
+        loop_end,
+    }
 }
 
 struct SamplerVoice {
@@ -8213,6 +8523,12 @@ struct SamplerVoice {
     finished: bool,
     tail_blocks: u8,
     age: u64,
+    /// Sample slot used by this voice.
+    sample_index: usize,
+    /// Current gliding MIDI key and target key (equal when not gliding).
+    current_key: f32,
+    target_key: f32,
+    bounds: SamplerBounds,
     stretch: Stretch,
     stretch_input: Vec<f32>,
     stretch_output: Vec<f32>,
@@ -8239,13 +8555,33 @@ impl SamplerVoice {
             finished: false,
             tail_blocks: 0,
             age: 0,
+            sample_index: 0,
+            current_key: 60.0,
+            target_key: 60.0,
+            bounds: SamplerBounds {
+                start: 0.0,
+                end: 0.0,
+                loop_start: 0.0,
+                loop_end: 0.0,
+            },
             stretch,
             stretch_input: vec![0.0; max_block_size.saturating_mul(SAMPLER_STRETCH_INPUT_FACTOR).saturating_add(8) * 2],
             stretch_output: vec![0.0; max_block_size.saturating_add(8) * 2],
         }
     }
 
-    fn reset_playback(&mut self, key: u8, velocity: f32, age: u64, reverse: bool, frames: usize) {
+    #[allow(clippy::too_many_arguments)]
+    fn reset_playback(
+        &mut self,
+        key: u8,
+        velocity: f32,
+        age: u64,
+        reverse: bool,
+        sample_index: usize,
+        sample: &SampleBuffer,
+        rt: &SamplerRuntime,
+    ) {
+        let bounds = sampler_bounds(sample.frames(), rt);
         self.active = true;
         self.key = key;
         self.velocity = velocity;
@@ -8255,53 +8591,121 @@ impl SamplerVoice {
         self.tail_blocks = 0;
         self.age = age;
         self.ping_dir = 1.0;
-        self.position = if reverse && frames > 0 {
-            (frames - 1) as f64
+        self.sample_index = sample_index;
+        self.current_key = key as f32;
+        self.target_key = key as f32;
+        self.bounds = bounds;
+        self.position = if reverse && sample.frames() > 0 {
+            (bounds.end - 1.0).max(bounds.start)
         } else {
-            0.0
+            bounds.start
         };
         self.stretch.reset();
     }
 }
 
+const SAMPLER_MONO_HELD_NOTES: usize = 16;
+
 struct SamplerModule {
     control: Arc<ModuleControl>,
-    sample: Arc<SampleBuffer>,
+    samples: [Arc<SampleBuffer>; SAMPLER_SAMPLE_SLOTS],
     sample_rate: f64,
     max_block_size: usize,
     voices: [SamplerVoice; SAMPLER_MAX_VOICES],
     next_age: u64,
     pitch_bend: f32,
     mono_started: bool,
+    mono_note_started: bool,
     mono_key: u8,
+    mono_held: [u8; SAMPLER_MONO_HELD_NOTES],
+    mono_held_len: usize,
+    round_robin_cursor: usize,
+    rng: u64,
     was_stretching: bool,
     recorder: Arc<RecorderBuffer>,
 }
 
 impl SamplerModule {
     fn new(control: Arc<ModuleControl>) -> Self {
-        let sample = load_preview_sample(&control);
+        let samples = load_preview_samples(&control);
         let recorder = Arc::new(RecorderBuffer::new(48_000.0));
         Self {
             control,
-            sample,
+            samples,
             sample_rate: 48_000.0,
             max_block_size: 2048,
             voices: std::array::from_fn(|_| SamplerVoice::inactive(48_000.0, 2048)),
             next_age: 1,
             pitch_bend: 0.0,
             mono_started: false,
+            mono_note_started: false,
             mono_key: 60,
+            mono_held: [0; SAMPLER_MONO_HELD_NOTES],
+            mono_held_len: 0,
+            round_robin_cursor: 0,
+            rng: 0x9E37_79B9_7F4A_7C15,
             was_stretching: false,
             recorder,
         }
     }
 
-    fn start_voice(&mut self, key: u8, velocity: f32, rt: &SamplerRuntime, reverse: bool) {
-        if self.sample.is_empty() {
-            return;
+    /// Chooses one loaded sample slot according to the playback mode.
+    fn pick_sample(&mut self, rt: &SamplerRuntime) -> Option<usize> {
+        match rt.sample_mode {
+            1 => {
+                if self.samples.iter().all(|sample| sample.is_empty()) {
+                    return None;
+                }
+                for _ in 0..SAMPLER_SAMPLE_SLOTS {
+                    let candidate = self.round_robin_cursor;
+                    self.round_robin_cursor = (candidate + 1) % SAMPLER_SAMPLE_SLOTS;
+                    if !self.samples[candidate].is_empty() {
+                        return Some(candidate);
+                    }
+                }
+                None
+            }
+            2 => {
+                let loaded = self
+                    .samples
+                    .iter()
+                    .filter(|sample| !sample.is_empty())
+                    .count();
+                if loaded == 0 {
+                    return None;
+                }
+                self.rng = self
+                    .rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let target = ((self.rng >> 33) as usize) % loaded;
+                let mut seen = 0usize;
+                for (index, sample) in self.samples.iter().enumerate() {
+                    if sample.is_empty() {
+                        continue;
+                    }
+                    if seen == target {
+                        return Some(index);
+                    }
+                    seen += 1;
+                }
+                None
+            }
+            _ => {
+                let selected = rt.selected_sample.min(SAMPLER_SAMPLE_SLOTS - 1);
+                if self.samples[selected].is_empty() {
+                    None
+                } else {
+                    Some(selected)
+                }
+            }
         }
-        let frames = self.sample.frames();
+    }
+
+    fn start_voice(&mut self, key: u8, velocity: f32, rt: &SamplerRuntime, reverse: bool) {
+        let Some(sample_index) = self.pick_sample(rt) else {
+            return;
+        };
         let slot = self
             .voices
             .iter()
@@ -8325,8 +8729,49 @@ impl SamplerModule {
         } else {
             0.0
         };
-        let _ = rt;
-        self.voices[slot].reset_playback(key, velocity, age, reverse, frames);
+        let SamplerModule { voices, samples, .. } = self;
+        let Some(voice) = voices.get_mut(slot) else {
+            return;
+        };
+        let Some(sample) = samples.get(sample_index) else {
+            return;
+        };
+        voice.reset_playback(key, velocity, age, reverse, sample_index, sample, rt);
+    }
+
+    fn glide_voice_index(&self) -> Option<usize> {
+        self.voices
+            .iter()
+            .enumerate()
+            .filter(|(_, voice)| voice.active && !voice.finished)
+            .max_by_key(|(_, voice)| voice.age)
+            .map(|(index, _)| index)
+    }
+
+    fn push_mono_held(&mut self, key: u8) {
+        if let Some(index) = self.mono_held[..self.mono_held_len]
+            .iter()
+            .position(|held| *held == key)
+        {
+            self.mono_held.copy_within(index + 1..self.mono_held_len, index);
+            self.mono_held_len -= 1;
+        }
+        if self.mono_held_len >= SAMPLER_MONO_HELD_NOTES {
+            self.mono_held.copy_within(1.., 0);
+            self.mono_held_len = SAMPLER_MONO_HELD_NOTES - 1;
+        }
+        self.mono_held[self.mono_held_len] = key;
+        self.mono_held_len += 1;
+    }
+
+    fn remove_mono_held(&mut self, key: u8) {
+        if let Some(index) = self.mono_held[..self.mono_held_len]
+            .iter()
+            .position(|held| *held == key)
+        {
+            self.mono_held.copy_within(index + 1..self.mono_held_len, index);
+            self.mono_held_len -= 1;
+        }
     }
 
     fn release_notes(&mut self, key: u8, rt: &SamplerRuntime, all: bool) {
@@ -8361,8 +8806,35 @@ impl SamplerModule {
                 ..
             } if velocity > 0.0 => {
                 if rt.mono {
+                    let overlapping = self.mono_held_len > 0;
+                    self.push_mono_held(key);
+                    let should_glide = self.mono_note_started
+                        && match rt.glide_mode {
+                            1 => true,
+                            2 => overlapping,
+                            _ => false,
+                        };
+                    if should_glide {
+                        if let Some(index) = self.glide_voice_index() {
+                            self.mono_key = key;
+                            self.mono_started = true;
+                            let velocity = if velocity.is_finite() {
+                                velocity.clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            let voice = &mut self.voices[index];
+                            voice.key = key;
+                            voice.target_key = key as f32;
+                            voice.velocity = velocity;
+                            voice.releasing = false;
+                            voice.release_gain = 1.0;
+                            return;
+                        }
+                    }
                     self.mono_key = key;
                     self.mono_started = true;
+                    self.mono_note_started = true;
                     self.panic();
                     self.start_voice(key, velocity, rt, rt.direction == 1);
                 } else {
@@ -8370,7 +8842,20 @@ impl SamplerModule {
                 }
             }
             MidiEvent::NoteOn { key, .. } | MidiEvent::NoteOff { key, .. } => {
-                if !rt.mono {
+                if rt.mono {
+                    self.remove_mono_held(key);
+                    if rt.glide_mode != 0 && self.mono_note_started && self.mono_held_len > 0 {
+                        let last = self.mono_held[self.mono_held_len - 1];
+                        if let Some(index) = self.glide_voice_index() {
+                            self.mono_key = last;
+                            let voice = &mut self.voices[index];
+                            voice.key = last;
+                            voice.target_key = last as f32;
+                            voice.releasing = false;
+                            voice.release_gain = 1.0;
+                        }
+                    }
+                } else {
                     self.release_notes(key, rt, false);
                 }
             }
@@ -8385,6 +8870,8 @@ impl SamplerModule {
                 if rt.mono {
                     self.panic();
                     self.mono_started = false;
+                    self.mono_note_started = false;
+                    self.mono_held_len = 0;
                 } else {
                     self.release_notes(0, rt, true);
                 }
@@ -8400,47 +8887,51 @@ impl SamplerModule {
         sample.sample_linear(channel, position as f32)
     }
 
-    /// Advances `position` for one non-stretch source read and returns `true` when a one-shot
-    /// playback reached its end.
+    /// Advances `position` for one source read and returns `true` when a one-shot playback
+    /// reached the end of its playback region.
     fn advance_source(
         position: &mut f64,
         ping_dir: &mut f64,
         step: f64,
-        frames: usize,
+        bounds: SamplerBounds,
         rt: &SamplerRuntime,
     ) -> bool {
-        let len = frames as f64;
         if rt.one_shot {
             if rt.direction == 1 {
                 *position -= step;
-                *position <= 0.0
+                *position <= bounds.start
             } else {
                 *position += step;
-                *position >= len - 1.0
+                *position >= bounds.end - 1.0
             }
         } else {
+            let loop_start = bounds.loop_start;
+            let loop_end = bounds.loop_end;
+            let loop_len = (loop_end - loop_start).max(1.0);
             match rt.direction {
                 1 => {
                     *position -= step;
-                    if *position < 0.0 {
-                        *position = (*position % len + len) % len;
+                    if *position < loop_start {
+                        *position = loop_start + (*position - loop_start).rem_euclid(loop_len);
                     }
                     false
                 }
                 2 => {
-                    if len <= 1.0 {
-                        *position = 0.0;
+                    let max_pos = (loop_end - 1.0).max(loop_start);
+                    let span = max_pos - loop_start;
+                    if span <= 0.0 {
+                        *position = loop_start;
                         return false;
                     }
-                    let period = 2.0 * (len - 1.0);
+                    let period = 2.0 * span;
                     *position += step * *ping_dir;
-                    if *position >= len - 1.0 || *position < 0.0 {
-                        let folded = position.rem_euclid(period);
-                        if folded <= len - 1.0 {
-                            *position = folded;
+                    if *position >= max_pos || *position < loop_start {
+                        let folded = (*position - loop_start).rem_euclid(period);
+                        if folded <= span {
+                            *position = loop_start + folded;
                             *ping_dir = 1.0;
                         } else {
-                            *position = period - folded;
+                            *position = loop_start + (period - folded);
                             *ping_dir = -1.0;
                         }
                     }
@@ -8448,15 +8939,15 @@ impl SamplerModule {
                 }
                 _ => {
                     *position += step;
-                    if *position >= len {
-                        *position %= len;
+                    if *position >= loop_end {
+                        *position =
+                            loop_start + (*position - loop_start).rem_euclid(loop_len);
                     }
                     false
                 }
             }
         }
     }
-
 }
 
 impl BuiltinModule for SamplerModule {
@@ -8484,7 +8975,11 @@ impl BuiltinModule for SamplerModule {
         self.next_age = 1;
         self.pitch_bend = 0.0;
         self.mono_started = false;
+        self.mono_note_started = false;
         self.mono_key = 60;
+        self.mono_held_len = 0;
+        self.round_robin_cursor = 0;
+        self.rng = 0x9E37_79B9_7F4A_7C15;
         self.was_stretching = false;
         self.recorder = configure_module_recorder(&self.control, sample_rate);
         self.control.set_phase(0.0);
@@ -8518,6 +9013,24 @@ impl BuiltinModule for SamplerModule {
         let pan = -1.0 + 2.0 * param(context.parameters, 10);
         let angle = (pan + 1.0) * std::f32::consts::FRAC_PI_4;
         let root = (param(context.parameters, 11) * 127.0).round().clamp(0.0, 127.0);
+        let start = param(context.parameters, 12);
+        let end = param(context.parameters, 13);
+        let loop_start = param(context.parameters, 14);
+        let loop_end = param(context.parameters, 15);
+        let glide_mode = discrete(context.parameters, 16, 3);
+        let glide_time = param(context.parameters, 17) * 2.0;
+        let sample_mode = discrete(context.parameters, 18, 3);
+        let selected_sample = discrete(context.parameters, 19, SAMPLER_SAMPLE_SLOTS);
+        let glide_coeff = if glide_mode != 0 && glide_time > 0.00001 {
+            1.0 - (-1.0 / (glide_time * sample_rate_f32)).exp()
+        } else {
+            1.0
+        };
+        let stretch_glide_coeff = if glide_mode != 0 && glide_time > 0.00001 {
+            1.0 - (-(n as f32) / (glide_time * sample_rate_f32)).exp()
+        } else {
+            1.0
+        };
         let rt = SamplerRuntime {
             one_shot,
             direction,
@@ -8530,6 +9043,13 @@ impl BuiltinModule for SamplerModule {
             pan_left: angle.cos(),
             pan_right: angle.sin(),
             root,
+            start,
+            end,
+            loop_start,
+            loop_end,
+            glide_mode,
+            sample_mode,
+            selected_sample,
         };
         let recording = self.control.recording_enabled();
         record_module_input(&self.recorder, recording, context);
@@ -8561,7 +9081,7 @@ impl BuiltinModule for SamplerModule {
                 *slot = 0.0;
             }
         }
-        if self.sample.is_empty() {
+        if self.samples.iter().all(|sample| sample.is_empty()) {
             return true;
         }
         if timestretch != self.was_stretching {
@@ -8570,8 +9090,6 @@ impl BuiltinModule for SamplerModule {
                 voice.stretch.reset();
             }
         }
-        let frames = self.sample.frames();
-        let sample_ratio = self.sample.sample_rate() / sample_rate;
         let release_step = 1.0 / (0.005 * sample_rate_f32).max(1.0);
 
         // Free-running monophonic mode starts on the first processed block and ignores note-offs.
@@ -8592,6 +9110,11 @@ impl BuiltinModule for SamplerModule {
                 if !voice.active {
                     continue;
                 }
+                let Some(sample) = self.samples.get(voice.sample_index) else {
+                    voice.active = false;
+                    continue;
+                };
+                let sample_ratio = sample.sample_rate() / sample_rate;
                 let tail = voice.finished;
                 let input_frames = if tail {
                     // Flush the Stretch engine with a 1:1 block of silence.
@@ -8602,15 +9125,15 @@ impl BuiltinModule for SamplerModule {
                 };
                 for frame in 0..input_frames {
                     if !voice.finished {
-                        let l = Self::sample_frame(&self.sample, 0, voice.position);
-                        let r = Self::sample_frame(&self.sample, 1, voice.position);
+                        let l = Self::sample_frame(sample, 0, voice.position);
+                        let r = Self::sample_frame(sample, 1, voice.position);
                         voice.stretch_input[frame * 2] = l;
                         voice.stretch_input[frame * 2 + 1] = r;
                         let finished = Self::advance_source(
                             &mut voice.position,
                             &mut voice.ping_dir,
                             sample_ratio,
-                            frames,
+                            voice.bounds,
                             &rt,
                         );
                         if finished {
@@ -8629,7 +9152,14 @@ impl BuiltinModule for SamplerModule {
                         *slot = 0.0;
                     }
                 }
-                let semis = voice.key as f32 - rt.root
+                if voice.current_key != voice.target_key {
+                    voice.current_key +=
+                        (voice.target_key - voice.current_key) * stretch_glide_coeff;
+                    if (voice.target_key - voice.current_key).abs() < 0.0001 {
+                        voice.current_key = voice.target_key;
+                    }
+                }
+                let semis = voice.current_key - rt.root
                     + rt.pitch_semis
                     + rt.finetune_semis
                     + pitch_bend;
@@ -8671,7 +9201,15 @@ impl BuiltinModule for SamplerModule {
             for voice in &self.voices {
                 if voice.active && voice.age >= newest_age {
                     newest_age = voice.age;
-                    last_phase = (voice.position as f32 / frames as f32).clamp(0.0, 1.0);
+                    let frames = self
+                        .samples
+                        .get(voice.sample_index)
+                        .map(|sample| sample.frames())
+                        .unwrap_or(0);
+                    if frames > 0 {
+                        last_phase =
+                            (voice.position as f32 / frames as f32).clamp(0.0, 1.0);
+                    }
                 }
             }
             self.control.set_phase(last_phase);
@@ -8691,6 +9229,10 @@ impl BuiltinModule for SamplerModule {
                     if !voice.active {
                         continue;
                     }
+                    let Some(sample) = self.samples.get(voice.sample_index) else {
+                        voice.active = false;
+                        continue;
+                    };
                     if voice.releasing {
                         voice.release_gain = (voice.release_gain - release_step).max(0.0);
                         if voice.release_gain <= 0.0 {
@@ -8698,26 +9240,38 @@ impl BuiltinModule for SamplerModule {
                             continue;
                         }
                     }
-                    let semis = voice.key as f32 - rt.root
+                    if voice.current_key != voice.target_key {
+                        voice.current_key +=
+                            (voice.target_key - voice.current_key) * glide_coeff;
+                        if (voice.target_key - voice.current_key).abs() < 0.0001 {
+                            voice.current_key = voice.target_key;
+                        }
+                    }
+                    let semis = voice.current_key - rt.root
                         + rt.pitch_semis
                         + rt.finetune_semis
                         + pitch_bend;
                     let semis_ratio = 2.0f32.powf(semis / 12.0);
+                    let sample_ratio = sample.sample_rate() / sample_rate;
                     let step = f64::from(semis_ratio * rt.varispeed) * sample_ratio;
-                    let l = Self::sample_frame(&self.sample, 0, voice.position);
-                    let r = Self::sample_frame(&self.sample, 1, voice.position);
+                    let l = Self::sample_frame(sample, 0, voice.position);
+                    let r = Self::sample_frame(sample, 1, voice.position);
                     let gain = rt.level * voice.velocity * voice.release_gain;
                     out_left += l * gain * rt.pan_left;
                     out_right += r * gain * rt.pan_right;
                     if voice.age >= newest_age {
                         newest_age = voice.age;
-                        last_phase = (voice.position as f32 / frames as f32).clamp(0.0, 1.0);
+                        let frames = sample.frames();
+                        if frames > 0 {
+                            last_phase =
+                                (voice.position as f32 / frames as f32).clamp(0.0, 1.0);
+                        }
                     }
                     let finished = Self::advance_source(
                         &mut voice.position,
                         &mut voice.ping_dir,
                         step,
-                        frames,
+                        voice.bounds,
                         &rt,
                     );
                     if finished {
@@ -8737,6 +9291,8 @@ impl BuiltinModule for SamplerModule {
     fn all_notes_off(&mut self) {
         self.panic();
         self.mono_started = false;
+        self.mono_note_started = false;
+        self.mono_held_len = 0;
         self.pitch_bend = 0.0;
     }
 }
@@ -11575,12 +12131,29 @@ mod tests {
         assert_eq!(ModuleKind::from_id("oscillator"), Some(ModuleKind::Oscillator));
         assert_eq!(ModuleKind::from_id("sampler"), Some(ModuleKind::Sampler));
         assert_eq!(ModuleKind::from_id("granular"), Some(ModuleKind::Granular));
+        // Root note and note-range parameters display note names with octave (C4 = MIDI 60).
+        assert_eq!(midi_note_name(60), "C4");
+        assert_eq!(midi_note_name(61), "C#4");
+        assert_eq!(midi_note_name(62), "D4");
+        assert_eq!(midi_note_name(50), "D3");
+        let root = module_parameter_descriptor(ModuleKind::Sampler, 11).expect("root note");
+        assert_eq!(root.display(root.default_normalized), "C4");
+        assert_eq!(
+            root.display(root.plain_to_normalized(66.0)),
+            "F#4"
+        );
         // The sample path is only kept for sample-based modules.
         let mut state = ModuleState::default_for(ModuleKind::Sampler);
         state.sample = "C:/samples/kick.wav".to_string();
-        assert_eq!(state.clone().sanitized().sample, "C:/samples/kick.wav");
+        let mut state = state.sanitized();
+        assert_eq!(state.sample, "C:/samples/kick.wav");
+        assert_eq!(state.samples[0], "C:/samples/kick.wav");
+        state.samples[3] = "C:/samples/snare.wav".to_string();
+        assert_eq!(state.samples[3], "C:/samples/snare.wav");
         state.kind = ModuleKind::Lfo;
-        assert!(state.sanitized().sample.is_empty());
+        let state = state.sanitized();
+        assert!(state.sample.is_empty());
+        assert!(state.samples.iter().all(String::is_empty));
     }
 
     #[test]
@@ -11902,6 +12475,243 @@ mod tests {
         assert_eq!(take.frames(), 256);
         assert!(peak_of(take.left()) > 0.4);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn sampler_regions_loop_zone_multiple_samples_and_mono_glide() {
+        let dir = std::env::temp_dir()
+            .join("AllTogetherPluginTests")
+            .join(format!("sampler-features-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        let write_constant = |name: &str, frames: usize, value: f32| -> std::path::PathBuf {
+            let left = vec![value; frames];
+            let right = left.clone();
+            let sample = SampleBuffer::from_stereo(left, right, 48_000.0, name);
+            let path = dir.join(name);
+            sample::write_wav_file(&path, &sample).expect("write test sample");
+            path
+        };
+        let sample_a = write_constant("a.wav", 4_800, 0.5);
+        let sample_b = write_constant("b.wav", 4_800, -0.5);
+        let sample_a_key = sample_a.to_string_lossy().into_owned();
+        let sample_b_key = sample_b.to_string_lossy().into_owned();
+        let note_on = |key: u8| {
+            vec![vec![MidiEvent::NoteOn {
+                offset: 0,
+                channel: 0,
+                key,
+                velocity: 1.0,
+                note_id: None,
+            }]]
+        };
+        let note_off = |key: u8| {
+            vec![vec![MidiEvent::NoteOff {
+                offset: 0,
+                channel: 0,
+                key,
+                velocity: 0.0,
+                note_id: None,
+            }]]
+        };
+        let make_sampler = |state: &ModuleState| -> (Arc<ModuleControl>, SamplerModule) {
+            let control = Arc::new(ModuleControl::new(state));
+            let mut module = SamplerModule::new(Arc::clone(&control));
+            module.configure(48_000.0, 256).expect("configure");
+            (control, module)
+        };
+
+        // Playback start/end: region 25%..50% of a 4800-frame sample lasts ~1200 frames.
+        let mut state = ModuleState::default_for(ModuleKind::Sampler);
+        state.sample = sample_a_key.clone();
+        let (_, mut sampler) = make_sampler(&state);
+        let mut params = state.params.clone();
+        params[11] = 0.25; // Start = 25%
+        params[12] = 0.50; // End = 50%
+        let (first, _) = stereo_block(&mut sampler, &params, &note_on(60), 256);
+        assert!(peak_of(&first) > 0.1, "start/end region must sound");
+        let active = sampler
+            .voices
+            .iter()
+            .find(|voice| voice.active)
+            .expect("active sampler voice");
+        assert!(
+            (active.position - 1_456.0).abs() < 2.0,
+            "voice must start at 25% of 4800 frames: {}",
+            active.position
+        );
+        let mut last = vec![0.0f32; 256];
+        for _ in 0..8 {
+            let (left, _) = stereo_block(&mut sampler, &params, &[], 256);
+            last = left;
+        }
+        assert!(
+            peak_of(&last) < 1e-5,
+            "one-shot must stop at the playback end"
+        );
+
+        // Loop zone: a sample with +0.5 in the first quarter and -0.5 in the last quarter;
+        // looping inside the last quarter must keep playing the negative region forever.
+        let mut loop_sample_left = vec![0.0f32; 4_800];
+        for (index, slot) in loop_sample_left.iter_mut().enumerate() {
+            if index < 1_200 {
+                *slot = 0.5;
+            } else if index >= 3_600 {
+                *slot = -0.5;
+            }
+        }
+        let loop_sample = SampleBuffer::from_stereo(
+            loop_sample_left.clone(),
+            loop_sample_left,
+            48_000.0,
+            "loop-zone.wav",
+        );
+        let loop_path = dir.join("loop-zone.wav");
+        sample::write_wav_file(&loop_path, &loop_sample).expect("write loop sample");
+        let mut loop_state = ModuleState::default_for(ModuleKind::Sampler);
+        loop_state.sample = loop_path.to_string_lossy().into_owned();
+        let (_, mut looper) = make_sampler(&loop_state);
+        let mut loop_params = loop_state.params.clone();
+        loop_params[0] = 1.0; // Loop
+        loop_params[13] = 0.75; // Loop start 75%
+        loop_params[14] = 1.0; // Loop end 100%
+        let (first_loop, _) = stereo_block(&mut looper, &loop_params, &note_on(60), 256);
+        assert!(
+            first_loop.iter().any(|value| *value > 0.1),
+            "loop playback starts at the playback start"
+        );
+        let mut late_loop = vec![0.0f32; 256];
+        for _ in 0..24 {
+            let (left, _) = stereo_block(&mut looper, &loop_params, &[], 256);
+            late_loop = left;
+        }
+        assert!(
+            late_loop.iter().any(|value| *value < -0.1) && peak_of(&late_loop) > 0.1,
+            "loop zone must keep playing inside 75%..100%"
+        );
+
+        // Multiple samples: round robin cycles through loaded slots, random picks loaded slots,
+        // single mode uses the selected slot.
+        let mut multi_state = ModuleState::default_for(ModuleKind::Sampler);
+        multi_state.samples[0] = sample_a_key.clone();
+        multi_state.samples[1] = sample_b_key.clone();
+        multi_state.sample = sample_a_key.clone();
+
+        let (_, mut round_robin) = make_sampler(&multi_state);
+        let mut rr_params = multi_state.params.clone();
+        rr_params[0] = 1.0; // Loop so voices stay alive between checks
+        rr_params[17] = 0.5; // sample_mode = Round robin (index 1)
+        let mut seen = Vec::new();
+        for key in [60u8, 62, 64, 65] {
+            let _ = stereo_block(&mut round_robin, &rr_params, &note_on(key), 64);
+            let voice = round_robin
+                .voices
+                .iter()
+                .filter(|voice| voice.active)
+                .max_by_key(|voice| voice.age)
+                .expect("active voice");
+            seen.push(voice.sample_index);
+            round_robin.panic();
+        }
+        assert_eq!(seen, vec![0, 1, 0, 1], "round robin must cycle slots");
+
+        let (_, mut random) = make_sampler(&multi_state);
+        let mut random_params = rr_params.clone();
+        random_params[17] = 1.0; // sample_mode = Random (index 2)
+        let mut random_seen = std::collections::HashSet::new();
+        for key in 0..24u8 {
+            let _ = stereo_block(&mut random, &random_params, &note_on(60 + key), 64);
+            let voice = random
+                .voices
+                .iter()
+                .filter(|voice| voice.active)
+                .max_by_key(|voice| voice.age)
+                .expect("active voice");
+            random_seen.insert(voice.sample_index);
+            random.panic();
+        }
+        assert_eq!(
+            random_seen,
+            [0usize, 1usize].into_iter().collect(),
+            "random mode must pick among loaded slots"
+        );
+
+        let (_, mut single) = make_sampler(&multi_state);
+        let mut single_params = multi_state.params.clone();
+        single_params[18] = 1.0 / 7.0; // sample_slot = slot 2 (index 1)
+        let _ = stereo_block(&mut single, &single_params, &note_on(60), 64);
+        let voice = single
+            .voices
+            .iter()
+            .find(|voice| voice.active)
+            .expect("active voice");
+        assert_eq!(voice.sample_index, 1, "single mode uses the selected slot");
+
+        // Monophonic glide on every note: pitch glides gradually from the old key to the new.
+        let mut glide_state = ModuleState::default_for(ModuleKind::Sampler);
+        glide_state.sample = sample_a_key.clone();
+        glide_state.params[0] = 1.0; // Loop
+        glide_state.params[2] = 1.0; // Monophonic
+        glide_state.params[15] = 0.5; // Glide mode = On notes (index 1)
+        glide_state.params[16] = 0.25; // Glide time = 0.5 s
+        let (_, mut glide) = make_sampler(&glide_state);
+        let _ = stereo_block(&mut glide, &glide_state.params, &note_on(60), 256);
+        let _ = stereo_block(&mut glide, &glide_state.params, &note_on(72), 256);
+        let voice = glide
+            .voices
+            .iter()
+            .find(|voice| voice.active)
+            .expect("glide voice");
+        assert!(
+            voice.current_key > 60.01 && voice.current_key < 66.0,
+            "glide should be in progress: {}",
+            voice.current_key
+        );
+        assert_eq!(voice.target_key, 72.0);
+        for _ in 0..450 {
+            let _ = stereo_block(&mut glide, &glide_state.params, &[], 256);
+        }
+        let voice = glide
+            .voices
+            .iter()
+            .find(|voice| voice.active)
+            .expect("glide voice");
+        assert!(
+            (voice.current_key - 72.0).abs() < 0.25,
+            "glide should reach the target: {}",
+            voice.current_key
+        );
+
+        // Overlap mode: glides only while a previous note is still held; detached notes retrigger.
+        let mut overlap_state = glide_state.clone();
+        overlap_state.params[15] = 1.0; // Glide mode = Overlap (index 2)
+        let (_, mut overlap) = make_sampler(&overlap_state);
+        let _ = stereo_block(&mut overlap, &overlap_state.params, &note_on(60), 256);
+        let _ = stereo_block(&mut overlap, &overlap_state.params, &note_on(72), 256);
+        let voice = overlap
+            .voices
+            .iter()
+            .find(|voice| voice.active)
+            .expect("overlap voice");
+        assert!(
+            voice.current_key > 60.01 && voice.current_key < 66.0,
+            "overlapping note should glide: {}",
+            voice.current_key
+        );
+        let (_, mut detached) = make_sampler(&overlap_state);
+        let _ = stereo_block(&mut detached, &overlap_state.params, &note_on(60), 256);
+        let _ = stereo_block(&mut detached, &overlap_state.params, &note_off(60), 256);
+        let _ = stereo_block(&mut detached, &overlap_state.params, &note_on(72), 256);
+        let voice = detached
+            .voices
+            .iter()
+            .find(|voice| voice.active)
+            .expect("detached voice");
+        assert_eq!(
+            voice.current_key, 72.0,
+            "detached notes must retrigger at the new pitch without glide"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

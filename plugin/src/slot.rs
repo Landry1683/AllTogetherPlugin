@@ -2187,7 +2187,7 @@ pub(crate) fn module_node_size(kind: ModuleKind) -> (f32, f32) {
         ModuleKind::Arp => (584.0, 236.0),
         ModuleKind::Wavetable => (360.0, 900.0),
         ModuleKind::Oscillator => (320.0, 380.0),
-        ModuleKind::Sampler => (360.0, 450.0),
+        ModuleKind::Sampler => (360.0, 570.0),
         ModuleKind::Granular => (360.0, 520.0),
     }
 }
@@ -2377,7 +2377,13 @@ impl ModulePlan {
             state.theme_color = saved.theme_color;
         }
         if matches!(kind, ModuleKind::Sampler | ModuleKind::Granular) {
-            state.sample = saved.sample.clone();
+            for (index, slot) in state.samples.iter_mut().enumerate() {
+                *slot = saved.samples.get(index).cloned().unwrap_or_default();
+            }
+            if state.samples[0].trim().is_empty() && !saved.sample.trim().is_empty() {
+                state.samples[0] = saved.sample.clone();
+            }
+            state.sample = state.samples[0].clone();
         }
         state.splitter_rest_enabled = if saved.splitter_rules.is_empty() && kind == ModuleKind::MidiSplitter {
             // Older/partial payloads without splitter fields keep the module parameter default.
@@ -2457,6 +2463,11 @@ impl ModulePlan {
                 state.sample
             } else {
                 String::new()
+            },
+            samples: if self.kind == ModuleKind::Sampler {
+                state.samples.to_vec()
+            } else {
+                Vec::new()
             },
         }
     }
@@ -3298,7 +3309,9 @@ fn same_audio_structure(a: &GraphPlan, b: &GraphPlan) -> bool {
                     && (left.kind != ModuleKind::Wavetable
                         || left.state.wavetable == right.state.wavetable)
                     && (!matches!(left.kind, ModuleKind::Sampler | ModuleKind::Granular)
-                        || left.state.sample == right.state.sample)
+                        || (left.state.sample == right.state.sample
+                            && (left.kind != ModuleKind::Sampler
+                                || left.state.samples == right.state.samples)))
             }
             (PlanKind::Plugin(left), PlanKind::Plugin(right)) => {
                 left.path == right.path && left.missing == right.missing
@@ -4036,7 +4049,9 @@ impl Loader {
                 let sample_changed = matches!(
                     module_plan.kind,
                     ModuleKind::Sampler | ModuleKind::Granular
-                ) && module_plan.state.sample != state.sample;
+                ) && (module_plan.state.sample != state.sample
+                    || (module_plan.kind == ModuleKind::Sampler
+                        && module_plan.state.samples != state.samples));
                 let wavetable_changed = module_plan.kind == ModuleKind::Wavetable
                     && module_plan.state.wavetable != state.wavetable;
                 let backup = self.plan.clone();
@@ -7680,6 +7695,7 @@ mod tests {
                     wavetable: String::new(),
                     theme_color: None,
                     sample: String::new(),
+                    samples: Vec::new(),
                 }),
                 output: None,
             }];
@@ -7722,6 +7738,7 @@ mod tests {
                     wavetable: String::new(),
                     theme_color: None,
                     sample: String::new(),
+                    samples: Vec::new(),
                 }),
             output: None,
         }];
@@ -7764,6 +7781,7 @@ mod tests {
                     wavetable: String::new(),
                     theme_color: None,
                     sample: String::new(),
+                    samples: Vec::new(),
                 }),
                     output: None,
                 }];
@@ -7814,6 +7832,7 @@ mod tests {
                     wavetable: String::new(),
                     theme_color: None,
                     sample: String::new(),
+                    samples: Vec::new(),
                 }),
                 output: None,
             }];
@@ -11328,6 +11347,109 @@ mod tests {
     }
 
     #[test]
+    fn sampler_patch_round_trips_eight_slots_and_migrates_legacy_sample() {
+        let samples: Vec<String> = (1..=8)
+            .map(|index| format!("C:/samples/s{index}.wav"))
+            .collect();
+        let mut params = ModuleState::default_for(ModuleKind::Sampler).params;
+        params[11] = 0.25; // start
+        params[12] = 0.75; // end
+        params[13] = 0.30; // loop start
+        params[14] = 0.60; // loop end
+        params[15] = 0.5; // glide on notes
+        params[16] = 0.125; // 250 ms glide
+        params[17] = 0.5; // round robin
+        params[18] = 4.0 / 7.0; // sample slot 5
+        let mut saved = GraphPlan::default_patch().to_saved_patch();
+        saved.connections.clear();
+        saved.nodes.push(SavedNode {
+            id: 10,
+            kind: SavedNodeKind::Module,
+            name: "Sampler".to_string(),
+            position: [320.0, 40.0],
+            bypass: false,
+            plugin: None,
+            mixer: None,
+            module: Some(SavedModule {
+                kind: "sampler".to_string(),
+                params,
+                channel_mask: u16::MAX,
+                splitter_rules: Vec::new(),
+                splitter_rest_enabled: false,
+                sequencer_steps: Vec::new(),
+                wavetable: String::new(),
+                theme_color: None,
+                sample: samples[0].clone(),
+                samples: samples.clone(),
+            }),
+            output: None,
+        });
+        let (plan, warnings) = GraphPlan::from_saved_patch(&saved);
+        assert!(warnings.is_empty(), "sampler restore warnings: {warnings:?}");
+        let module = plan
+            .nodes
+            .iter()
+            .find_map(|node| match &node.kind {
+                PlanKind::Module(module) => Some(module),
+                _ => None,
+            })
+            .expect("restored sampler");
+        assert_eq!(module.state.samples.to_vec(), samples);
+        assert_eq!(module.state.sample, samples[0]);
+        assert!((module.state.params[15] - 0.5).abs() < 1e-6);
+        assert!((module.state.params[18] - 4.0 / 7.0).abs() < 1e-6);
+        let resaved = plan.to_saved_patch();
+        let saved_module = resaved
+            .nodes
+            .iter()
+            .find_map(|node| node.module.as_ref())
+            .expect("resaved sampler");
+        assert_eq!(saved_module.samples, samples);
+        assert_eq!(saved_module.sample, samples[0]);
+
+        // A patch saved before multiple slots keeps its single sample in slot 1.
+        let mut legacy = GraphPlan::default_patch().to_saved_patch();
+        legacy.connections.clear();
+        legacy.nodes.push(SavedNode {
+            id: 11,
+            kind: SavedNodeKind::Module,
+            name: "Sampler".to_string(),
+            position: [320.0, 40.0],
+            bypass: false,
+            plugin: None,
+            mixer: None,
+            module: Some(SavedModule {
+                kind: "sampler".to_string(),
+                params: ModuleState::default_for(ModuleKind::Sampler).params,
+                channel_mask: u16::MAX,
+                splitter_rules: Vec::new(),
+                splitter_rest_enabled: false,
+                sequencer_steps: Vec::new(),
+                wavetable: String::new(),
+                theme_color: None,
+                sample: "C:/legacy/sample.wav".to_string(),
+                samples: Vec::new(),
+            }),
+            output: None,
+        });
+        let (legacy_plan, warnings) = GraphPlan::from_saved_patch(&legacy);
+        assert!(warnings.is_empty());
+        let legacy_module = legacy_plan
+            .nodes
+            .iter()
+            .find_map(|node| match &node.kind {
+                PlanKind::Module(module) => Some(module),
+                _ => None,
+            })
+            .expect("restored legacy sampler");
+        assert_eq!(legacy_module.state.sample, "C:/legacy/sample.wav");
+        assert_eq!(legacy_module.state.samples[0], "C:/legacy/sample.wav");
+        assert!(legacy_module.state.samples[1..]
+            .iter()
+            .all(String::is_empty));
+    }
+
+    #[test]
     fn patch_v11_persists_sequencer_midi_cc_and_migrates_legacy_utility() {
         // Version 10 Utility had a single stereo phase-invert parameter (index 2) and no new
         // controls: it must load with both Ø L and Ø R enabled and the other controls defaulted.
@@ -11359,6 +11481,7 @@ mod tests {
                     wavetable: String::new(),
                     theme_color: None,
                     sample: String::new(),
+                    samples: Vec::new(),
                 }),
             output: None,
         });
@@ -11407,6 +11530,7 @@ mod tests {
                 wavetable: String::new(),
                 theme_color: None,
                 sample: String::new(),
+                samples: Vec::new(),
             }),
             output: None,
         });

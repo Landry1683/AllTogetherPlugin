@@ -533,18 +533,35 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
   modulator: in PM mode it offsets the wavetable read phase (up to ±2 cycles at full depth), in FM
   mode it scales the instantaneous frequency around the base pitch (up to ±4× at full depth).
 - **Sampler** (Generator; stereo audio input for recording, stereo output, MIDI input):
+  - **8 sample slots**: the `Sample 1`…`Sample 8` dropdown selects the active slot; `Load...`
+    and `Rec`/`Stop` target that slot, and the waveform/status display the selected slot. The
+    `Sample playback` dropdown plays it as `Single` (selected slot only), `Round robin` (cycles
+    through the loaded slots) or `Random` (picks a loaded slot for every note). All 8 slots are
+    loaded off the audio thread and saved with the patch (`samples` on the module state; older
+    single-`sample` patches migrate to slot 1).
   - `Load...` opens an audio file picker supporting **WAV** (PCM 8/16/24/32-bit, IEEE float
     32/64-bit), **MP3**, **FLAC**, **Ogg Vorbis** and **AIFF/AIFF-C** (decoded with the pure-Rust
-    Symphonia library, MPL-2.0; mono is duplicated to stereo, the path is saved in the patch) and
+    Symphonia library, MPL-2.0; mono is duplicated to stereo, the paths are saved in the patch) and
     `Rec`/`Stop` records the incoming
     audio bus (up to 12 s, stereo) into a WAV take in `%APPDATA%\AllTogetherPlugin\recordings`
-    that is loaded as the module sample; the waveform overview shows the stereo envelope and a
-    position playhead, with file name, duration, sample rate and a `● REC` readout.
+    that is loaded into the selected sample slot; the waveform overview shows the stereo envelope,
+    a position playhead, playback start/end markers and (in Loop mode) the shaded loop zone, with
+    file name, duration, sample rate and a `● REC` readout.
   - Playback: `Play` dropdown `One-shot` / `Loop`; `Direction` dropdown `Forward`, `Reverse`
     (backward loop/one-shot), `Ping-pong` (bouncing loop); `Voices` dropdown `Polyphonic`
     (MIDI notes, up to 8 voices, note-off release on loops) or `Monophonic` (free-running single
-    voice that starts without MIDI and retriggers on note-on). `Root` sets the MIDI root note
-    (default C4 = sample pitch); MIDI pitch bend applies ±2 semitones.
+    voice that starts without MIDI and retriggers on note-on). `Root` sets the MIDI root note and
+    is displayed as a note name with octave (default `C4` = MIDI 60 = sample pitch; `D3`, `F#3`,
+    `Bb2` or a numeric MIDI note can be typed); MIDI pitch bend applies ±2 semitones.
+  - **Playback and loop zones**: `Start` and `End` (0–100 %) restrict the played region in
+    one-shot and loop modes; in Loop mode `Loop A` and `Loop B` set the loop zone inside the
+    played region (the waveform shades the loop zone). Bounds and loop zone are applied per voice
+    and per sample slot, so samples of different lengths each map 0–100 % to their own duration.
+  - **Monophonic glide**: in `Monophonic` voice mode the `Glide` dropdown offers `Off`,
+    `On notes` (every new note glides the pitch from the previous note) and `Overlap` (glide only
+    when the new note overlaps a still-held note, detached notes retrigger at their pitch); the
+    `Glide` knob sets the glide time from 0 to 2 s. Glide is smooth per sample in normal mode and
+    per block in Signalsmith Stretch mode.
   - Independent tuning: `Pitch` (-24 to +24 semitones), `Finetune` (-100 to +100 cents),
     `Varispeed` (0.25× to 4×) and `Level`/`Pan`.
   - **Signalsmith Stretch** (MIT crate `signalsmith-stretch`): the `Timestretch` toggle switches
