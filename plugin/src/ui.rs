@@ -1209,7 +1209,9 @@ impl Default for UiState {
             macro_pool_signature: Vec::new(),
             hosted_edit_log: Arc::new(HostedEditLog::new()),
             show_param_browser: true,
-            param_browser_collapsed: false,
+            // Newly opened plugin instances start with the parameter browser collapsed to its
+            // chevron rail so the node canvas gets the available space.
+            param_browser_collapsed: true,
             param_browser_width: None,
             param_browser_dragging: false,
             param_browser_search: String::new(),
@@ -25838,6 +25840,7 @@ mod tests {
             learn_mode: true,
             learn_macro: Some(1),
             hosted_edit_log: slot.hosted_edit_log(),
+            param_browser_collapsed: false,
             canvas: CanvasState {
                 selected_node: Some(gain_node.id),
                 ..CanvasState::default()
@@ -25993,6 +25996,7 @@ mod tests {
             // Start with standard Learn active to verify the green button takes over exclusively.
             learn_mode: true,
             recent_touched: vec![(module_node.id, module_param)],
+            param_browser_collapsed: false,
             canvas: CanvasState {
                 selected_node: Some(module_node.id),
                 ..CanvasState::default()
@@ -26099,6 +26103,7 @@ mod tests {
             // Collapse the left browser and narrow the parameter browser so the matrix toolbar
             // buttons fit in the center column at 1000 px.
             browser_panel_collapsed: true,
+            param_browser_collapsed: false,
             param_browser_width: Some(210.0),
             ..UiState::default()
         };
@@ -26267,6 +26272,7 @@ mod tests {
                 ..CanvasState::default()
             },
             hosted_edit_log: slot.hosted_edit_log(),
+            param_browser_collapsed: false,
             ..UiState::default()
         };
         state.hosted_edit_log.record(node.id, first);
@@ -27709,14 +27715,17 @@ mod tests {
     #[test]
     fn footer_parameters_toggle_keeps_the_chevron_rail_available() {
         let mut state = UiState::default();
+        assert!(
+            state.show_param_browser && state.param_browser_collapsed,
+            "new instances start with the parameter browser collapsed to its rail"
+        );
+        toggle_param_browser_from_footer(&mut state);
         assert!(state.show_param_browser && !state.param_browser_collapsed);
         toggle_param_browser_from_footer(&mut state);
         assert!(
             state.show_param_browser && state.param_browser_collapsed,
             "collapsing from the footer must keep the right rail visible"
         );
-        toggle_param_browser_from_footer(&mut state);
-        assert!(state.show_param_browser && !state.param_browser_collapsed);
         state.show_param_browser = false;
         toggle_param_browser_from_footer(&mut state);
         assert!(state.show_param_browser && !state.param_browser_collapsed);
@@ -29568,6 +29577,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut state = UiState {
             browser_panel_width: Some(383.57),
+            param_browser_collapsed: false,
             canvas: CanvasState {
                 selected_node: Some(module_id),
                 ..CanvasState::default()
