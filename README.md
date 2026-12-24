@@ -669,7 +669,11 @@ browser (as well as the DAW's 32 generic parameters P1..P32), learn mode and pro
   If the same VST3 module is already loaded by the DAW — for example a KhordMagnetik (JUCE) present
   directly in an Ableton Live project — the editor is created on the DAW's UI thread, to avoid a
   deadlock between the plugin's `MessageManager`/toolkit and the parent window (Ableton Live stops
-  responding when the editor opens).
+  responding when the editor opens). This DAW-thread path is only used when the calling thread is
+  the registered DAW UI thread: in the standalone app no DAW UI thread exists (its baseview message
+  loop only pumps the main window), so a module that is already mapped in-process — for example a
+  Waves WaveShell still mapped after a reload — keeps its editor on the loader host thread instead
+  of opening a blank window that cannot be closed.
 - **Plugin thumbnails**: the on-disk thumbnail cache is keyed by the plugin module path **and** the
   plugin class id, so plugins sharing one shell file (Waves WaveShell, multi-plugin CLAP libraries)
   each keep their own preview instead of showing the first plugin's image. Opening a node's editor

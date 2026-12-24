@@ -221,6 +221,19 @@ pub fn uninstall_editor_ui_thread() {
     }
 }
 
+/// Whether the calling thread is the registered DAW UI thread. Used to decide when a hosted
+/// plugin view may be created synchronously on the calling thread (only in a DAW, where this
+/// thread pumps messages for every window); the standalone wrapper filters its message loop to
+/// the main window, so its hosted editors must stay on the loader host thread.
+pub(crate) fn is_editor_ui_thread() -> bool {
+    let ui_tid = EDITOR_UI_THREAD_ID.load(Ordering::Acquire);
+    if ui_tid == 0 {
+        return false;
+    }
+    // SAFETY: GetCurrentThreadId has no precondition.
+    unsafe { GetCurrentThreadId() == ui_tid }
+}
+
 /// Runs queued frame creation/destruction tasks on the DAW UI thread. Call once per host UI frame
 /// (never from the audio thread); returns immediately on other threads.
 pub fn service_editor_ui_thread() {

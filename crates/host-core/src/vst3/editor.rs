@@ -303,9 +303,13 @@ impl PluginEditor for Vst3Editor {
         // the toolkit dispatches child-window creation to the DAW UI thread deadlocks (each thread
         // waits for the other through cross-thread window messages). `open()` is called from the
         // DAW UI thread, so create and attach the editor directly on this thread in that case.
+        // This is only safe on a registered DAW UI thread that pumps messages for every window:
+        // the standalone wrapper's baseview loop filters messages to its main window, so a hosted
+        // editor created on that thread would stay blank and could never be closed.
         if self.preloaded_externally
             && self.gui_queue.is_some()
             && current_editor_host_queue().is_none()
+            && crate::editor::is_editor_ui_thread()
         {
             let mut state = self.lock_state();
             if self.terminated.load(Ordering::Acquire) {
@@ -533,8 +537,19 @@ mod tests {
     use crate::vst3::Vst3Instance;
     use std::time::{Duration, Instant};
 
+    /// Serializes the editor tests that load `gain_gui_egui.vst3`: the shared module registry and
+    /// the external-preload detection are process-wide, so concurrent tests would race.
+    static EDITOR_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_editor_tests() -> MutexGuard<'static, ()> {
+        EDITOR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[test]
     fn editor_opens_resizes_captures_and_closes_on_plugin_stop() {
+        let _guard = lock_editor_tests();
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
@@ -637,6 +652,7 @@ mod tests {
 
     #[test]
     fn externally_preloaded_module_opens_editor_on_calling_ui_thread() {
+        let _guard = lock_editor_tests();
         let bundle = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
@@ -652,7 +668,9 @@ mod tests {
             return;
         }
         // Simulate a DAW that already mapped this module in-process (for example Ableton Live
-        // having another direct instance of the same plugin on a track).
+        // having another direct instance of the same plugin on a track) and whose UI thread is
+        // registered through the editor spawn callback.
+        crate::editor::install_editor_ui_thread();
         // SAFETY: loading our own bundled test plugin is safe; the library stays alive until the
         // two instances and editors below have been released.
         let _external = unsafe { libloading::Library::new(&binary) }.expect("preload module");
@@ -668,8 +686,9 @@ mod tests {
             crate::editor::install_editor_host_thread();
             let mut second = Vst3Instance::load(&loader_bundle).expect("load second instance");
             second.configure(48_000.0, 512).expect("configure second");
+            let concrete = second.concrete_editor().expect("concrete editor");
             let editor = second.editor().expect("editor handle");
-            tx.send(editor).expect("send editor handle");
+            tx.send((editor, concrete)).expect("send editor handle");
             while !loader_stop.load(Ordering::Acquire) {
                 crate::editor::service_editor_host_thread();
                 std::thread::sleep(Duration::from_millis(5));
@@ -677,12 +696,13 @@ mod tests {
             drop(second);
             crate::editor::uninstall_editor_host_thread();
         });
-        let editor = rx
+        let (editor, concrete) = rx
             .recv_timeout(Duration::from_secs(10))
             .expect("editor handle from loader thread");
         // Opening from the UI/calling thread must not deadlock even though the plugin instance
         // was created on the loader thread: the editor window is created on this thread because
-        // the module was already loaded before our own LoadLibrary.
+        // the module was already loaded before our own LoadLibrary and this thread is the
+        // registered DAW UI thread.
         editor.open().expect("open editor from UI thread");
         let deadline = Instant::now() + Duration::from_secs(10);
         while !editor.is_open() && Instant::now() < deadline {
@@ -712,6 +732,21 @@ mod tests {
             editor.is_open(),
             "editor window should open on the calling UI thread"
         );
+        let raw_hwnd = concrete.hwnd.load(Ordering::Acquire);
+        assert_ne!(raw_hwnd, 0, "preloaded editor has no HWND");
+        // SAFETY: `raw_hwnd` is the live top-level window opened above; GetCurrentThreadId has
+        // no precondition.
+        let window_thread = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+                windows::Win32::Foundation::HWND(raw_hwnd),
+                None,
+            )
+        };
+        let calling_thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+        assert_eq!(
+            window_thread, calling_thread,
+            "externally preloaded module editor must be created on the calling DAW UI thread"
+        );
         editor.close();
         editor.wait_closed();
         assert!(!editor.is_open());
@@ -719,5 +754,86 @@ mod tests {
         stop.store(true, Ordering::Release);
         loader.join().expect("loader thread");
         drop(first);
+        crate::editor::uninstall_editor_ui_thread();
+    }
+
+    #[test]
+    fn externally_preloaded_module_without_daw_ui_thread_opens_editor_on_loader_thread() {
+        let _guard = lock_editor_tests();
+        let bundle = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("bundled")
+            .join("gain_gui_egui.vst3");
+        let binary = bundle
+            .join("Contents")
+            .join("x86_64-win")
+            .join("gain_gui_egui.vst3");
+        if !binary.exists() {
+            eprintln!("skipping standalone preloaded editor test: '{}' not built", binary.display());
+            return;
+        }
+        // Standalone case: the module is already mapped (for example reloaded after a buffer
+        // size change with a shell that stays mapped) but no DAW UI thread is registered because
+        // the standalone baseview loop only pumps messages for its main window. The editor must
+        // stay on the loader host thread that pumps its messages, never on the calling thread.
+        // SAFETY: loading our own bundled test plugin is safe.
+        let _external = unsafe { libloading::Library::new(&binary) }.expect("preload module");
+        let stop = Arc::new(AtomicBool::new(false));
+        let loader_stop = Arc::clone(&stop);
+        let loader_bundle = bundle.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let loader = std::thread::spawn(move || {
+            crate::editor::install_editor_host_thread();
+            let loader_tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+            let mut plugin =
+                Vst3Instance::load(&loader_bundle).expect("load instance on loader thread");
+            plugin.configure(48_000.0, 512).expect("configure instance");
+            let concrete = plugin.concrete_editor().expect("concrete editor");
+            let editor = plugin.editor().expect("editor handle");
+            tx.send((editor, concrete, loader_tid))
+                .expect("send editor handle");
+            while !loader_stop.load(Ordering::Acquire) {
+                crate::editor::service_editor_host_thread();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            drop(plugin);
+            crate::editor::uninstall_editor_host_thread();
+        });
+        let (editor, concrete, loader_tid) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("editor handle from loader thread");
+        editor.open().expect("open editor from standalone UI thread");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !editor.is_open() && Instant::now() < deadline {
+            if let Some(error) = editor.take_error() {
+                panic!("standalone preloaded editor failed to open: {error}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            editor.is_open(),
+            "editor window should open through the loader host thread"
+        );
+        let raw_hwnd = concrete.hwnd.load(Ordering::Acquire);
+        assert_ne!(raw_hwnd, 0, "standalone preloaded editor has no HWND");
+        // SAFETY: `raw_hwnd` is the live top-level window opened above.
+        let window_thread = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+                windows::Win32::Foundation::HWND(raw_hwnd),
+                None,
+            )
+        };
+        assert_eq!(
+            window_thread, loader_tid,
+            "without a registered DAW UI thread the editor must be created on the loader thread"
+        );
+        editor.close();
+        editor.wait_closed();
+        assert!(!editor.is_open());
+        drop(editor);
+        stop.store(true, Ordering::Release);
+        loader.join().expect("loader thread");
     }
 }
