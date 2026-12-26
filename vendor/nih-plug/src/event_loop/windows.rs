@@ -4,13 +4,13 @@
 use crossbeam::channel;
 use std::ffi::{c_void, CString};
 use std::mem;
-use std::ptr;
 use std::sync::Weak;
 use std::thread::{self, ThreadId};
 use windows::core::PCSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::{
-    LibraryLoader::GetModuleHandleA,
+use windows::Win32::System::LibraryLoader::{
+    GetModuleHandleExA, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExA, DefWindowProcA, DestroyWindow, GetWindowLongPtrA, PostMessageA,
@@ -47,6 +47,8 @@ pub(crate) struct WindowsEventLoop<T, E> {
     /// An invisible window that we can post a message to when we need to do something on the main
     /// thread. The host's message loop will then cause our message to be proceeded.
     message_window: HWND,
+    /// The module that owns the message window class, needed to unregister it on drop.
+    message_window_hinstance: HINSTANCE,
     /// The unique class for the message window, we'll clean this up together with the window.
     message_window_class_name: CString,
     /// A queue of tasks that still need to be performed. When something gets added to this queue
@@ -68,14 +70,33 @@ where
         let (tasks_sender, tasks_receiver) = channel::bounded(super::TASK_QUEUE_CAPACITY);
 
         // Window classes need to have unique names or else multiple plugins loaded into the same
-        // process will end up calling the other plugin's callbacks. A process-wide atomic counter
-        // avoids collisions when two instances initialize their event loop at the same tick.
+        // process will end up calling the other plugin's callbacks. The counter is private to this
+        // DLL, so include the module handle in the name and use it as the class' HINSTANCE: several
+        // host plugin binaries (for example the instrument and FX variants, or copied bundles) can
+        // otherwise register the same PID-0 class in the same DAW process and fail the assertion
+        // below, crashing the host while instantiating the second module.
         static EVENT_LOOP_COUNTER: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(0);
         let counter = EVENT_LOOP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut module = HINSTANCE(0);
+        // SAFETY: `window_proc` lives in this module; FROM_ADDRESS resolves its module without
+        // adding a reference, and `module` is a valid out pointer.
+        let module_ok = unsafe {
+            GetModuleHandleExA(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                PCSTR(window_proc as *const () as *const u8),
+                &mut module,
+            )
+        };
+        assert!(
+            module_ok.as_bool() && module.0 != 0,
+            "Could not get the current module's handle"
+        );
         let class_name = CString::new(format!(
-            "nih-event-loop-{}-{counter}",
-            std::process::id()
+            "nih-event-loop-{}-{:x}-{counter}",
+            std::process::id(),
+            module.0 as usize,
         ))
         .expect("Where did these null bytes come from?");
         let class_name_ptr = PCSTR(class_name.as_bytes_with_nul().as_ptr());
@@ -83,8 +104,7 @@ where
         let class = WNDCLASSEXA {
             cbSize: mem::size_of::<WNDCLASSEXA>() as u32,
             lpfnWndProc: Some(window_proc),
-            hInstance: unsafe { GetModuleHandleA(PCSTR(ptr::null())) }
-                .expect("Could not get the current module's handle"),
+            hInstance: module,
             lpszClassName: class_name_ptr,
             ..Default::default()
         };
@@ -122,7 +142,7 @@ where
                 0,
                 HWND(0),
                 HMENU(0),
-                HINSTANCE(0),
+                module,
                 // NOTE: We're boxing a box here. As mentioned in [PollCallback], we can't directly
                 //       pass around fat pointers, so we need a normal pointer to a fat pointer to
                 //       be able to call this and deallocate it later
@@ -135,6 +155,7 @@ where
             executor: executor.clone(),
             main_thread_id: thread::current().id(),
             message_window: window,
+            message_window_hinstance: module,
             message_window_class_name: class_name,
             tasks_sender,
             background_thread: BackgroundThread::get_or_create(executor),
@@ -182,7 +203,7 @@ impl<T, E> Drop for WindowsEventLoop<T, E> {
         unsafe {
             UnregisterClassA(
                 PCSTR(self.message_window_class_name.as_bytes_with_nul().as_ptr()),
-                HINSTANCE(0),
+                self.message_window_hinstance,
             )
         };
     }
