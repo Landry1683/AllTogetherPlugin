@@ -27,7 +27,7 @@ use crate::error::HostError;
 use crate::i18n::tr;
 use crate::instance::{AudioInputBus, AudioOutputBus, ParamId};
 use crate::macros::{resolve_node_parameter, CompiledMacros, MacroPlan, NodeMacroContext};
-use crate::midi::MidiEvent;
+use crate::midi::{push_midi_event_bounded, MidiEvent};
 use crate::modules::{
     modulator_source_node, BuiltinModule, ModuleControl, ModuleKind, ModuleProcessContext,
     TransportState, MODULE_MAX_PARAMETERS,
@@ -1937,12 +1937,13 @@ impl CompiledGraph {
                     {
                         continue;
                     }
-                    if destination.len() >= MIDI_BLOCK_CAPACITY
-                        || destination.len() >= destination.capacity()
-                    {
-                        break;
-                    }
-                    destination.push(event.clamped_offset(max_midi_offset));
+                    // Never drops a NoteOff when the buffer is saturated (it replaces a queued
+                    // NoteOn instead, see `push_midi_event_bounded`), so no note is left stuck.
+                    push_midi_event_bounded(
+                        destination,
+                        event.clamped_offset(max_midi_offset),
+                        MIDI_BLOCK_CAPACITY,
+                    );
                 }
             }
             for buffer in node.midi_input_buffers.iter_mut() {
@@ -2056,12 +2057,11 @@ impl CompiledGraph {
                     if let Some(buffer) = midi_output_buffers.first_mut() {
                         let max_offset = n.saturating_sub(1).min(u32::MAX as usize) as u32;
                         for &event in midi_in.iter() {
-                            if buffer.len() >= MIDI_BLOCK_CAPACITY
-                                || buffer.len() >= buffer.capacity()
-                            {
-                                break;
-                            }
-                            buffer.push(event.clamped_offset(max_offset));
+                            push_midi_event_bounded(
+                                buffer,
+                                event.clamped_offset(max_offset),
+                                MIDI_BLOCK_CAPACITY,
+                            );
                         }
                     }
                 }
@@ -2457,10 +2457,7 @@ fn pass_through_failed_plugin(
     midi_out.clear();
     if let Some(input) = midi_input_buffers.first() {
         for &event in input {
-            if midi_out.len() >= MIDI_BLOCK_CAPACITY || midi_out.len() >= midi_out.capacity() {
-                break;
-            }
-            midi_out.push(event);
+            push_midi_event_bounded(midi_out, event, MIDI_BLOCK_CAPACITY);
         }
     }
 }
@@ -2471,14 +2468,47 @@ impl Drop for CompiledGraph {
     }
 }
 
-/// Stable in-place insertion sort by sample offset (no allocation on the audio thread).
+/// Stable bottom-up merge sort by sample offset (O(n log n), no allocation on the audio
+/// thread: the scratch buffer lives on the stack and blocks are bounded by
+/// [`MIDI_BLOCK_CAPACITY`]).
 fn sort_midi_events(events: &mut [MidiEvent]) {
-    for index in 1..events.len() {
-        let mut cursor = index;
-        while cursor > 0 && events[cursor - 1].offset() > events[cursor].offset() {
-            events.swap(cursor - 1, cursor);
-            cursor -= 1;
+    let len = events.len();
+    if len < 2 {
+        return;
+    }
+    debug_assert!(len <= MIDI_BLOCK_CAPACITY);
+    let mut scratch = [events[0]; MIDI_BLOCK_CAPACITY];
+    let mut width = 1usize;
+    while width < len {
+        let mut start = 0usize;
+        while start < len {
+            let mid = (start + width).min(len);
+            let end = (start + 2 * width).min(len);
+            let (mut left, mut right, mut out) = (start, mid, start);
+            while left < mid && right < end {
+                if events[left].offset() <= events[right].offset() {
+                    scratch[out] = events[left];
+                    left += 1;
+                } else {
+                    scratch[out] = events[right];
+                    right += 1;
+                }
+                out += 1;
+            }
+            while left < mid {
+                scratch[out] = events[left];
+                left += 1;
+                out += 1;
+            }
+            while right < end {
+                scratch[out] = events[right];
+                right += 1;
+                out += 1;
+            }
+            start = end;
         }
+        events[..len].copy_from_slice(&scratch[..len]);
+        width *= 2;
     }
 }
 
@@ -3536,5 +3566,29 @@ mod tests {
         assert_eq!(lane.pan, 1.0);
         assert!(lane.mute);
         assert_eq!(control.lane(5), MixerLaneSettings::default());
+    }
+
+    #[test]
+    fn sort_midi_events_orders_a_full_reversed_block_stably() {
+        let note = |offset: u32, key: u8| MidiEvent::NoteOn {
+            offset,
+            channel: 0,
+            key,
+            velocity: 0.5,
+            note_id: None,
+        };
+        // Worst case for the old insertion sort: a full block in descending offset order.
+        let mut events: Vec<MidiEvent> = (0..MIDI_BLOCK_CAPACITY)
+            .map(|index| note((MIDI_BLOCK_CAPACITY - 1 - index) as u32, (index % 128) as u8))
+            .collect();
+        sort_midi_events(&mut events);
+        assert!(events.windows(2).all(|pair| pair[0].offset() <= pair[1].offset()));
+        assert_eq!(events[0].offset(), 0);
+        assert_eq!(events[MIDI_BLOCK_CAPACITY - 1].offset(), (MIDI_BLOCK_CAPACITY - 1) as u32);
+        // Equal offsets keep their original relative order (stable sort).
+        let mut ties = vec![note(0, 1), note(0, 2), note(0, 3)];
+        sort_midi_events(&mut ties);
+        let keys: Vec<u8> = ties.iter().filter_map(|event| event.key()).collect();
+        assert_eq!(keys, vec![1, 2, 3]);
     }
 }

@@ -154,6 +154,18 @@ impl MidiEvent {
         self.key().is_some()
     }
 
+    /// Whether this event releases notes (NoteOff, CC 120 All Sound Off, CC 123 All Notes Off).
+    pub fn is_note_release(&self) -> bool {
+        matches!(
+            self,
+            MidiEvent::NoteOff { .. }
+                | MidiEvent::ControlChange {
+                    controller: 120 | 123,
+                    ..
+                }
+        )
+    }
+
     /// Builds a `NoteOff` event for `channel`/`key` at `offset`.
     pub fn note_off(offset: u32, channel: u8, key: u8) -> Self {
         MidiEvent::NoteOff {
@@ -163,5 +175,96 @@ impl MidiEvent {
             velocity: 0.0,
             note_id: None,
         }
+    }
+}
+
+/// Appends one MIDI event to a preallocated per-block buffer without ever allocating.
+///
+/// The buffer is bounded by `min(capacity, destination.capacity())`. When it is full, a note
+/// release (NoteOff, CC 120 All Sound Off, CC 123 All Notes Off) is never dropped: it replaces
+/// an already queued NoteOn (preferring the same channel/key) so that a saturated block cannot
+/// leave a note stuck on a downstream synth. Any other event is dropped when the buffer is full.
+/// Returns `true` when the event was stored.
+pub fn push_midi_event_bounded(
+    destination: &mut Vec<MidiEvent>,
+    event: MidiEvent,
+    capacity: usize,
+) -> bool {
+    let limit = capacity.min(destination.capacity());
+    if destination.len() < limit {
+        destination.push(event);
+        return true;
+    }
+    if !event.is_note_release() {
+        return false;
+    }
+    let same_note = destination.iter().position(|stored| {
+        matches!(
+            stored,
+            MidiEvent::NoteOn { channel, key, .. }
+                if *channel == event.channel() && Some(*key) == event.key()
+        )
+    });
+    let any_note = destination
+        .iter()
+        .position(|stored| matches!(stored, MidiEvent::NoteOn { .. }));
+    let Some(index) = same_note.or(any_note) else {
+        return false;
+    };
+    destination.remove(index);
+    destination.push(event);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn note_on(offset: u32, key: u8) -> MidiEvent {
+        MidiEvent::NoteOn {
+            offset,
+            channel: 0,
+            key,
+            velocity: 0.8,
+            note_id: None,
+        }
+    }
+
+    #[test]
+    fn bounded_push_keeps_note_releases_when_full() {
+        let mut buffer = Vec::with_capacity(4);
+        for key in 0..4u8 {
+            assert!(push_midi_event_bounded(&mut buffer, note_on(key as u32, key), 4));
+        }
+        assert_eq!(buffer.len(), 4);
+        // A new NoteOn is dropped when the buffer is full.
+        assert!(!push_midi_event_bounded(&mut buffer, note_on(0, 9), 4));
+        // A NoteOff is never lost: it replaces the NoteOn of the same note.
+        assert!(push_midi_event_bounded(&mut buffer, MidiEvent::note_off(1, 0, 2), 4));
+        assert!(buffer
+            .iter()
+            .any(|event| matches!(event, MidiEvent::NoteOff { key: 2, .. })));
+        assert!(!buffer
+            .iter()
+            .any(|event| matches!(event, MidiEvent::NoteOn { key: 2, .. })));
+        // CC 123 replaces any remaining NoteOn.
+        let all_notes_off = MidiEvent::ControlChange {
+            offset: 2,
+            channel: 0,
+            controller: 123,
+            value: 0,
+        };
+        assert!(push_midi_event_bounded(&mut buffer, all_notes_off, 4));
+        assert_eq!(
+            buffer
+                .iter()
+                .filter(|event| matches!(event, MidiEvent::NoteOn { .. }))
+                .count(),
+            2
+        );
+        // A buffer without spare capacity never allocates (audio-thread safety).
+        let mut empty = Vec::new();
+        assert!(!push_midi_event_bounded(&mut empty, note_on(0, 1), 4));
+        assert_eq!(empty.capacity(), 0);
     }
 }

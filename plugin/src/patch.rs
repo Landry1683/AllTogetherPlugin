@@ -403,9 +403,12 @@ impl PersistedPatch {
     /// Asks the loader to capture the current state of every live hosted plugin into the
     /// persisted patch (with a short non-blocking-for-audio pause) before a save/export.
     fn refresh_live_states(&self) {
+        // Bounded wait: the loader acknowledges in a few milliseconds when the audio thread is
+        // running, and reports an explicit error in the UI status when it could not pause. Never
+        // freeze the DAW's save thread for seconds.
         self.inner
             .shared
-            .request_capture_states(Duration::from_secs(2));
+            .request_capture_states(Duration::from_millis(500));
     }
 
     /// Copy of the currently stored patch with the live host-parameter state. Used by the

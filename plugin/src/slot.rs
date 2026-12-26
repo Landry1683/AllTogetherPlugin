@@ -123,6 +123,17 @@ impl MacroPoolRouter {
         }
     }
 
+    /// Releases the retired value atomics. Loader thread only, and only while the audio thread
+    /// is parked or no compiled graph is installed: no `store()` callback can still hold a
+    /// pointer to them.
+    fn clear_retired(&self) {
+        let mut retired = self
+            .retired
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        retired.clear();
+    }
+
     /// Routes pool `slot` to `target` (or clears it with `None`). Loader thread only.
     fn route(&self, slot: usize, target: Option<&Arc<AtomicU32>>) {
         let Some(entry) = self.slots.get(slot) else {
@@ -1227,9 +1238,13 @@ impl GraphPluginNode for HostedPlugin {
     }
 
     fn all_notes_off_on_graph_replace(&mut self) {
-        if !self.core.take_preserve_notes_for_swap() {
-            self.core.inner_mut().flush_notes_off();
-        }
+        // Always release the notes held by the plugin when the graph is replaced: an upstream
+        // MIDI generator (arpeggiator, transpose, splitter, hosted MIDI plugin...) can disappear
+        // in the edit without emitting the NoteOffs it was supposed to send, and a retained core
+        // would then keep those notes sounding forever. The flag is still consumed so it cannot
+        // leak onto a later swap.
+        let _ = self.core.take_preserve_notes_for_swap();
+        self.core.inner_mut().flush_notes_off();
     }
 
     fn stop_node(&mut self) {
@@ -1282,10 +1297,7 @@ fn pass_through_block(
     }
     midi_out.clear();
     for &event in midi_in {
-        if midi_out.len() >= MIDI_BLOCK_CAPACITY || midi_out.len() >= midi_out.capacity() {
-            break;
-        }
-        midi_out.push(event);
+        host_core::midi::push_midi_event_bounded(midi_out, event, MIDI_BLOCK_CAPACITY);
     }
     true
 }
@@ -1653,6 +1665,13 @@ pub struct SlotShared {
     /// Audio-thread acknowledgement that it is not accessing any hosted plugin (set after the
     /// previous block finished and before returning dry output; cleared on normal blocks).
     audio_paused: AtomicBool,
+    /// True between `activate()` (host `initialize`) and `deactivate()`. While false the host is
+    /// guaranteed not to be processing, so hosted plugin state can be captured without pausing.
+    processing: AtomicBool,
+    /// Serializes the loader's paused state-capture window (held while the audio thread is
+    /// parked) with `PluginSlot::deactivate()`, which tears down the same hosted plugin cores on
+    /// the DAW's thread. Never taken by the audio thread.
+    pause_guard: Mutex<()>,
     /// Total latency (samples) of the currently published graph, read by the audio thread to
     /// report plugin delay compensation to the DAW (lock-free atomic).
     latency_samples: AtomicU32,
@@ -1959,6 +1978,11 @@ impl SlotShared {
         {
             return true;
         }
+        if !self.processing.load(Ordering::Acquire) {
+            // The host is not processing (between deactivate and activate): the loader is the
+            // only owner of the hosted plugin cores, no pause handshake is needed.
+            return true;
+        }
         self.audio_paused.store(false, Ordering::Release);
         self.pause_requested.store(true, Ordering::Release);
         let started = Instant::now();
@@ -1981,6 +2005,25 @@ impl SlotShared {
     /// Loader thread only: lets the audio thread resume normal processing.
     fn resume_after_state_capture(&self) {
         self.pause_requested.store(false, Ordering::Release);
+    }
+
+    /// Loader thread only: runs `f` while the audio thread cannot access the hosted plugin cores
+    /// (no compiled graph installed, host not processing, or the audio thread acknowledged a
+    /// short pause). `f` may call into the hosted plugins (`getState`, `getParamNormalized`,
+    /// `getLatencySamples`). The pause guard is held for the whole paused window so that
+    /// `PluginSlot::deactivate()` on the DAW thread cannot touch the same cores concurrently.
+    /// Returns `None` when the audio thread did not pause in time (nothing was run).
+    fn with_audio_paused<R>(&self, timeout: Duration, f: impl FnOnce() -> R) -> Option<R> {
+        let _guard = self
+            .pause_guard
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !self.pause_for_state_capture(timeout) {
+            return None;
+        }
+        let result = f();
+        self.resume_after_state_capture();
+        Some(result)
     }
 
     /// Undoes the last graph plan change (add/remove/connect/disconnect/move/mixer setting).
@@ -2083,6 +2126,10 @@ struct Config {
 
 /// Maximum number of undo steps kept in memory.
 const MAX_HISTORY: usize = 64;
+
+/// Largest node identifier accepted from a saved patch (leaves headroom for the `next_id`
+/// counter so allocating new nodes can never wrap around to an existing identifier).
+const MAX_NODE_ID: NodeId = u32::MAX >> 1;
 
 /// Default patch title shown in the top bar in the active language.
 pub(crate) fn default_patch_title() -> String {
@@ -2722,8 +2769,8 @@ impl GraphPlan {
     }
 
     fn allocate_id(&mut self) -> NodeId {
-        let id = self.next_id;
-        self.next_id = self.next_id.saturating_add(1);
+        let id = self.next_id.clamp(3, MAX_NODE_ID);
+        self.next_id = id.saturating_add(1).min(MAX_NODE_ID);
         id
     }
 
@@ -3100,6 +3147,13 @@ impl GraphPlan {
             .max(1);
         let mut seen_ids: Vec<NodeId> = Vec::new();
         for saved_node in &saved.nodes {
+            if saved_node.id == 0 || saved_node.id > MAX_NODE_ID {
+                warnings.push(tr_fmt!(
+                    "Node with invalid identifier {} ignored", "Nœud d'identifiant {} invalide ignoré",
+                    saved_node.id
+                ));
+                continue;
+            }
             if seen_ids.contains(&saved_node.id) {
                 warnings.push(tr_fmt!("Duplicate node {} ignored", "Nœud {} en double ignoré", saved_node.id));
                 continue;
@@ -3302,16 +3356,19 @@ impl GraphPlan {
             .nodes
             .iter()
             .map(|node| node.id)
+            .filter(|&id| id > 0 && id <= MAX_NODE_ID)
             .max()
             .unwrap_or(0)
             .max(OUTPUT_NODE_ID)
-            .saturating_add(1);
+            .saturating_add(1)
+            .min(MAX_NODE_ID);
         let allocate_repair_id = |used: &[NodeId], next_id: &mut NodeId| -> NodeId {
-            while used.contains(next_id) {
+            // Bounded: stop at MAX_NODE_ID (a hostile patch cannot make this loop forever).
+            while used.contains(next_id) && *next_id < MAX_NODE_ID {
                 *next_id = next_id.saturating_add(1);
             }
             let id = *next_id;
-            *next_id = next_id.saturating_add(1);
+            *next_id = next_id.saturating_add(1).min(MAX_NODE_ID);
             id
         };
         if !plan.nodes.iter().any(|node| matches!(node.kind, PlanKind::Input)) {
@@ -3349,7 +3406,7 @@ impl GraphPlan {
             });
             warnings.push(tr("Output node missing from patch: added", "Nœud Sortie absent du patch : ajouté").to_string());
         }
-        plan.next_id = next_id.max(3);
+        plan.next_id = next_id.clamp(3, MAX_NODE_ID);
         for saved_connection in &saved.connections {
             if !seen_ids.contains(&saved_connection.from_node)
                 || !seen_ids.contains(&saved_connection.to_node)
@@ -3754,6 +3811,7 @@ impl Loader {
         // loader thread before uninstalling the editor host thread.
         self.live_plugins.clear();
         self.macro_router.clear();
+        self.macro_router.clear_retired();
         host_core::service_editor_host_thread();
     }
 
@@ -3769,21 +3827,11 @@ impl Loader {
             }
             PlanKind::Plugin(_) => {
                 let live = self.live_plugins.get(&node).cloned()?;
-                let graph_idle = self.shared.active.load(Ordering::Acquire).is_null()
-                    && self.shared.staging.load(Ordering::Acquire).is_null();
-                if graph_idle {
-                    if let Some(value) = live.core.parameter_value(parameter) {
-                        return Some(sanitize_unit(value as f32));
-                    }
-                } else if self
-                    .shared
-                    .pause_for_state_capture(Duration::from_millis(120))
-                {
-                    let value = live.core.parameter_value(parameter);
-                    self.shared.resume_after_state_capture();
-                    if let Some(value) = value {
-                        return Some(sanitize_unit(value as f32));
-                    }
+                if let Some(Some(value)) = self.shared.with_audio_paused(
+                    Duration::from_millis(120),
+                    || live.core.parameter_value(parameter),
+                ) {
+                    return Some(sanitize_unit(value as f32));
                 }
                 // Audio thread did not pause in time (or the plugin rejected the query): fall
                 // back to the value cached by the last build, then to the parameter default.
@@ -3854,6 +3902,10 @@ impl Loader {
                 self.built_plan = None;
                 self.dispose_staging();
                 self.drain_retired();
+                // The audio thread cannot store macro values anymore (no graph is installed):
+                // release the value atomics kept alive for stale callbacks.
+                self.macro_router.clear();
+                self.macro_router.clear_retired();
                 // The active graph was recycled before this command: no compiled graph can
                 // process the live cores anymore, so capture their latest state before stopping
                 // them (restoring the project or reactivating then keeps the presets).
@@ -3989,16 +4041,11 @@ impl Loader {
                 if let PlanKind::Plugin(plugin_plan) = &mut kind {
                     if let Some(live) = self.live_plugins.get(&node) {
                         let captured = if self.host_active {
-                            let paused = self
-                                .shared
-                                .pause_for_state_capture(Duration::from_millis(120));
-                            let bytes = paused
-                                .then(|| live.core.capture_state().ok())
-                                .flatten();
-                            if paused {
-                                self.shared.resume_after_state_capture();
-                            }
-                            bytes
+                            self.shared
+                                .with_audio_paused(Duration::from_millis(120), || {
+                                    live.core.capture_state().ok()
+                                })
+                                .flatten()
                         } else {
                             live.core.capture_state().ok()
                         };
@@ -4964,11 +5011,21 @@ impl Loader {
     /// Refreshes the state blobs stored in the persisted patch from the live plugin instances.
     fn capture_live_states(&mut self) {
         if self.host_active && !self.live_plugins.is_empty() {
-            let paused = self.shared.pause_for_state_capture(Duration::from_millis(120));
-            if paused {
-                let updates = self.collect_live_states();
-                self.shared.resume_after_state_capture();
-                self.apply_captured_states(updates);
+            let captured = self
+                .shared
+                .with_audio_paused(Duration::from_millis(120), || self.collect_live_states());
+            match captured {
+                Some(updates) => self.apply_captured_states(updates),
+                // The audio thread never parked inside the timeout: the hosted plugin states
+                // could not be read safely. Keep the previous blobs but tell the user instead of
+                // silently saving a project without their latest plugin settings.
+                None => self.report_error(
+                    tr(
+                        "Hosted plugin states could not be captured (audio still running): the saved project may miss the latest plugin settings",
+                        "L'état des plugins hébergés n'a pas pu être capturé (audio toujours actif) : le projet enregistré peut ne pas contenir leurs derniers réglages",
+                    )
+                    .to_string(),
+                ),
             }
         }
         self.persist_plan();
@@ -5329,22 +5386,26 @@ impl Loader {
         {
             return;
         }
-        if !self.shared.pause_for_state_capture(Duration::from_millis(120)) {
-            // Audio thread did not acknowledge in time: keep the flag and retry on the next tick.
+        let changed = self
+            .shared
+            .with_audio_paused(Duration::from_millis(120), || {
+                let mut changed = false;
+                for live in self.live_plugins.values() {
+                    if !live.core.take_latency_changed() {
+                        continue;
+                    }
+                    let latency = live.core.latency_samples().min(MAX_LATENCY_SAMPLES);
+                    if latency != live.latency_samples.load(Ordering::Acquire) {
+                        live.latency_samples.store(latency, Ordering::Release);
+                        changed = true;
+                    }
+                }
+                changed
+            });
+        // Audio thread did not acknowledge in time: the flag stays set and we retry next tick.
+        let Some(changed) = changed else {
             return;
-        }
-        let mut changed = false;
-        for live in self.live_plugins.values() {
-            if !live.core.take_latency_changed() {
-                continue;
-            }
-            let latency = live.core.latency_samples().min(MAX_LATENCY_SAMPLES);
-            if latency != live.latency_samples.load(Ordering::Acquire) {
-                live.latency_samples.store(latency, Ordering::Release);
-                changed = true;
-            }
-        }
-        self.shared.resume_after_state_capture();
+        };
         if changed {
             if let Err(message) = self.rebuild(false, true) {
                 self.report_error(message);
@@ -6054,6 +6115,47 @@ impl Loader {
                                 plugin.display_name, config.sample_rate, config.max_block_size
                             )
                         })?;
+                    // Activation may negotiate a different bus layout (`setBusArrangements`):
+                    // adopt the negotiated channel counts/names, otherwise the compiled graph
+                    // would keep the pre-activation layout and the plugin would fail every block.
+                    let negotiated_inputs: Vec<usize> = instance
+                        .audio_input_buses()
+                        .iter()
+                        .map(|bus| bus.channel_count)
+                        .collect();
+                    let negotiated_outputs: Vec<usize> = instance
+                        .audio_output_buses()
+                        .iter()
+                        .map(|bus| bus.channel_count)
+                        .collect();
+                    if negotiated_inputs != plugin.input_counts
+                        || negotiated_outputs != plugin.output_counts
+                    {
+                        if negotiated_inputs.len() > MAX_BUSES
+                            || negotiated_outputs.len() > MAX_BUSES
+                            || negotiated_inputs.iter().any(|&count| count > MAX_CHANNELS)
+                            || negotiated_outputs.iter().any(|&count| count > MAX_CHANNELS)
+                        {
+                            return Err(tr_fmt!(
+                                "\"{}\": unsupported bus layout after activation", "« {} » : disposition de bus non prise en charge après activation",
+                                plugin.display_name
+                            ));
+                        }
+                        plugin.input_counts = negotiated_inputs;
+                        plugin.output_counts = negotiated_outputs;
+                        plugin.input_names = instance
+                            .audio_input_buses()
+                            .iter()
+                            .map(|bus| bus.name.trim().to_string())
+                            .collect();
+                        plugin.output_names = instance
+                            .audio_output_buses()
+                            .iter()
+                            .map(|bus| bus.name.trim().to_string())
+                            .collect();
+                        plugin.midi_inputs = usize::from(!instance.midi_input_ports().is_empty());
+                        plugin.midi_outputs = usize::from(!instance.midi_output_ports().is_empty());
+                    }
                     // Only keep an editor handle for plugins that actually declare a GUI;
                     // probing now (after configure/activation) works with plug-ins that require
                     // an active component.
@@ -6595,6 +6697,8 @@ impl PluginSlot {
             retired: AtomicPtr::new(null_mut()),
             pause_requested: AtomicBool::new(false),
             audio_paused: AtomicBool::new(false),
+            processing: AtomicBool::new(false),
+            pause_guard: Mutex::new(()),
             latency_samples: AtomicU32::new(0),
             faulted_node: AtomicU32::new(0),
             midi_panic_requested: AtomicBool::new(false),
@@ -6687,11 +6791,11 @@ impl PluginSlot {
 
     /// Adds one MIDI event to the next block; events past the preallocated capacity are dropped.
     pub fn push_midi_input(&mut self, event: MidiEvent) {
-        if self.midi_in_buf.len() < MIDI_BLOCK_CAPACITY
-            && self.midi_in_buf.len() < self.midi_in_buf.capacity()
-        {
-            self.midi_in_buf.push(event);
-        }
+        host_core::midi::push_midi_event_bounded(
+            &mut self.midi_in_buf,
+            event,
+            MIDI_BLOCK_CAPACITY,
+        );
     }
 
     /// MIDI events produced by the graph during the last processed block.
@@ -6725,6 +6829,7 @@ impl PluginSlot {
         self.shared
             .midi_panic_requested
             .store(false, Ordering::Release);
+        self.shared.processing.store(true, Ordering::Release);
         self.shared.send(LoaderCommand::Activate {
             sample_rate,
             max_block_size,
@@ -6733,6 +6838,15 @@ impl PluginSlot {
 
     /// Called from the host plugin's `deactivate()` (non-audio thread) or from `Drop`.
     pub fn deactivate(&mut self) {
+        // Wait for any loader state-capture pause window to finish before touching the hosted
+        // plugin cores from this thread (see `SlotShared::with_audio_paused`). The audio thread
+        // never takes this lock.
+        let _pause = self
+            .shared
+            .pause_guard
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.shared.processing.store(false, Ordering::Release);
         let active = self.shared.active.swap(null_mut(), Ordering::AcqRel);
         if !active.is_null() {
             // SAFETY: the host wrapper guarantees `deactivate()`/`Drop` never overlaps with
@@ -13527,5 +13641,66 @@ mod tests {
         );
         slot.deactivate();
         drop(slot);
+    }
+
+    #[test]
+    fn hostile_patch_node_ids_are_sanitized() {
+        let mixer_node = |id: NodeId, name: &str| SavedNode {
+            id,
+            kind: SavedNodeKind::Mixer,
+            name: name.to_string(),
+            position: [0.0, 0.0],
+            bypass: false,
+            plugin: None,
+            mixer: Some(SavedMixerNode {
+                lanes: 1,
+                settings: Vec::new(),
+            }),
+            module: None,
+            output: None,
+        };
+        let saved = SavedPatch {
+            version: PATCH_FORMAT_VERSION,
+            title: "Hostile".to_string(),
+            nodes: vec![
+                mixer_node(0, "Zero"),
+                mixer_node(u32::MAX, "Max"),
+                mixer_node(5, "Ok"),
+            ],
+            connections: Vec::new(),
+            host_params_touched: 0,
+            host_params_values: Vec::new(),
+            macros: Vec::new(),
+            macro_assignments: Vec::new(),
+            next_macro_id: 0,
+            next_macro_assignment_id: 0,
+        };
+        let (mut plan, warnings) = GraphPlan::from_saved_patch(&saved);
+        assert!(plan.nodes.iter().all(|node| node.id != 0 && node.id != u32::MAX));
+        assert!(plan.nodes.iter().any(|node| node.id == 5));
+        assert!(!warnings.is_empty());
+        let existing: Vec<NodeId> = plan.nodes.iter().map(|node| node.id).collect();
+        let new_id = plan.allocate_id();
+        assert!(!existing.contains(&new_id));
+    }
+
+    #[test]
+    fn macro_pool_router_retired_values_are_cleared() {
+        let router = MacroPoolRouter::new();
+        router.retire(vec![Arc::new(AtomicU32::new(0))]);
+        assert_eq!(
+            router
+                .retired
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+            1
+        );
+        router.clear_retired();
+        assert!(router
+            .retired
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty());
     }
 }

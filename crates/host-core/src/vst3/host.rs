@@ -71,10 +71,13 @@ impl ComponentHandlerState {
             return;
         }
         let callback = {
-            let guard = self
-                .callback
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Some plugins call `performEdit` from the audio thread: never block there. The
+            // callback is only swapped by the loader when a plugin is (re)built, so a contended
+            // read simply drops the edit instead of stalling audio.
+            let guard = match self.callback.try_read() {
+                Ok(guard) => guard,
+                Err(_) => return,
+            };
             guard.clone()
         };
         if let Some(callback) = callback {
