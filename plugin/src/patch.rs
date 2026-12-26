@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use host_core::graph::NodeId;
+use host_core::i18n::tr;
 use host_core::macros::{MacroAssignmentId, MacroId};
 use host_core::ParamId;
 use nih_plug::params::persist::PersistentField;
@@ -402,19 +403,30 @@ impl PersistedPatch {
 
     /// Asks the loader to capture the current state of every live hosted plugin into the
     /// persisted patch (with a short non-blocking-for-audio pause) before a save/export.
-    fn refresh_live_states(&self) {
-        // Bounded wait: the loader acknowledges in a few milliseconds when the audio thread is
-        // running, and reports an explicit error in the UI status when it could not pause. Never
-        // freeze the DAW's save thread for seconds.
-        self.inner
-            .shared
-            .request_capture_states(Duration::from_millis(500));
+    fn refresh_live_states(&self, timeout: Duration) -> bool {
+        self.inner.shared.request_capture_states(timeout)
     }
 
     /// Copy of the currently stored patch with the live host-parameter state. Used by the
-    /// preset/export system.
+    /// preset/export system. The loader state capture must finish in time; otherwise an error is
+    /// returned so a preset is never written silently with stale hosted-plugin states.
+    pub fn snapshot_checked(&self, timeout: Duration) -> Result<SavedPatch, String> {
+        if !self.refresh_live_states(timeout) {
+            return Err(tr(
+                "Hosted plugin states could not be captured in time; preset not saved.",
+                "L'état des plugins hébergés n'a pas pu être capturé à temps ; preset non enregistré.",
+            )
+            .to_string());
+        }
+        let mut patch = lock_patch(&self.inner.patch).clone();
+        self.fill_host_state(&mut patch);
+        Ok(patch)
+    }
+
+    /// Copy of the currently stored patch with the live host-parameter state. Used by the
+    /// DAW save path: bounded wait so the host thread never freezes for seconds.
     pub fn snapshot(&self) -> SavedPatch {
-        self.refresh_live_states();
+        let _ = self.refresh_live_states(Duration::from_millis(500));
         let mut patch = lock_patch(&self.inner.patch).clone();
         self.fill_host_state(&mut patch);
         patch
@@ -463,7 +475,7 @@ impl PersistedPatch {
     where
         F: Fn(&SavedPatch) -> R,
     {
-        self.refresh_live_states();
+        let _ = self.refresh_live_states(Duration::from_millis(500));
         let mut patch = lock_patch(&self.inner.patch).clone();
         self.fill_host_state(&mut patch);
         f(&patch)

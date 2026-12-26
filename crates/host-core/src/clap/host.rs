@@ -30,6 +30,10 @@ pub(crate) struct ClapHostControl {
     state_dirty: AtomicBool,
     params_rescanned: Arc<AtomicBool>,
     audio_ports_rescanned: AtomicBool,
+    /// Lock-free flag set when the plugin requests a host restart (request_restart, parameter
+    /// or audio port rescan). Polled by the loader thread without pausing audio first; the actual
+    /// reconfiguration happens while the audio thread is parked.
+    restart_flag: Arc<AtomicBool>,
 }
 
 impl ClapHostControl {
@@ -44,6 +48,7 @@ impl ClapHostControl {
             state_dirty: AtomicBool::new(false),
             params_rescanned: Arc::new(AtomicBool::new(false)),
             audio_ports_rescanned: AtomicBool::new(false),
+            restart_flag: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -56,6 +61,11 @@ impl ClapHostControl {
     /// Shared flag set when the plugin asks the host to rescan its parameter list.
     pub(crate) fn params_rescanned_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.params_rescanned)
+    }
+
+    /// Shared flag telling the loader that the plugin wants a restart / reconfiguration.
+    pub(crate) fn restart_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.restart_flag)
     }
 }
 
@@ -128,6 +138,7 @@ impl HostHandlers for ClapHost {
 impl<'a> SharedHandler<'a> for ClapHostShared {
     fn request_restart(&self) {
         self.control.restart_requested.store(true, Ordering::Release);
+        self.control.restart_flag.store(true, Ordering::Release);
     }
 
     fn request_process(&self) {
@@ -156,6 +167,7 @@ impl HostParamsImplMainThread for ClapHostMain {
         self.control
             .params_rescanned
             .store(true, Ordering::Release);
+        self.control.restart_flag.store(true, Ordering::Release);
     }
 
     fn clear(&self, _param_id: ClapId, _flags: ParamClearFlags) {}
@@ -183,6 +195,7 @@ impl HostAudioPortsImpl for ClapHostMain {
         self.control
             .audio_ports_rescanned
             .store(true, Ordering::Release);
+        self.control.restart_flag.store(true, Ordering::Release);
     }
 }
 

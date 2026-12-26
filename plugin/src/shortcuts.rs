@@ -332,6 +332,10 @@ mod imp {
                     thread: Some(thread),
                 }),
                 _ => {
+                    // Close the channel first: if the hook thread sends "ready" after the
+                    // timeout, its send() fails and it leaves the GetMessageW loop and un-hooks
+                    // itself instead of making this join() block the DAW UI thread forever.
+                    drop(ready_rx);
                     let _ = thread.join();
                     None
                 }

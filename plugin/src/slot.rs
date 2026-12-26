@@ -847,6 +847,8 @@ struct HostedPluginCore {
     latency_change_flag: Option<Arc<AtomicBool>>,
     /// Lock-free flag set by a CLAP plugin requesting its main-thread callback.
     host_callback_flag: Option<Arc<AtomicBool>>,
+    /// Lock-free flag set by the plugin when it requests a restart / parameter or port rescan.
+    restart_request_flag: Option<Arc<AtomicBool>>,
     /// Thread-safe main-thread callback service (uses the CLAP main handle, never the audio
     /// instance) so callbacks do not require pausing audio processing.
     host_callback_service: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -885,10 +887,12 @@ impl HostedPluginCore {
         let total_out: usize = output_bus_channel_counts.iter().sum();
         let latency_change_flag = plugin.latency_change_flag();
         let host_callback_flag = plugin.host_callback_flag();
+        let restart_request_flag = plugin.restart_request_flag();
         let host_callback_service = plugin.host_callback_service();
         Ok(Self {
             latency_change_flag,
             host_callback_flag,
+            restart_request_flag,
             host_callback_service,
             preserve_notes_for_swap: AtomicBool::new(false),
             inner: UnsafeCell::new(HostedPluginInner {
@@ -949,6 +953,21 @@ impl HostedPluginCore {
         self.host_callback_flag
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    /// Whether the plugin requested a restart / parameter or port rescan (lock-free flag read).
+    fn restart_request_pending(&self) -> bool {
+        self.restart_request_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    /// Clears the restart request and tells the plugin it was handled. Loader thread only, while
+    /// the audio thread is parked (same precondition as `capture_state`).
+    fn take_restart_request(&self) -> bool {
+        // SAFETY: the audio thread is parked or no graph using this core is installed.
+        let inner = unsafe { &mut *self.inner.get() };
+        inner.plugin.take_restart_request()
     }
 
     /// Services the plugin main-thread callback without touching the audio instance.
@@ -1964,10 +1983,10 @@ impl SlotShared {
 
     /// Asks the loader thread to capture the current hosted plugin states into the persisted
     /// patch and waits (bounded) for completion. Main/UI thread only.
-    pub fn request_capture_states(&self, timeout: Duration) {
+    pub fn request_capture_states(&self, timeout: Duration) -> bool {
         let (tx, rx) = mpsc::channel();
         self.send(LoaderCommand::CaptureStates { reply: tx });
-        let _ = rx.recv_timeout(timeout);
+        rx.recv_timeout(timeout).is_ok()
     }
 
     /// Loader thread only: requests a short pause of hosted plugin processing so `getState` can
@@ -5379,18 +5398,26 @@ impl Loader {
                 live.core.service_host_callback();
             }
         }
-        if !self
+        let restart_requested = self
             .live_plugins
             .values()
-            .any(|live| live.core.latency_change_pending())
-        {
+            .any(|live| live.core.restart_request_pending());
+        let latency_pending = self
+            .live_plugins
+            .values()
+            .any(|live| live.core.latency_change_pending());
+        if !restart_requested && !latency_pending {
             return;
         }
-        let changed = self
+        let outcome = self
             .shared
             .with_audio_paused(Duration::from_millis(120), || {
                 let mut changed = false;
+                let mut restart = false;
                 for live in self.live_plugins.values() {
+                    if live.core.restart_request_pending() && live.core.take_restart_request() {
+                        restart = true;
+                    }
                     if !live.core.take_latency_changed() {
                         continue;
                     }
@@ -5400,13 +5427,21 @@ impl Loader {
                         changed = true;
                     }
                 }
-                changed
+                (changed, restart)
             });
-        // Audio thread did not acknowledge in time: the flag stays set and we retry next tick.
-        let Some(changed) = changed else {
+        // Audio thread did not acknowledge in time: the flags stay set and we retry next tick.
+        let Some((changed, restart)) = outcome else {
             return;
         };
-        if changed {
+        if restart {
+            // A CLAP plugin asked the host to restart it (or rescan parameters / ports): its
+            // parameter and bus lists must be re-queried, which only happens when the instance
+            // is re-created. Capture the live states first so no preset edit is lost.
+            self.capture_live_states();
+            if let Err(message) = self.rebuild(false, false) {
+                self.report_error(message);
+            }
+        } else if changed {
             if let Err(message) = self.rebuild(false, true) {
                 self.report_error(message);
             }

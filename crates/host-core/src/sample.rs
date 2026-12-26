@@ -509,11 +509,11 @@ impl RecorderBuffer {
         }
     }
 
-    /// Clears the recorder (UI thread; call while not recording).
+    /// Clears the recorder (UI thread; call while not recording). Only the write index is
+    /// reset: every visible frame (below `frames_written()`) is overwritten before the index is
+    /// advanced, so zeroing the storage is unnecessary and would race with an in-flight
+    /// `push_block` on the audio thread.
     pub fn reset(&self) {
-        for slot in &self.samples {
-            slot.store(0, Ordering::Relaxed);
-        }
         self.write_index.store(0, Ordering::Release);
     }
 
@@ -539,24 +539,28 @@ impl RecorderBuffer {
     /// Audio thread: appends one block of incoming audio. Missing channels are treated as
     /// silence; frames beyond the fixed capacity are dropped.
     pub fn push_block(&self, left: Option<&[f32]>, right: Option<&[f32]>, num_frames: usize) {
-        let mut index = self.write_index.load(Ordering::Relaxed);
-        let count = num_frames.min(self.capacity_frames.saturating_sub(index));
+        let start = self.write_index.load(Ordering::Acquire);
+        let count = num_frames.min(self.capacity_frames.saturating_sub(start));
         for frame in 0..count {
             let l = left.and_then(|data| data.get(frame)).copied().unwrap_or(0.0);
             let r = right
                 .and_then(|data| data.get(frame))
                 .copied()
                 .unwrap_or(l);
-            let slot = index + frame;
+            let slot = start + frame;
             if slot >= self.capacity_frames {
                 break;
             }
             self.samples[slot * 2].store(l.to_bits(), Ordering::Relaxed);
             self.samples[slot * 2 + 1].store(r.to_bits(), Ordering::Relaxed);
         }
-        index = index.saturating_add(count);
-        self.write_index
-            .store(index.min(self.capacity_frames), Ordering::Release);
+        let end = start.saturating_add(count).min(self.capacity_frames);
+        // Compare-and-exchange: if reset() put the index back to 0 while this block was being
+        // written, the exchange fails and the in-flight block does not resurrect the old index
+        // (its samples are overwritten by the new take before becoming visible).
+        let _ = self
+            .write_index
+            .compare_exchange(start, end, Ordering::Release, Ordering::Relaxed);
     }
 
     /// UI thread: copies the recorded frames into an immutable [`SampleBuffer`].
@@ -713,6 +717,33 @@ mod tests {
         assert!((snapshot.right()[3] - 0.4).abs() < 1e-6);
         recorder.reset();
         assert_eq!(recorder.frames_written(), 0);
+    }
+
+    #[test]
+    fn recorder_reset_during_audio_push_never_resurrects_old_index() {
+        let recorder = std::sync::Arc::new(RecorderBuffer::new(48_000.0));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let recorder = std::sync::Arc::clone(&recorder);
+            let stop = std::sync::Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let block = [0.25f32; 64];
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    recorder.push_block(Some(&block), Some(&block), 64);
+                }
+            })
+        };
+        for _ in 0..2000 {
+            recorder.reset();
+            let _ = recorder.frames_written();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.join().expect("writer thread");
+        // A final reset after the audio thread stopped must leave an empty take.
+        recorder.reset();
+        assert_eq!(recorder.frames_written(), 0);
+        recorder.push_block(Some(&[0.5, 0.5]), Some(&[0.5, 0.5]), 2);
+        assert_eq!(recorder.frames_written(), 2);
     }
 
     #[test]

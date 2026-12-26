@@ -14,8 +14,8 @@ use std::ffi::c_void;
 use std::mem::zeroed;
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -182,67 +182,69 @@ pub fn uninstall_editor_host_thread() {
 /// Queue of tasks run on the DAW/host UI thread (creating top-level frame windows). It is
 /// serviced by [`service_editor_ui_thread`], called from the host plugin's egui update callback.
 static EDITOR_UI_QUEUE: OnceLock<EditorHostQueue> = OnceLock::new();
-static EDITOR_UI_THREAD_ID: AtomicU32 = AtomicU32::new(0);
-static EDITOR_UI_INSTALLS: AtomicU32 = AtomicU32::new(0);
+/// Registered DAW UI threads with their registration count (a host may create plugin editors
+/// from more than one UI thread; keeping only one global id would lose the other threads when
+/// the stored one closes).
+static EDITOR_UI_THREADS: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
 
-/// Registers the calling thread as the DAW UI thread (from the host plugin's editor `spawn`
+fn editor_ui_threads() -> MutexGuard<'static, Vec<(u32, u32)>> {
+    EDITOR_UI_THREADS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn is_registered_ui_thread(tid: u32) -> bool {
+    editor_ui_threads().iter().any(|(id, _)| *id == tid)
+}
+
+fn any_editor_ui_thread() -> bool {
+    !editor_ui_threads().is_empty()
+}
+
+/// Registers the calling thread as a DAW UI thread (from the host plugin's editor `spawn`
 /// callback). Hosted editor frames are created on that thread so foreground activation keeps the
 /// DAW's own UI thread active (REAPER closes its audio device when another thread owns the
 /// foreground window while stopped and "application is inactive" is enabled).
 pub fn install_editor_ui_thread() {
     // SAFETY: GetCurrentThreadId has no precondition.
     let tid = unsafe { GetCurrentThreadId() };
-    EDITOR_UI_INSTALLS.fetch_add(1, Ordering::AcqRel);
-    EDITOR_UI_THREAD_ID.store(tid, Ordering::Release);
+    let mut threads = editor_ui_threads();
+    match threads.iter_mut().find(|(id, _)| *id == tid) {
+        Some((_, count)) => *count += 1,
+        None => threads.push((tid, 1)),
+    }
 }
 
 /// Unregisters one DAW UI thread registration. When the last host editor is closed, queued frame
 /// creation stops.
 pub fn uninstall_editor_ui_thread() {
-    let mut current = EDITOR_UI_INSTALLS.load(Ordering::Acquire);
-    loop {
-        if current == 0 {
-            return;
-        }
-        match EDITOR_UI_INSTALLS.compare_exchange_weak(
-            current,
-            current - 1,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => {
-                if current == 1 {
-                    EDITOR_UI_THREAD_ID.store(0, Ordering::Release);
-                }
-                return;
-            }
-            Err(actual) => current = actual,
+    // SAFETY: GetCurrentThreadId has no precondition.
+    let tid = unsafe { GetCurrentThreadId() };
+    let mut threads = editor_ui_threads();
+    if let Some(position) = threads.iter().position(|(id, _)| *id == tid) {
+        threads[position].1 -= 1;
+        if threads[position].1 == 0 {
+            threads.remove(position);
         }
     }
 }
 
-/// Whether the calling thread is the registered DAW UI thread. Used to decide when a hosted
+/// Whether the calling thread is a registered DAW UI thread. Used to decide when a hosted
 /// plugin view may be created synchronously on the calling thread (only in a DAW, where this
 /// thread pumps messages for every window); the standalone wrapper filters its message loop to
 /// the main window, so its hosted editors must stay on the loader host thread.
 pub(crate) fn is_editor_ui_thread() -> bool {
-    let ui_tid = EDITOR_UI_THREAD_ID.load(Ordering::Acquire);
-    if ui_tid == 0 {
-        return false;
-    }
     // SAFETY: GetCurrentThreadId has no precondition.
-    unsafe { GetCurrentThreadId() == ui_tid }
+    let tid = unsafe { GetCurrentThreadId() };
+    is_registered_ui_thread(tid)
 }
 
 /// Runs queued frame creation/destruction tasks on the DAW UI thread. Call once per host UI frame
 /// (never from the audio thread); returns immediately on other threads.
 pub fn service_editor_ui_thread() {
-    let ui_tid = EDITOR_UI_THREAD_ID.load(Ordering::Acquire);
-    if ui_tid == 0 {
-        return;
-    }
     // SAFETY: GetCurrentThreadId has no precondition.
-    if unsafe { GetCurrentThreadId() } != ui_tid {
+    let tid = unsafe { GetCurrentThreadId() };
+    if !is_registered_ui_thread(tid) {
         return;
     }
     let tasks = EDITOR_UI_QUEUE
@@ -254,7 +256,7 @@ pub fn service_editor_ui_thread() {
 }
 
 fn enqueue_ui_task(task: EditorHostTask) -> bool {
-    if EDITOR_UI_THREAD_ID.load(Ordering::Acquire) == 0 {
+    if !any_editor_ui_thread() {
         return false;
     }
     EDITOR_UI_QUEUE
@@ -510,9 +512,7 @@ impl HostedWindow {
                 // send parent notifications to the frame window while destroying the child view:
                 // dispatch that frame's pending messages so it cannot deadlock against this wait.
                 let frame_raw = self.frame_hwnd.load(Ordering::Acquire);
-                if frame_raw != 0
-                    && EDITOR_UI_THREAD_ID.load(Ordering::Acquire) == current_thread
-                {
+                if frame_raw != 0 && is_registered_ui_thread(current_thread) {
                     pump_window_messages(HWND(frame_raw));
                 }
                 let (lock, cvar) = &*self.closed;
@@ -1128,7 +1128,7 @@ fn request_frame_window(
     child: Arc<AtomicIsize>,
     frame_hwnd_slot: Arc<AtomicIsize>,
 ) -> Option<Result<isize, String>> {
-    if EDITOR_UI_THREAD_ID.load(Ordering::Acquire) == 0 {
+    if !any_editor_ui_thread() {
         return None;
     }
     let cancel = Arc::new(AtomicBool::new(false));
@@ -1221,8 +1221,8 @@ fn create_hosted_window(
     // (host-core tests/tools), keep the legacy standalone top-level window.
     // SAFETY: GetCurrentThreadId has no precondition.
     let current_thread = unsafe { GetCurrentThreadId() };
-    let ui_thread = EDITOR_UI_THREAD_ID.load(Ordering::Acquire);
-    let use_frame = owner.0 != 0 && ui_thread != 0 && current_thread != ui_thread;
+    let use_frame =
+        owner.0 != 0 && any_editor_ui_thread() && !is_registered_ui_thread(current_thread);
     let frame_child_slot = Arc::new(AtomicIsize::new(0));
     let mut frame_hwnd: isize = 0;
     if use_frame {
@@ -1748,6 +1748,44 @@ mod tests {
         assert!(!window.is_open());
         assert_eq!(hwnd.load(Ordering::Acquire), 0);
         assert_eq!(window.take_error(), None);
+    }
+
+    #[test]
+    fn multiple_editor_ui_threads_are_tracked_independently() {
+        use std::sync::mpsc;
+        let (a_installed_tx, a_installed_rx) = mpsc::channel();
+        let (b_installed_tx, b_installed_rx) = mpsc::channel();
+        let (b_uninstalled_tx, b_uninstalled_rx) = mpsc::channel();
+        let (check_tx, check_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let a = std::thread::spawn(move || {
+            install_editor_ui_thread();
+            a_installed_tx.send(()).expect("signal");
+            // Wait until B has installed (two UI threads registered) and later uninstalled.
+            b_uninstalled_rx.recv().expect("wait for b");
+            let still_registered = is_editor_ui_thread();
+            uninstall_editor_ui_thread();
+            result_tx.send(still_registered).expect("send");
+            check_rx.recv().ok();
+        });
+        a_installed_rx.recv().expect("a installed");
+        let b = std::thread::spawn(move || {
+            install_editor_ui_thread();
+            b_installed_tx.send(()).expect("signal");
+            // Uninstall on the same thread once the main test observed the registration.
+            uninstall_editor_ui_thread();
+            b_uninstalled_tx.send(()).expect("signal");
+        });
+        b_installed_rx.recv().expect("b installed");
+        b.join().expect("b thread");
+        let still_registered = result_rx.recv().expect("a result");
+        assert!(
+            still_registered,
+            "thread A must stay registered after thread B's editor was closed"
+        );
+        check_tx.send(()).expect("unblock a");
+        a.join().expect("a thread");
+        assert!(!any_editor_ui_thread());
     }
 
     struct TestView {

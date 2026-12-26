@@ -394,6 +394,7 @@ impl<P: Vst3Plugin> IComponent for Wrapper<P> {
                         buffer_config.max_buffer_size as usize,
                         audio_io_layout,
                     );
+                    self.inner.is_active.store(true, Ordering::Release);
 
                     kResultOk
                 } else {
@@ -402,6 +403,7 @@ impl<P: Vst3Plugin> IComponent for Wrapper<P> {
             }
             (true, None) => kResultFalse,
             (false, _) => {
+                self.inner.is_active.store(false, Ordering::Release);
                 self.inner.plugin.lock().deactivate();
 
                 kResultOk
@@ -431,15 +433,29 @@ impl<P: Vst3Plugin> IComponent for Wrapper<P> {
             return kResultFalse;
         }
 
-        let stream_byte_size = (eof_pos - current_pos) as i32;
+        // The stream is provided by the host and may be inconsistent (corrupted project or a
+        // hostile host): validate every size before allocating and never set_len past the
+        // buffer. A panic here would cross the COM boundary and abort the host process.
+        let Some(stream_byte_size) = eof_pos.checked_sub(current_pos) else {
+            return kResultFalse;
+        };
+        let Ok(stream_byte_size) = usize::try_from(stream_byte_size) else {
+            return kResultFalse;
+        };
+        if stream_byte_size > i32::MAX as usize {
+            return kResultFalse;
+        }
+        let mut read_buffer = vec![0u8; stream_byte_size];
         let mut num_bytes_read = 0;
-        let mut read_buffer: Vec<u8> = Vec::with_capacity(stream_byte_size as usize);
-        state.read(
+        if state.read(
             read_buffer.as_mut_ptr() as *mut c_void,
-            read_buffer.capacity() as i32,
+            stream_byte_size as i32,
             &mut num_bytes_read,
-        );
-        read_buffer.set_len(num_bytes_read as usize);
+        ) != kResultOk
+            || num_bytes_read.max(0) as usize != stream_byte_size
+        {
+            return kResultFalse;
+        }
 
         // If the size is zero, some hosts will always return `kResultFalse` even if the read was
         // 'successful', so we can't check the return value but we can check the number of bytes
@@ -741,7 +757,7 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                 // NOTE: We completely ignore the speaker arrangements and only look at the channel
                 //       counts here. This may cause issues at some point, but it works for now.
                 let has_main_input = layout.main_input_channels.is_some();
-                let aux_input_start_idx = if has_main_input { 0 } else { 1 };
+                let aux_input_start_idx = if has_main_input { 1 } else { 0 };
                 if has_main_input
                     && (*inputs).count_ones() != layout.main_input_channels.unwrap().get()
                 {
@@ -756,7 +772,7 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                 }
 
                 let has_main_output = layout.main_output_channels.is_some();
-                let aux_output_start_idx = if has_main_output { 0 } else { 1 };
+                let aux_output_start_idx = if has_main_output { 1 } else { 0 };
                 if (*outputs).count_ones()
                     != layout
                         .main_output_channels
@@ -938,19 +954,29 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
         process_wrapper(|| {
             // We need to handle incoming automation first
             let data = &*data;
-            let sample_rate = self
-                .inner
-                .current_buffer_config
-                .load()
-                .expect("Process call without prior setup call")
-                .sample_rate;
+            // A hostile (or non-conforming) host may call process before setupProcessing() or
+            // before setActive(true), or with a block larger than the negotiated maximum. Refuse
+            // cleanly instead of panicking (which would abort the host process across the COM
+            // boundary) or allocating inside the audio thread.
+            let Some(buffer_config) = self.inner.current_buffer_config.load() else {
+                return kResultFalse;
+            };
+            if !self.inner.is_active.load(Ordering::Acquire) {
+                return kResultFalse;
+            }
+            if data.num_samples < 0
+                || data.num_samples as usize > buffer_config.max_buffer_size as usize
+            {
+                nih_debug_assert_failure!("Block larger than max_buffer_size");
+                return kResultFalse;
+            }
+            let sample_rate = buffer_config.sample_rate;
 
             nih_debug_assert!(data.num_inputs >= 0 && data.num_outputs >= 0);
             nih_debug_assert_eq!(
                 data.symbolic_sample_size,
                 vst3_sys::vst::SymbolicSampleSizes::kSample32 as i32
             );
-            nih_debug_assert!(data.num_samples >= 0);
 
             let total_buffer_len = data.num_samples as usize;
 
@@ -1025,7 +1051,7 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                                     let midi_cc = (midi_param_relative_idx % VST3_MIDI_CCS) as u8;
                                     let midi_channel =
                                         (midi_param_relative_idx / VST3_MIDI_CCS) as u8;
-                                    process_events.push(ProcessEvent::NoteEvent(match midi_cc {
+                                    push_event_bounded(&mut process_events, ProcessEvent::NoteEvent(match midi_cc {
                                         // kAfterTouch
                                         128 => NoteEvent::MidiChannelPressure {
                                             timing,
@@ -1046,7 +1072,7 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                                         },
                                     }));
                                 } else if P::SAMPLE_ACCURATE_AUTOMATION {
-                                    process_events.push(ProcessEvent::ParameterChange {
+                                    push_event_bounded(&mut process_events, ProcessEvent::ParameterChange {
                                         timing,
                                         hash: param_hash,
                                         normalized_value: value,
@@ -1089,7 +1115,7 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                             // expression value events
                             note_expression_controller.register_note(&event);
 
-                            process_events.push(ProcessEvent::NoteEvent(NoteEvent::NoteOn {
+                            push_event_bounded(&mut process_events, ProcessEvent::NoteEvent(NoteEvent::NoteOn {
                                 timing,
                                 voice_id: if event.note_id != -1 {
                                     Some(event.note_id)
@@ -1102,7 +1128,7 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                             }));
                         } else if event.type_ == EventTypes::kNoteOffEvent as u16 {
                             let event = event.event.note_off;
-                            process_events.push(ProcessEvent::NoteEvent(NoteEvent::NoteOff {
+                            push_event_bounded(&mut process_events, ProcessEvent::NoteEvent(NoteEvent::NoteOff {
                                 timing,
                                 voice_id: if event.note_id != -1 {
                                     Some(event.note_id)
@@ -1115,7 +1141,7 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                             }));
                         } else if event.type_ == EventTypes::kPolyPressureEvent as u16 {
                             let event = event.event.poly_pressure;
-                            process_events.push(ProcessEvent::NoteEvent(NoteEvent::PolyPressure {
+                            push_event_bounded(&mut process_events, ProcessEvent::NoteEvent(NoteEvent::PolyPressure {
                                 timing,
                                 voice_id: if event.note_id != -1 {
                                     Some(event.note_id)
@@ -1130,7 +1156,7 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                             let event = event.event.note_expression_value;
                             match note_expression_controller.translate_event(timing, &event) {
                                 Some(translated_event) => {
-                                    process_events.push(ProcessEvent::NoteEvent(translated_event))
+                                    push_event_bounded(&mut process_events, ProcessEvent::NoteEvent(translated_event));
                                 }
                                 None => nih_debug_assert_failure!(
                                     "Unhandled note expression type: {}",
@@ -1149,7 +1175,7 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                             let sysex_buffer =
                                 std::slice::from_raw_parts(event.bytes, event.size as usize);
                             if let Ok(note_event) = NoteEvent::from_midi(timing, sysex_buffer) {
-                                process_events.push(ProcessEvent::NoteEvent(note_event));
+                                push_event_bounded(&mut process_events, ProcessEvent::NoteEvent(note_event));
                             };
                         }
                     }
@@ -1213,7 +1239,7 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                                 // since we had to create the event object beforehand
                                 let mut event = event.clone();
                                 event.subtract_timing(block_start as u32);
-                                input_events.push_back(event);
+                                push_event_back_bounded(&mut input_events, event);
                             }
                         }
                     }
@@ -1266,7 +1292,7 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                                     .enumerate()
                                 {
                                     let aux_input_idx = aux_input_no + aux_input_start_idx;
-                                    if aux_input_idx > data.num_outputs as usize {
+                                    if aux_input_idx >= data.num_inputs.max(0) as usize {
                                         break;
                                     }
 
@@ -1290,7 +1316,7 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                                     .enumerate()
                                 {
                                     let aux_output_idx = aux_output_no + aux_output_start_idx;
-                                    if aux_output_idx > data.num_outputs as usize {
+                                    if aux_output_idx >= data.num_outputs.max(0) as usize {
                                         break;
                                     }
 
@@ -1312,15 +1338,11 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                     // case it still did something unexpected that we did not catch we'll still try
                     // to prevent processing audio when the slices don't contain the values we
                     // expect.
+                    // Only the main output decides whether the plugin can process: hosts are
+                    // allowed to deactivate unused auxiliary output buses (null buffers), which
+                    // yields empty slices for them. Processing must continue for the main output.
                     let mut buffer_is_valid = true;
-                    for output_buffer_slice in
-                        buffers.main_buffer.as_slice_immutable().iter().chain(
-                            buffers
-                                .aux_outputs
-                                .iter()
-                                .flat_map(|buffer| buffer.as_slice_immutable().iter()),
-                        )
-                    {
+                    for output_buffer_slice in buffers.main_buffer.as_slice_immutable().iter() {
                         if output_buffer_slice.is_empty() {
                             buffer_is_valid = false;
                             break;
@@ -1891,5 +1913,30 @@ impl<P: Vst3Plugin> IUnitInfo for Wrapper<P> {
         _data: SharedVstPtr<dyn IBStream>,
     ) -> tresult {
         kInvalidArgument
+    }
+}
+
+/// Pushes an event only when the preallocated queue still has spare capacity. A hostile or
+/// extremely dense block must never allocate on the audio thread (or panic with
+/// `assert_process_allocs`); surplus events are dropped instead.
+#[inline]
+fn push_event_bounded<T>(queue: &mut Vec<T>, value: T) -> bool {
+    if queue.len() < queue.capacity() {
+        queue.push(value);
+        true
+    } else {
+        nih_debug_assert_failure!("Event queue is full: event dropped");
+        false
+    }
+}
+
+#[inline]
+fn push_event_back_bounded<T>(queue: &mut std::collections::VecDeque<T>, value: T) -> bool {
+    if queue.len() < queue.capacity() {
+        queue.push_back(value);
+        true
+    } else {
+        nih_debug_assert_failure!("Event queue is full: event dropped");
+        false
     }
 }

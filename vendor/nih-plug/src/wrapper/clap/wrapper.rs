@@ -1431,7 +1431,7 @@ impl<P: ClapPlugin> Wrapper<P> {
                     let normalized_value =
                         event.value as f32 / param_ptr.step_count().unwrap_or(1) as f32;
 
-                    input_events.push_back(NoteEvent::MonoAutomation {
+                    push_event_back_bounded(&mut **input_events, NoteEvent::MonoAutomation {
                         timing,
                         poly_modulation_id: *poly_modulation_id,
                         normalized_value,
@@ -1453,7 +1453,7 @@ impl<P: ClapPlugin> Wrapper<P> {
                             // The host may also add key and channel information here, but it may
                             // also pass -1. So not having that information here at all seems like
                             // the safest choice.
-                            input_events.push_back(NoteEvent::PolyModulation {
+                            push_event_back_bounded(&mut **input_events, NoteEvent::PolyModulation {
                                 timing,
                                 voice_id: event.note_id,
                                 poly_modulation_id: *poly_modulation_id,
@@ -1484,7 +1484,7 @@ impl<P: ClapPlugin> Wrapper<P> {
             (CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_NOTE_ON) => {
                 if P::MIDI_INPUT >= MidiConfig::Basic {
                     let event = &*(event as *const clap_event_note);
-                    input_events.push_back(NoteEvent::NoteOn {
+                    push_event_back_bounded(&mut **input_events, NoteEvent::NoteOn {
                         // When splitting up the buffer for sample accurate automation all events
                         // should be relative to the block
                         timing,
@@ -1502,7 +1502,7 @@ impl<P: ClapPlugin> Wrapper<P> {
             (CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_NOTE_OFF) => {
                 if P::MIDI_INPUT >= MidiConfig::Basic {
                     let event = &*(event as *const clap_event_note);
-                    input_events.push_back(NoteEvent::NoteOff {
+                    push_event_back_bounded(&mut **input_events, NoteEvent::NoteOff {
                         timing,
                         voice_id: if event.note_id != -1 {
                             Some(event.note_id)
@@ -1518,7 +1518,7 @@ impl<P: ClapPlugin> Wrapper<P> {
             (CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_NOTE_CHOKE) => {
                 if P::MIDI_INPUT >= MidiConfig::Basic {
                     let event = &*(event as *const clap_event_note);
-                    input_events.push_back(NoteEvent::Choke {
+                    push_event_back_bounded(&mut **input_events, NoteEvent::Choke {
                         timing,
                         voice_id: if event.note_id != -1 {
                             Some(event.note_id)
@@ -1537,7 +1537,7 @@ impl<P: ClapPlugin> Wrapper<P> {
                     let event = &*(event as *const clap_event_note_expression);
                     match event.expression_id {
                         CLAP_NOTE_EXPRESSION_PRESSURE => {
-                            input_events.push_back(NoteEvent::PolyPressure {
+                            push_event_back_bounded(&mut **input_events, NoteEvent::PolyPressure {
                                 timing,
                                 voice_id: if event.note_id != -1 {
                                     Some(event.note_id)
@@ -1550,7 +1550,7 @@ impl<P: ClapPlugin> Wrapper<P> {
                             });
                         }
                         CLAP_NOTE_EXPRESSION_VOLUME => {
-                            input_events.push_back(NoteEvent::PolyVolume {
+                            push_event_back_bounded(&mut **input_events, NoteEvent::PolyVolume {
                                 timing,
                                 voice_id: if event.note_id != -1 {
                                     Some(event.note_id)
@@ -1563,7 +1563,7 @@ impl<P: ClapPlugin> Wrapper<P> {
                             });
                         }
                         CLAP_NOTE_EXPRESSION_PAN => {
-                            input_events.push_back(NoteEvent::PolyPan {
+                            push_event_back_bounded(&mut **input_events, NoteEvent::PolyPan {
                                 timing,
                                 voice_id: if event.note_id != -1 {
                                     Some(event.note_id)
@@ -1577,7 +1577,7 @@ impl<P: ClapPlugin> Wrapper<P> {
                             });
                         }
                         CLAP_NOTE_EXPRESSION_TUNING => {
-                            input_events.push_back(NoteEvent::PolyTuning {
+                            push_event_back_bounded(&mut **input_events, NoteEvent::PolyTuning {
                                 timing,
                                 voice_id: if event.note_id != -1 {
                                     Some(event.note_id)
@@ -1590,7 +1590,7 @@ impl<P: ClapPlugin> Wrapper<P> {
                             });
                         }
                         CLAP_NOTE_EXPRESSION_VIBRATO => {
-                            input_events.push_back(NoteEvent::PolyVibrato {
+                            push_event_back_bounded(&mut **input_events, NoteEvent::PolyVibrato {
                                 timing,
                                 voice_id: if event.note_id != -1 {
                                     Some(event.note_id)
@@ -1603,7 +1603,7 @@ impl<P: ClapPlugin> Wrapper<P> {
                             });
                         }
                         CLAP_NOTE_EXPRESSION_EXPRESSION => {
-                            input_events.push_back(NoteEvent::PolyExpression {
+                            push_event_back_bounded(&mut **input_events, NoteEvent::PolyExpression {
                                 timing,
                                 voice_id: if event.note_id != -1 {
                                     Some(event.note_id)
@@ -1616,7 +1616,7 @@ impl<P: ClapPlugin> Wrapper<P> {
                             });
                         }
                         CLAP_NOTE_EXPRESSION_BRIGHTNESS => {
-                            input_events.push_back(NoteEvent::PolyBrightness {
+                            push_event_back_bounded(&mut **input_events, NoteEvent::PolyBrightness {
                                 timing,
                                 voice_id: if event.note_id != -1 {
                                     Some(event.note_id)
@@ -1644,10 +1644,10 @@ impl<P: ClapPlugin> Wrapper<P> {
                         | NoteEvent::NoteOff { .. }
                         | NoteEvent::PolyPressure { .. }),
                     ) if P::MIDI_INPUT >= MidiConfig::Basic => {
-                        input_events.push_back(note_event);
+                        push_event_back_bounded(&mut **input_events, note_event);
                     }
                     Ok(note_event) if P::MIDI_INPUT >= MidiConfig::MidiCCs => {
-                        input_events.push_back(note_event);
+                        push_event_back_bounded(&mut **input_events, note_event);
                     }
                     Ok(_) => (),
                     Err(n) => nih_debug_assert_failure!("Unhandled MIDI message type {}", n),
@@ -1663,7 +1663,7 @@ impl<P: ClapPlugin> Wrapper<P> {
                 assert!(!event.buffer.is_null());
                 let sysex_buffer = std::slice::from_raw_parts(event.buffer, event.size as usize);
                 if let Ok(note_event) = NoteEvent::from_midi(timing, sysex_buffer) {
-                    input_events.push_back(note_event);
+                    push_event_back_bounded(&mut **input_events, note_event);
                 };
             }
             _ => {
@@ -1962,6 +1962,16 @@ impl<P: ClapPlugin> Wrapper<P> {
             // accuration automation yet and there's no way to get the last event for a parameter,
             // we'll process every incoming event.
             let process = &*process;
+            // A hostile host may call process() before activate() (no buffer config) or with a
+            // block larger than the negotiated maximum: refuse instead of panicking (which would
+            // abort the host process across the C boundary) or allocating on the audio thread.
+            let Some(buffer_config) = wrapper.current_buffer_config.load() else {
+                return CLAP_PROCESS_ERROR;
+            };
+            if process.frames_count > buffer_config.max_buffer_size {
+                nih_debug_assert_failure!("Block larger than max_buffer_size");
+                return CLAP_PROCESS_ERROR;
+            }
             let total_buffer_len = process.frames_count as usize;
 
             let current_audio_io_layout = wrapper.current_audio_io_layout.load();
@@ -2080,7 +2090,7 @@ impl<P: ClapPlugin> Wrapper<P> {
                                 .enumerate()
                             {
                                 let aux_input_idx = aux_input_no + aux_input_start_idx;
-                                if aux_input_idx > process.audio_inputs_count as usize {
+                                if aux_input_idx >= process.audio_inputs_count as usize {
                                     break;
                                 }
 
@@ -2104,7 +2114,7 @@ impl<P: ClapPlugin> Wrapper<P> {
                                 .enumerate()
                             {
                                 let aux_output_idx = aux_output_no + aux_output_start_idx;
-                                if aux_output_idx > process.audio_outputs_count as usize {
+                                if aux_output_idx >= process.audio_outputs_count as usize {
                                     break;
                                 }
 
@@ -2127,14 +2137,11 @@ impl<P: ClapPlugin> Wrapper<P> {
                 // VST3 plugins) then we'll skip audio processing. In that case
                 // `buffer_manager.create_buffers` will have set one or more of the output buffers
                 // to empty slices since there is no storage to point them to. The auxiliary input
-                // buffers always point to valid storage.
+                // buffers always point to valid storage. Only the main output decides whether the
+                // plugin can process: hosts may deactivate unused auxiliary output buses (null
+                // buffers), which must not silence the main output.
                 let mut buffer_is_valid = true;
-                for output_buffer_slice in buffers.main_buffer.as_slice_immutable().iter().chain(
-                    buffers
-                        .aux_outputs
-                        .iter()
-                        .flat_map(|buffer| buffer.as_slice_immutable().iter()),
-                ) {
+                for output_buffer_slice in buffers.main_buffer.as_slice_immutable().iter() {
                     if output_buffer_slice.is_empty() {
                         buffer_is_valid = false;
                         break;
@@ -3151,9 +3158,16 @@ impl<P: ClapPlugin> Wrapper<P> {
             );
             return false;
         }
-        let length = u64::from_le_bytes(length_bytes);
+        // The state stream comes from the host and can be corrupted or hostile: validate the
+        // announced length instead of trusting it for an allocation.
+        let Ok(length) = usize::try_from(u64::from_le_bytes(length_bytes)) else {
+            return false;
+        };
+        if length > 64 * 1024 * 1024 {
+            return false;
+        }
 
-        let mut read_buffer: Vec<u8> = Vec::with_capacity(length as usize);
+        let mut read_buffer: Vec<u8> = Vec::with_capacity(length);
         if !read_stream(&*stream, read_buffer.spare_capacity_mut()) {
             nih_debug_assert_failure!(
                 "Error or end of stream while reading the state buffer from the stream."
@@ -3227,5 +3241,18 @@ unsafe fn query_host_extension<T>(
         Some(ClapPtr::new(extension_ptr as *const T))
     } else {
         None
+    }
+}
+
+/// Pushes an event only while the preallocated event queue still has spare capacity, so a
+/// saturated or hostile block never allocates on the audio thread. Surplus events are dropped.
+#[inline]
+fn push_event_back_bounded<T>(queue: &mut std::collections::VecDeque<T>, value: T) -> bool {
+    if queue.len() < queue.capacity() {
+        queue.push_back(value);
+        true
+    } else {
+        nih_debug_assert_failure!("Event queue is full: event dropped");
+        false
     }
 }

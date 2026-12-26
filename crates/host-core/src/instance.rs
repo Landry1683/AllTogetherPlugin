@@ -223,6 +223,20 @@ pub trait PluginInstance: Send {
         None
     }
 
+    /// Lock-free flag set by the plugin when it asks the host to restart / reconfigure it
+    /// (CLAP `host.request_restart()`, parameter or audio-port rescan). Polled by the loader
+    /// without touching the instance; when set, the loader reconfigures the plugin while audio
+    /// is paused so its parameter and bus lists are re-queried.
+    fn restart_request_flag(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
+
+    /// Clears the restart request flag. Called on the loader thread while the audio thread is
+    /// parked, before reconfiguring the plugin.
+    fn take_restart_request(&mut self) -> bool {
+        false
+    }
+
     /// Number of exposed parameters.
     fn parameter_count(&self) -> usize;
 

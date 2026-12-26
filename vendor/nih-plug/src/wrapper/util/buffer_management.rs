@@ -186,11 +186,15 @@ impl BufferManager {
         self.main_buffer.set_slices(num_samples, |output_slices| {
             match self.main_output_channel_pointers {
                 Some(output_channel_pointers) => {
-                    nih_debug_assert_eq!(output_slices.len(), output_channel_pointers.num_channels);
+                    // A hostile or non-conforming host may report more channels than the
+                    // buffer layout supports: never index past the end of output_slices.
+                    let num_channels = output_channel_pointers
+                        .num_channels
+                        .min(output_slices.len());
                     for (channel_idx, output_slice) in output_slices
                         .iter_mut()
                         .enumerate()
-                        .take(output_channel_pointers.num_channels)
+                        .take(num_channels)
                     {
                         let output_channel_pointer =
                             output_channel_pointers.ptrs.as_ptr().add(channel_idx);
@@ -203,7 +207,7 @@ impl BufferManager {
 
                     // If the caller/host should have provided buffer pointers but didn't then we
                     // must get rid of any dangling slices
-                    output_slices[output_channel_pointers.num_channels..].fill_with(|| &mut [])
+                    output_slices[num_channels..].fill_with(|| &mut [])
                 }
                 None => {
                     nih_debug_assert_eq!(output_slices.len(), 0);
@@ -221,14 +225,19 @@ impl BufferManager {
             self.main_output_channel_pointers,
         ) {
             self.main_buffer.set_slices(num_samples, |output_slices| {
+                // Never copy more channels than both sides actually have (a host may provide
+                // fewer output channels than input channels).
+                let copied_channels = input_channel_pointers
+                    .num_channels
+                    .min(output_channel_pointers.num_channels)
+                    .min(output_slices.len());
                 for (channel_idx, output_slice) in output_slices
                     .iter_mut()
                     .enumerate()
-                    .take(input_channel_pointers.num_channels)
+                    .take(copied_channels)
                 {
                     let input_channel_pointer =
                         *input_channel_pointers.ptrs.as_ptr().add(channel_idx);
-                    debug_assert!(channel_idx < output_channel_pointers.num_channels);
                     let output_channel_pointer =
                         *output_channel_pointers.ptrs.as_ptr().add(channel_idx);
 
@@ -247,7 +256,10 @@ impl BufferManager {
             // to whatever was left in the buffer
             if input_channel_pointers.num_channels < output_channel_pointers.num_channels {
                 self.main_buffer.set_slices(num_samples, |output_slices| {
-                    for slice in &mut output_slices[input_channel_pointers.num_channels..] {
+                    let start = input_channel_pointers
+                        .num_channels
+                        .min(output_slices.len());
+                    for slice in &mut output_slices[start..] {
                         slice.fill(0.0);
                     }
                 });
@@ -326,14 +338,13 @@ impl BufferManager {
             output_buffer.set_slices(num_samples, |output_slices| {
                 match output_channel_pointers {
                     Some(output_channel_pointers) => {
-                        nih_debug_assert_eq!(
-                            output_slices.len(),
-                            output_channel_pointers.num_channels
-                        );
+                        let num_channels = output_channel_pointers
+                            .num_channels
+                            .min(output_slices.len());
                         for (channel_idx, output_slice) in output_slices
                             .iter_mut()
                             .enumerate()
-                            .take(output_channel_pointers.num_channels)
+                            .take(num_channels)
                         {
                             let output_channel_pointer =
                                 output_channel_pointers.ptrs.as_ptr().add(channel_idx);
@@ -350,7 +361,7 @@ impl BufferManager {
 
                         // If the caller/host should have provided buffer pointers but didn't then
                         // we must get rid of any dangling slices
-                        output_slices[output_channel_pointers.num_channels..].fill_with(|| &mut [])
+                        output_slices[num_channels..].fill_with(|| &mut [])
                     }
                     None => {
                         nih_debug_assert_eq!(output_slices.len(), 0);

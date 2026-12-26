@@ -435,6 +435,8 @@ pub struct ClapInstance {
     latency_changed: Arc<AtomicBool>,
     host_callback_flag: Arc<AtomicBool>,
     params_rescanned: Arc<AtomicBool>,
+    /// Set by the plugin when it requests a restart / parameter or port rescan.
+    restart_flag: Arc<AtomicBool>,
     editor: Option<Arc<ClapEditor>>,
     processor: ProcessorState,
     max_block_size: usize,
@@ -546,6 +548,7 @@ impl ClapInstance {
         let latency_changed = Arc::clone(&control.latency_changed);
         let host_callback_flag = control.callback_flag();
         let params_rescanned = control.params_rescanned_flag();
+        let restart_flag = control.restart_flag();
         let main = Arc::new(ClapMain::new(plugin));
         let editor = if has_editor {
             Some(Arc::new(ClapEditor::new(
@@ -576,6 +579,7 @@ impl ClapInstance {
             latency_changed,
             host_callback_flag,
             params_rescanned,
+            restart_flag,
             editor,
             processor: ProcessorState::Inactive,
             max_block_size: 0,
@@ -1391,6 +1395,14 @@ impl PluginInstanceTrait for ClapInstance {
 
     fn host_callback_flag(&self) -> Option<Arc<AtomicBool>> {
         Some(Arc::clone(&self.host_callback_flag))
+    }
+
+    fn restart_request_flag(&self) -> Option<Arc<AtomicBool>> {
+        Some(Arc::clone(&self.restart_flag))
+    }
+
+    fn take_restart_request(&mut self) -> bool {
+        !self.stopped && self.restart_flag.swap(false, Ordering::AcqRel)
     }
 
     fn host_callback_service(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {

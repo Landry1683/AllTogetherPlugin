@@ -617,15 +617,74 @@ fn poll_sample_tasks(state: &mut UiState, shared: &Arc<SlotShared>) {
     }
 }
 
-/// Ensures the wavetable catalog matches the configured user folders.
+/// Shared, cheaply clonable wavetable catalog (built-in library + user folders).
+type WavetableCatalog = Arc<Vec<host_core::wavetable::WavetableEntry>>;
+
+/// In-flight background scan of the user wavetable folders.
+#[cfg_attr(test, allow(dead_code))]
+struct WavetableScanJob {
+    folders: Vec<String>,
+    result: Arc<Mutex<Option<WavetableCatalog>>>,
+}
+
+/// Ensures the wavetable catalog matches the configured user folders. The recursive folder
+/// scan runs on a background thread (never on the editor UI thread, which would freeze the host
+/// while a large folder is traversed); the finished catalog is published on a later frame.
 fn ensure_wavetable_catalog(state: &mut UiState) {
-    let folders_changed = state.wavetable_catalog.is_none()
-        || state.wavetable_catalog_folders != state.wavetable_folders;
-    if folders_changed {
-        state.wavetable_catalog_folders = state.wavetable_folders.clone();
-        state.wavetable_catalog = Some(host_core::wavetable::scan_wavetables(
-            &state.wavetable_folders,
-        ));
+    // Headless tests run single-threaded frames and expect the catalog to be ready immediately.
+    #[cfg(test)]
+    {
+        if state.wavetable_catalog.is_none()
+            || state.wavetable_catalog_folders != state.wavetable_folders
+        {
+            state.wavetable_catalog_folders = state.wavetable_folders.clone();
+            state.wavetable_catalog = Some(Arc::new(host_core::wavetable::scan_wavetables(
+                &state.wavetable_folders,
+            )));
+        }
+    }
+    #[cfg(not(test))]
+    {
+        // Collect a finished background scan (discard stale results whose folders changed).
+        if let Some(job) = state.wavetable_scan_job.take() {
+            let finished = job
+                .result
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.take());
+            if let Some(catalog) = finished {
+                if job.folders == state.wavetable_folders {
+                    state.wavetable_catalog = Some(catalog);
+                    state.wavetable_catalog_folders = job.folders;
+                }
+            } else if job.folders == state.wavetable_folders {
+                state.wavetable_scan_job = Some(job);
+            }
+        }
+        let catalog_stale = state.wavetable_catalog.is_none()
+            || state.wavetable_catalog_folders != state.wavetable_folders;
+        let already_scanning = state
+            .wavetable_scan_job
+            .as_ref()
+            .is_some_and(|job| job.folders == state.wavetable_folders);
+        if catalog_stale && !already_scanning && state.wavetable_scan_job.is_none() {
+            let folders = state.wavetable_folders.clone();
+            let result: Arc<Mutex<Option<WavetableCatalog>>> = Arc::new(Mutex::new(None));
+            let slot = Arc::clone(&result);
+            let scan_folders = folders.clone();
+            if std::thread::Builder::new()
+                .name("together-wavetable-scan".to_string())
+                .spawn(move || {
+                    let catalog = Arc::new(host_core::wavetable::scan_wavetables(&scan_folders));
+                    if let Ok(mut guard) = slot.lock() {
+                        *guard = Some(catalog);
+                    }
+                })
+                .is_ok()
+            {
+                state.wavetable_scan_job = Some(WavetableScanJob { folders, result });
+            }
+        }
     }
 }
 
@@ -922,8 +981,12 @@ pub struct UiState {
     /// User wavetable folders configured in the settings file.
     wavetable_folders: Vec<String>,
     /// Scanned wavetable catalog (built-in library + user folders), rebuilt when folders change.
-    wavetable_catalog: Option<Vec<host_core::wavetable::WavetableEntry>>,
+    /// Shared by Arc so reading it every frame is O(1) (no catalog clone).
+    wavetable_catalog: Option<WavetableCatalog>,
     wavetable_catalog_folders: Vec<String>,
+    /// Background scan building the catalog above.
+    #[cfg_attr(test, allow(dead_code))]
+    wavetable_scan_job: Option<WavetableScanJob>,
     /// Search query inside the wavetable preset dropdown.
     wavetable_search: String,
     /// Favorite wavetable keys (lowercase keys).
@@ -1142,6 +1205,7 @@ impl Default for UiState {
             wavetable_folders: Vec::new(),
             wavetable_catalog: None,
             wavetable_catalog_folders: Vec::new(),
+            wavetable_scan_job: None,
             wavetable_search: String::new(),
             favorite_wavetables: HashSet::new(),
             wavetable_favorites_only: false,
@@ -10082,7 +10146,7 @@ fn draw_wavetable_selector_controls(
     state: &mut UiState,
 ) {
     ensure_wavetable_catalog(state);
-    let entries = state.wavetable_catalog.clone().unwrap_or_default();
+    let entries: WavetableCatalog = state.wavetable_catalog.clone().unwrap_or_default();
     let accent = wavetable_theme_accent(control);
     let current_key = control.wavetable_path();
     let current_index = entries
@@ -10325,10 +10389,15 @@ fn draw_wavetable_selector_controls(
                                     }
                                 }
                                 if let Some(favorite) = toggled_favorite {
-                                    if !state.favorite_wavetables.remove(&favorite) {
-                                        state.favorite_wavetables.insert(favorite);
+                                    if state.settings_store.is_some() && !state.settings_loaded {
+                                        // Settings still loading: do not overwrite the on-disk
+                                        // favorite list with the still-empty local set.
+                                    } else {
+                                        if !state.favorite_wavetables.remove(&favorite) {
+                                            state.favorite_wavetables.insert(favorite);
+                                        }
+                                        persist_wavetable_favorites(state);
                                     }
-                                    persist_wavetable_favorites(state);
                                 }
                             }
                         })
@@ -17749,10 +17818,16 @@ fn show_presets_window(
                                     ))
                                     .clicked()
                                 {
-                                    if !state.favorite_presets.remove(&favorite_key) {
-                                        state.favorite_presets.insert(favorite_key.clone());
+                                    // Settings still loading: the local set is empty and would
+                                    // overwrite the favorite list read from disk.
+                                    if state.settings_store.is_some() && !state.settings_loaded {
+                                        // ignore the click until the settings are loaded
+                                    } else {
+                                        if !state.favorite_presets.remove(&favorite_key) {
+                                            state.favorite_presets.insert(favorite_key.clone());
+                                        }
+                                        persist_preset_favorites(state);
                                     }
-                                    persist_preset_favorites(state);
                                 }
                                 let response = ui
                                     .selectable_label(selected, label)
@@ -17851,6 +17926,29 @@ fn show_presets_window(
         PresetUiAction::Save => {
             let name = presets::sanitize_preset_name(&state.preset_name);
             state.preset_name = name.clone();
+            // On case-insensitive file systems (Windows) "bass" would silently overwrite
+            // "Bass.json": never replace an existing preset unless it is the one currently
+            // selected, and point the user at the existing entry instead.
+            let already_selected = state
+                .preset_selected
+                .as_deref()
+                .is_some_and(|selected| selected.eq_ignore_ascii_case(&name));
+            let conflict = state
+                .presets
+                .iter()
+                .find(|entry| entry.name.eq_ignore_ascii_case(&name))
+                .map(|entry| entry.name.clone());
+            if let Some(existing) = conflict.filter(|_| !already_selected) {
+                state.preset_selected = Some(existing.clone());
+                state.preset_status = Some((
+                    tr_fmt!(
+                        "A preset named \"{}\" already exists — select it to overwrite it.",
+                        "Un preset nommé « {} » existe déjà — sélectionnez-le pour l'écraser.",
+                        existing
+                    ),
+                    true,
+                ));
+            } else {
             // Saving a preset must not rename the current patch/project; only the preset file
             // carries the preset name as its title.
             let persisted = params.persisted_patch().clone();
@@ -17858,12 +17956,14 @@ fn show_presets_window(
             let task = Arc::clone(&state.preset_task);
             spawn_preset_task(&task, move || {
                 // Capturing the live hosted-plugin states can wait for the loader thread: do it
-                // in this background task instead of blocking the editor UI thread.
-                let mut patch = persisted.snapshot();
+                // in this background task instead of blocking the editor UI thread. The capture
+                // must complete in time; otherwise the preset is not written with stale states.
+                let mut patch = persisted.snapshot_checked(Duration::from_secs(5))?;
                 patch.title = name.clone();
                 presets::write_preset_file(&path, &patch)?;
                 Ok(PresetTaskOutcome::Saved { name })
             });
+            }
         }
         PresetUiAction::Load => {
             if let Some(name) = state.preset_selected.clone() {
@@ -17914,7 +18014,7 @@ fn show_presets_window(
                 };
                 let path = presets::ensure_preset_extension(path);
                 // Capture live hosted-plugin states off the UI thread.
-                let mut patch = persisted.snapshot();
+                let mut patch = persisted.snapshot_checked(Duration::from_secs(5))?;
                 patch.title = title;
                 presets::write_preset_file(&path, &patch)?;
                 Ok(PresetTaskOutcome::Exported { path })
